@@ -300,6 +300,43 @@
   .link-btn{border:0;background:transparent;color:var(--muted);font-size:12px;cursor:pointer;text-decoration:underline;padding:0}
   .link-btn:hover{color:var(--ink)}
 
+  /* 공유 메모 (GitHub Issues) */
+  .warn{
+    background:var(--amber-soft);border:1px solid #F6E3BC;color:#8A5A0B;
+    border-radius:14px;padding:11px 13px;font-size:12.2px;line-height:1.5;margin:0 0 12px;
+  }
+  .memo-card{padding:16px}
+  .memo-card + .memo-card{margin-top:12px}
+  .memo-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:13px}
+  .memo-card-head h3{margin:0;font-size:15px;letter-spacing:-.01em}
+  .memo-card-head span{display:block;font-size:11.6px;color:var(--muted);margin-top:3px;line-height:1.45}
+  .memo-add--stack{flex-direction:column}
+  .memo-add textarea{
+    flex:1;min-width:0;border:1px solid var(--line);background:#fff;border-radius:14px;
+    padding:12px 15px;font-size:14px;color:var(--ink);font-family:inherit;line-height:1.55;
+    resize:vertical;min-height:66px;box-shadow:0 1px 2px rgba(16,24,40,.03);
+  }
+  .memo-add textarea::placeholder{color:#A9B3BE}
+  .memo-add textarea:focus{outline:none;border-color:#8ED8AC;box-shadow:0 0 0 4px rgba(34,197,94,.12)}
+  .btn--wide{width:100%;padding:13px 16px;margin-top:9px}
+  .memo-hint{font-size:11.6px;color:var(--muted);margin:9px 2px 15px;line-height:1.55}
+  .memo-hint b{color:var(--ink-2)}
+  .gh-num{
+    flex:0 0 auto;min-width:44px;font-size:11.5px;font-weight:700;color:var(--muted);
+    font-variant-numeric:tabular-nums;padding-top:2px;
+  }
+  .memo-body{flex:1;min-width:0}
+  .gh-title{
+    display:block;font-size:13.8px;font-weight:650;color:var(--ink);text-decoration:none;
+    word-break:break-word;line-height:1.45;
+  }
+  .gh-title:hover{color:var(--green-deep);text-decoration:underline}
+  .memo-error{
+    margin-top:10px;padding:11px 13px;border-radius:12px;background:#FDF0F0;border:1px solid #F6D5D5;
+    color:#A23B3B;font-size:12.2px;line-height:1.55;
+  }
+  .memo-error a{color:#A23B3B;font-weight:700}
+
   footer{margin-top:26px;text-align:center;font-size:11.5px;color:#A3ADB8;line-height:1.7}
   footer b{color:#8A95A1;font-weight:650}
 
@@ -390,20 +427,20 @@
 
         <article class="card item">
           <div class="item-top">
-            <h3>KDP 6권 · 심사 대기</h3>
+            <h3>KDP 8권 · 심사 4권</h3>
             <span class="badge badge--amber">대기</span>
           </div>
-          <p>가계부 전자책은 <b>In review</b>, 컬러링북은 <b>Publishing</b> 단계예요. Live 4권은 그대로 판매 중이고, 대기작 2권(2027 플래너·AI 프롬프트)은 오늘 등록을 진행하고 있어요.</p>
+          <p>가계부·동물 색칠책은 <b>Publishing</b>, AI 프롬프트·2027 플래너는 <b>In review</b> 단계예요. Live 4권은 그대로 판매 중이고, <b>공룡 색칠책</b>은 신간 제작을 마쳐 등록만 남았어요.</p>
           <div class="ask"><b>결정할 것</b> · 심사가 끝나면 새 색칠책 시리즈를 이어서 낼지 (별도 지시 없으면 대기)</div>
         </article>
 
         <article class="card item">
           <div class="item-top">
-            <h3>크몽 신규 상품 2종</h3>
-            <span class="badge badge--blue">제작 중</span>
+            <h3>크몽 21건 · 판매중 6</h3>
+            <span class="badge badge--blue">제출 중</span>
           </div>
-          <p>「2027 올인원 디지털 플래너」와 「직장인 업무 서식 30종」을 만들고 있어요. 국내에서 가장 반복 판매가 많은 카테고리로 골랐고, 가격은 각 12,000원으로 잡았어요.</p>
-          <div class="ask"><b>결정할 것</b> · 완성본 확인 후 심사 제출 (판매중 6건은 그대로 유지)</div>
+          <p>승인 대기 15건이에요. 고단가 2종(<b>#883426·#883438</b>)은 제출을 마쳤고, 다판매 2종을 지금 제출하고 있어요.</p>
+          <div class="ask"><b>결정할 것</b> · 승인 결과는 변동 있을 때만 알림 (비승인 나오면 바로 수정 재제출)</div>
         </article>
 
         <article class="card item">
@@ -499,7 +536,7 @@
           <div class="tl-row">
             <div class="tl-time">일 10:00</div>
             <div class="tl-rail"><i class="tl-dot"></i></div>
-            <div class="tl-body"><b>주간 체중 체크 <span class="tl-tag tl-tag--calm">주 1회</span></b><span>공복 체중 → 기록 누적 (오늘 1회차 대기 중)</span></div>
+            <div class="tl-body"><b>홈트·식단 달성률 체크 <span class="tl-tag tl-tag--calm">일 10:00</span></b><span>달성률 체크 · 체중은 잴 때만 기록</span></div>
           </div>
 
           <div class="tl-row">
@@ -529,7 +566,7 @@
     <section class="view" id="view-kpi" role="tabpanel" aria-labelledby="tab-kpi" tabindex="0">
       <div class="section-title">
         <h2>현황</h2>
-        <span>2026.11.29 11:00 기준</span>
+        <span>2026.11.29 12:00 기준</span>
       </div>
       <div class="stack two">
 
@@ -538,13 +575,14 @@
             <div class="kpi-ico">📚</div>
             <div><h3>아마존 KDP</h3><span>해외 판매 채널</span></div>
           </div>
-          <div class="kpi-big"><b>6</b><i>권 · Live 4 / 심사 2</i></div>
-          <div class="bar"><i style="width:67%"></i></div>
+          <div class="kpi-big"><b>8</b><i>권 · Live 4 / 심사 4</i></div>
+          <div class="bar"><i style="width:80%"></i></div>
           <ul>
             <li><span>종이책 판매가</span><b>$9.99</b></li>
             <li><span>전자책 판매가</span><b>$4.99</b></li>
-            <li><span>심사 대기</span><b>가계부·컬러링북</b></li>
-            <li><span>오늘 추가 등록</span><b>2권 진행 중</b></li>
+            <li><span>Publishing</span><b>가계부 · 동물 색칠책</b></li>
+            <li><span>In review</span><b>AI 프롬프트 · 2027 플래너</b></li>
+            <li><span>신간</span><b>공룡 색칠책 (등록 대기)</b></li>
           </ul>
         </article>
 
@@ -568,13 +606,14 @@
             <div class="kpi-ico">🐘</div>
             <div><h3>크몽 (코끼리시트)</h3><span>국내 서비스·템플릿</span></div>
           </div>
-          <div class="kpi-big"><b>19</b><i>건 · 판매중 6 · 승인 대기 13</i></div>
-          <div class="bar"><i style="width:32%"></i></div>
+          <div class="kpi-big"><b>21</b><i>건 · 판매중 6 · 승인 대기 15</i></div>
+          <div class="bar"><i style="width:29%"></i></div>
           <ul>
             <li><span>비승인</span><b>0건</b></li>
+            <li><span>고단가 2종</span><b>#883426 · #883438 제출</b></li>
+            <li><span>제출 중</span><b>다판매 2종</b></li>
             <li><span>총 수수료</span><b>21.67%</b></li>
             <li><span>포트폴리오</span><b>노출 1건 연결</b></li>
-            <li><span>신규 제작</span><b>2종 진행 중</b></li>
           </ul>
         </article>
 
@@ -601,29 +640,65 @@
     <section class="view" id="view-memo" role="tabpanel" aria-labelledby="tab-memo" tabindex="0">
       <div class="section-title">
         <h2>메모</h2>
-        <span>이 브라우저에만 저장돼요</span>
+        <span>피클 공유 메모 · 개인 메모</span>
       </div>
 
-      <form class="memo-add" id="memoForm" autocomplete="off">
-        <input id="memoInput" type="text" maxlength="200" placeholder="할 일이나 생각을 적어두세요 (예: 수요일 마감 전 견적서 확인)" aria-label="메모 입력">
-        <button class="btn" type="submit">추가</button>
-      </form>
+      <p class="warn">공개 저장소와 연동되므로 비밀번호·계좌·고객정보 등 민감한 내용은 적지 마세요.</p>
 
-      <ul class="memo-list" id="memoList"></ul>
-      <div class="memo-empty" id="memoEmpty">아직 메모가 없어요. 위에 한 줄 적어두면 여기에 쌓여요.</div>
+      <div class="card memo-card">
+        <div class="memo-card-head">
+          <div>
+            <h3>피클 공유 메모 (GitHub)</h3>
+            <span>여기서 적으면 GitHub Issues에 쌓이고, 목록으로 다시 불러와요</span>
+          </div>
+          <button class="link-btn" id="ghRefresh" type="button">새로고침</button>
+        </div>
 
-      <div class="memo-foot">
-        <span id="memoCount">0개</span>
-        <button class="link-btn" id="memoClearDone" type="button">완료한 메모 지우기</button>
+        <div class="memo-add memo-add--stack">
+          <input id="ghTitle" type="text" maxlength="120" placeholder="제목 (예: 수요일 마감 전 견적서 확인)" aria-label="공유 메모 제목">
+          <textarea id="ghBody" rows="3" maxlength="2000" placeholder="내용 (선택)" aria-label="공유 메모 내용"></textarea>
+        </div>
+        <button class="btn btn--wide" id="ghSubmit" type="button">피클에게 메모 남기기</button>
+        <p class="memo-hint" id="ghHint">버튼을 누르면 GitHub 작성 화면이 새 창으로 열려요. <b>Create</b> 한 번만 누르면 등록됩니다.</p>
+
+        <ul class="memo-list" id="ghList"></ul>
+        <div class="memo-empty" id="ghEmpty">GitHub에서 메모를 불러오는 중…</div>
+        <div class="memo-error" id="ghError" hidden></div>
+        <div class="memo-foot">
+          <span id="ghCount">불러오는 중…</span>
+          <button class="link-btn" id="ghOpen" type="button">GitHub에서 전체 보기</button>
+        </div>
       </div>
 
-      <p class="note">브라우저(localStorage)에만 남고 서버로는 전송되지 않아요. 다른 기기·다른 브라우저와는 공유되지 않아요.</p>
+      <div class="card memo-card">
+        <div class="memo-card-head">
+          <div>
+            <h3>개인 메모 (이 기기 전용)</h3>
+            <span>브라우저에만 저장되고 밖으로 나가지 않아요</span>
+          </div>
+        </div>
+
+        <form class="memo-add" id="memoForm" autocomplete="off">
+          <input id="memoInput" type="text" maxlength="200" placeholder="할 일이나 생각을 적어두세요 (예: 수요일 마감 전 견적서 확인)" aria-label="개인 메모 입력">
+          <button class="btn" type="submit">추가</button>
+        </form>
+
+        <ul class="memo-list" id="memoList"></ul>
+        <div class="memo-empty" id="memoEmpty">아직 메모가 없어요. 위에 한 줄 적어두면 여기에 쌓여요.</div>
+
+        <div class="memo-foot">
+          <span id="memoCount">0개</span>
+          <button class="link-btn" id="memoClearDone" type="button">완료한 메모 지우기</button>
+        </div>
+      </div>
+
+      <p class="note">공유 메모는 GitHub Issues에, 개인 메모는 이 브라우저(localStorage)에만 남아요. 개인 메모는 다른 기기·다른 브라우저와 공유되지 않아요.</p>
     </section>
   </main>
 
   <footer>
     <b>Wonseok Office</b> · 피클 &amp; 코끼리시트 본부<br>
-    마지막 화면 갱신 2026.11.29 11:00 · 숫자는 피클이 확인한 시점 기준이에요
+    마지막 화면 갱신 2026.11.29 12:00 · 숫자는 피클이 확인한 시점 기준이에요
   </footer>
 </div>
 
@@ -644,8 +719,8 @@
       now: [
         "오늘 07:01 아침 브리핑 전달 완료 — 날씨, 간밤 미장, 보유 종목, 오늘 할 일 정리",
         "정기 루틴 14개 상시 가동 (브리핑·반납 확인·크몽 4회 점검·장 마감·홈트 알림 등)",
-        "일요일 자동 작업 3건 완료 — KDP 컬러링북, 유페이퍼 3호, KDP 가계부 전자책",
-        "지금 KDP 대기작 2권과 크몽 신상 2종을 동시에 만들고 있어요"
+        "오늘 오전 작업 마무리 — KDP 동물 색칠책·가계부, 유페이퍼 3호",
+        "지금은 KDP 공룡 색칠책 등록과 크몽 다판매 2종 제출을 챙기고 있어요"
       ],
       next: [
         "11/30(월) 08:40 — 출근 전 자동매매 봇 세팅 안내",
@@ -676,17 +751,17 @@
       role: "부업 3채널 · 크몽·KDP·유페이퍼",
       icon: "🐘",
       badge: ["확장 중", "blue"],
-      stats: [["19", "크몽 등록"], ["6", "KDP 권수"], ["3", "유페이퍼"]],
+      stats: [["21", "크몽 등록"], ["8", "KDP 권수"], ["3", "유페이퍼"]],
       now: [
-        "크몽 19건 — 판매중 6건 · 승인 대기 13건 (비승인 0건)",
-        "아마존 KDP 6권 — Live 4권, 컬러링북 Publishing, 가계부 전자책 In review",
-        "유페이퍼 3호 등록 완료 (엑셀 단축키 가이드, 승인 대기 · 비용 0원)",
-        "오늘 새로 만드는 중 — 2027 디지털 플래너, 직장인 업무 서식 30종"
+        "크몽 21건 — 판매중 6건 · 승인 대기 15건 (비승인 0건)",
+        "아마존 KDP 8권 — Live 4 · Publishing 2(가계부·동물 색칠책) · In review 2(AI 프롬프트·2027 플래너)",
+        "공룡 색칠책 신간 제작 완료 — 등록만 남았어요",
+        "유페이퍼 3권 모두 검수 대기 (수식 포켓·중고차·엑셀 단축키 · 비용 0원)"
       ],
       next: [
-        "KDP 대기작 2권(2027 플래너·AI 프롬프트) 등록 마무리",
-        "크몽 신상 2종 완성되면 심사 제출 (제목 30자·금지어 0건 검수)",
-        "심사 결과는 변동 있을 때만 알림 — 승인되면 바로 보고"
+        "KDP 공룡 색칠책 등록 마무리 → 심사 결과는 변동 있을 때만 알림",
+        "크몽 고단가 2종(#883426·#883438) 제출 완료, 다판매 2종 제출 마무리",
+        "승인되면 바로 보고, 비승인이면 수정해서 재제출"
       ]
     },
     trading: {
@@ -788,7 +863,7 @@
     p.next.forEach(function(t){ html += '<li>' + esc(t) + '</li>'; });
     html += '</ul>';
 
-    html += '<div class="stamp">2026.11.29 11:00 기준 · 피클 확인</div>';
+    html += '<div class="stamp">2026.11.29 12:00 기준 · 피클 확인</div>';
     detail.innerHTML = html;
 
     pinEls.forEach(function(el){
@@ -934,12 +1009,158 @@
     renderMemos();
   });
 
+  /* ── 피클 공유 메모 (GitHub Issues) ─────────────────────── */
+  var GH_REPO = "brnrw56c5y-jpg/wonseok-office";
+  var GH_ISSUES = "https://github.com/" + GH_REPO + "/issues";
+  var GH_API = "https://api.github.com/repos/" + GH_REPO + "/issues?state=open&sort=created&direction=desc&per_page=30";
+
+  var ghList = $("#ghList");
+  var ghEmpty = $("#ghEmpty");
+  var ghCount = $("#ghCount");
+  var ghError = $("#ghError");
+  var ghRefresh = $("#ghRefresh");
+  var ghBusy = false;
+
+  function ghPad(n){ return (n < 10 ? "0" : "") + n; }
+  function ghDate(v){
+    var d = new Date(v);
+    if (isNaN(d.getTime())) return "";
+    return (d.getMonth() + 1) + "." + ghPad(d.getDate()) + " " + ghPad(d.getHours()) + ":" + ghPad(d.getMinutes());
+  }
+  function ghStamp(d){
+    return d.getFullYear() + "." + ghPad(d.getMonth() + 1) + "." + ghPad(d.getDate()) +
+      " " + ghPad(d.getHours()) + ":" + ghPad(d.getMinutes());
+  }
+  function openUrl(url){
+    var a = document.createElement("a");
+    a.setAttribute("href", url);
+    a.setAttribute("target", "_blank");
+    a.setAttribute("rel", "noopener noreferrer");
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+  function ghShowError(msg){
+    ghError.hidden = false;
+    ghError.textContent = msg + " ";
+    var a = document.createElement("a");
+    a.setAttribute("href", GH_ISSUES);
+    a.setAttribute("target", "_blank");
+    a.setAttribute("rel", "noopener noreferrer");
+    a.textContent = "GitHub에서 직접 보기";
+    ghError.appendChild(a);
+  }
+  function ghFail(msg){
+    ghCount.textContent = "불러오기 실패";
+    if (!ghList.children.length) ghEmpty.style.display = "none";
+    ghShowError(msg);
+    ghBusy = false;
+    ghRefresh.textContent = "새로고침";
+  }
+
+  function ghRender(items){
+    ghList.innerHTML = "";
+    items.forEach(function(it){
+      var li = document.createElement("li");
+      li.className = "memo";
+
+      var num = document.createElement("span");
+      num.className = "gh-num";
+      num.textContent = "#" + it.number;
+
+      var box = document.createElement("div");
+      box.className = "memo-body";
+
+      // 이슈 제목은 textContent로만 넣어요 — 공개 저장소라 외부 글이 코드로 실행되면 안 됨
+      var title = document.createElement("a");
+      title.className = "gh-title";
+      title.textContent = String(it.title || "(제목 없음)");
+      title.setAttribute("href", String(it.html_url || GH_ISSUES));
+      title.setAttribute("target", "_blank");
+      title.setAttribute("rel", "noopener noreferrer");
+      box.appendChild(title);
+
+      var meta = document.createElement("span");
+      meta.className = "memo-time";
+      var bits = [ghDate(it.created_at) + " 작성"];
+      if (it.comments) bits.push("댓글 " + it.comments);
+      if (it.user && it.user.login) bits.push(it.user.login);
+      meta.textContent = bits.join(" · ");
+      box.appendChild(meta);
+
+      li.appendChild(num);
+      li.appendChild(box);
+      ghList.appendChild(li);
+    });
+
+    ghEmpty.style.display = items.length ? "none" : "block";
+    if (!items.length) ghEmpty.textContent = "열려 있는 공유 메모가 없어요. 위에 적고 ‘피클에게 메모 남기기’를 눌러 보세요.";
+    ghCount.textContent = "열린 메모 " + items.length + "개";
+  }
+
+  function ghLoad(){
+    if (ghBusy) return;
+    ghBusy = true;
+    ghError.hidden = true;
+    ghRefresh.textContent = "불러오는 중…";
+    if (!ghList.children.length){
+      ghEmpty.style.display = "block";
+      ghEmpty.textContent = "GitHub에서 메모를 불러오는 중…";
+    }
+    if (!window.fetch){
+      ghFail("이 브라우저에서는 GitHub 메모를 불러올 수 없어요.");
+      return;
+    }
+    window.fetch(GH_API, { headers: { "Accept": "application/vnd.github+json" }, cache: "no-store" })
+      .then(function(res){
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function(data){
+        if (!Array.isArray(data)) throw new Error("bad data");
+        ghRender(data.filter(function(it){ return !it.pull_request; }));
+      })
+      .catch(function(){
+        ghFail("GitHub 메모를 불러오지 못했어요. 잠시 후 새로고침하거나");
+      })
+      .then(function(){
+        ghBusy = false;
+        ghRefresh.textContent = "새로고침";
+      });
+  }
+
+  function ghSubmit(){
+    var tEl = $("#ghTitle");
+    var bEl = $("#ghBody");
+    var hint = $("#ghHint");
+    var title = String(tEl.value || "").replace(/\s+/g, " ").trim();
+    var body = String(bEl.value || "").replace(/\s+$/, "");
+    if (!title){
+      hint.textContent = "제목을 먼저 적어 주세요.";
+      tEl.focus();
+      return;
+    }
+    var url = "https://github.com/" + GH_REPO + "/issues/new?title=" + encodeURIComponent(title);
+    var tail = "— Wonseok Office 메모 · " + ghStamp(new Date());
+    url += "&body=" + encodeURIComponent(body ? body + "\n\n" + tail : tail);
+    openUrl(url);
+    hint.textContent = "작성 화면을 열었어요. GitHub에서 Create를 누르면 등록되고, 돌아와서 새로고침을 눌러 주세요.";
+  }
+
+  ghRefresh.addEventListener("click", ghLoad);
+  $("#ghSubmit").addEventListener("click", ghSubmit);
+  $("#ghOpen").addEventListener("click", function(){ openUrl(GH_ISSUES); });
+  $("#ghTitle").addEventListener("keydown", function(ev){
+    if (ev.key === "Enter"){ ev.preventDefault(); $("#ghBody").focus(); }
+  });
+
   /* ── 시작 ────────────────────────────────────────────────── */
   function init(){
     applyMotion();
     renderDetail("hq");
     memos = loadMemos();
     renderMemos();
+    ghLoad();
 
     // 주소 해시로 바로 열기 (#memo 등)
     var hash = (location.hash || "").replace("#", "");
