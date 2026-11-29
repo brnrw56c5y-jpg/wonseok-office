@@ -318,7 +318,12 @@
   }
   .memo-add textarea::placeholder{color:#A9B3BE}
   .memo-add textarea:focus{outline:none;border-color:#8ED8AC;box-shadow:0 0 0 4px rgba(34,197,94,.12)}
-  .btn--wide{width:100%;padding:13px 16px;margin-top:9px}
+  .btn--wide{
+    display:block;width:100%;padding:13px 16px;margin-top:9px;text-align:center;
+    text-decoration:none;line-height:1.45;
+  }
+  a.btn--wide, a.link-btn{-webkit-tap-highlight-color:transparent}
+  a.link-btn{text-decoration:underline}
   .memo-hint{font-size:11.6px;color:var(--muted);margin:9px 2px 15px;line-height:1.55}
   .memo-hint b{color:var(--ink-2)}
   .gh-num{
@@ -658,7 +663,7 @@
           <input id="ghTitle" type="text" maxlength="120" placeholder="제목 (예: 수요일 마감 전 견적서 확인)" aria-label="공유 메모 제목">
           <textarea id="ghBody" rows="3" maxlength="2000" placeholder="내용 (선택)" aria-label="공유 메모 내용"></textarea>
         </div>
-        <button class="btn btn--wide" id="ghSubmit" type="button">피클에게 메모 남기기</button>
+        <a class="btn btn--wide" id="ghSubmit" href="https://github.com/brnrw56c5y-jpg/wonseok-office/issues/new" target="_blank" rel="noopener noreferrer">피클에게 메모 남기기</a>
         <p class="memo-hint" id="ghHint">버튼을 누르면 GitHub 작성 화면이 새 창으로 열려요. <b>Create</b> 한 번만 누르면 등록됩니다.</p>
 
         <ul class="memo-list" id="ghList"></ul>
@@ -666,7 +671,7 @@
         <div class="memo-error" id="ghError" hidden></div>
         <div class="memo-foot">
           <span id="ghCount">불러오는 중…</span>
-          <button class="link-btn" id="ghOpen" type="button">GitHub에서 전체 보기</button>
+          <a class="link-btn" id="ghOpen" href="https://github.com/brnrw56c5y-jpg/wonseok-office/issues" target="_blank" rel="noopener noreferrer">GitHub에서 전체 보기</a>
         </div>
       </div>
 
@@ -1031,15 +1036,6 @@
     return d.getFullYear() + "." + ghPad(d.getMonth() + 1) + "." + ghPad(d.getDate()) +
       " " + ghPad(d.getHours()) + ":" + ghPad(d.getMinutes());
   }
-  function openUrl(url){
-    var a = document.createElement("a");
-    a.setAttribute("href", url);
-    a.setAttribute("target", "_blank");
-    a.setAttribute("rel", "noopener noreferrer");
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  }
   function ghShowError(msg){
     ghError.hidden = false;
     ghError.textContent = msg + " ";
@@ -1129,27 +1125,31 @@
       });
   }
 
-  function ghSubmit(){
-    var tEl = $("#ghTitle");
-    var bEl = $("#ghBody");
+  function ghMakeUrl(){
+    var title = String($("#ghTitle").value || "").replace(/\s+/g, " ").trim();
+    if (!title) return "";
+    var body = String($("#ghBody").value || "").replace(/\s+$/, "");
+    var tail = "— Wonseok Office 메모 · " + ghStamp(new Date());
+    return "https://github.com/" + GH_REPO + "/issues/new?title=" + encodeURIComponent(title) +
+      "&body=" + encodeURIComponent(body ? body + "\n\n" + tail : tail);
+  }
+
+  // 링크(a) 기본 동작으로 새 창을 열어요 — 아이폰 사파리에서 팝업 차단 없이 열림
+  function ghSubmit(ev){
     var hint = $("#ghHint");
-    var title = String(tEl.value || "").replace(/\s+/g, " ").trim();
-    var body = String(bEl.value || "").replace(/\s+$/, "");
-    if (!title){
+    var url = ghMakeUrl();
+    if (!url){
+      if (ev) ev.preventDefault();
       hint.textContent = "제목을 먼저 적어 주세요.";
-      tEl.focus();
+      $("#ghTitle").focus();
       return;
     }
-    var url = "https://github.com/" + GH_REPO + "/issues/new?title=" + encodeURIComponent(title);
-    var tail = "— Wonseok Office 메모 · " + ghStamp(new Date());
-    url += "&body=" + encodeURIComponent(body ? body + "\n\n" + tail : tail);
-    openUrl(url);
+    this.setAttribute("href", url);
     hint.textContent = "작성 화면을 열었어요. GitHub에서 Create를 누르면 등록되고, 돌아와서 새로고침을 눌러 주세요.";
   }
 
   ghRefresh.addEventListener("click", ghLoad);
   $("#ghSubmit").addEventListener("click", ghSubmit);
-  $("#ghOpen").addEventListener("click", function(){ openUrl(GH_ISSUES); });
   $("#ghTitle").addEventListener("keydown", function(ev){
     if (ev.key === "Enter"){ ev.preventDefault(); $("#ghBody").focus(); }
   });
