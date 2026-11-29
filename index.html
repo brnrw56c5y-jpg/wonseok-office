@@ -303,6 +303,8 @@
   .map-card.is-big .map{width:min(100vw, calc(100vh / 1.103));border-radius:0;background:#0B1219}
   .map-card.is-big .stage-close{display:flex}
   body.is-stagebig{overflow:hidden}
+  /* .view 의 fade 애니메이션이 fixed 자식의 기준을 바꾸기 때문에 클 때는 꺼 둡니다 */
+  body.is-stagebig .view{animation:none;transform:none}
 
   /* ── AI 비서실 팀 자리 ────────────────── */
   .team{margin-top:15px;padding:17px}
