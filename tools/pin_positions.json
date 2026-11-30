@@ -1,0 +1,79 @@
+{
+  "hq": {
+    "kind": "mate",
+    "left": 31.0,
+    "top": 30.5,
+    "label": "피클",
+    "tag": "팀장",
+    "ava": "🥒",
+    "short": "피클"
+  },
+  "queue": {
+    "kind": "mate",
+    "left": 24.3,
+    "top": 44.1,
+    "label": "큐",
+    "tag": "코드검증",
+    "ava": "🧩",
+    "short": "큐"
+  },
+  "kiring": {
+    "kind": "mate",
+    "left": 53.6,
+    "top": 25.1,
+    "label": "키링",
+    "tag": "문서",
+    "ava": "🔑",
+    "short": "키링"
+  },
+  "gemini": {
+    "kind": "mate",
+    "left": 51.9,
+    "top": 53.2,
+    "label": "제미나이",
+    "tag": "리뷰",
+    "ava": "✨",
+    "short": "제미나이"
+  },
+  "bui": {
+    "kind": "mate",
+    "left": 79.5,
+    "top": 69.1,
+    "label": "부이",
+    "tag": "리서치",
+    "ava": "🎈",
+    "short": "부이"
+  },
+  "kmong": {
+    "kind": "room",
+    "left": 73.6,
+    "top": 40.5,
+    "label": "코끼리시트실",
+    "tag": "부업",
+    "short": "코끼리"
+  },
+  "gayang": {
+    "kind": "room",
+    "left": 57.0,
+    "top": 73.5,
+    "label": "가양 퀵샵실",
+    "tag": "BPS",
+    "short": "가양"
+  },
+  "trading": {
+    "kind": "room",
+    "left": 20.5,
+    "top": 71.5,
+    "label": "트레이딩 룸",
+    "tag": "감시",
+    "short": "트레이딩"
+  },
+  "lounge": {
+    "kind": "room",
+    "left": 80.3,
+    "top": 77.5,
+    "label": "휴게 라운지",
+    "tag": "루틴",
+    "short": "라운지"
+  }
+}
