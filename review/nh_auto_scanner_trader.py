@@ -52,7 +52,7 @@ USE_MOCK = os.getenv("USE_MOCK", "false").strip().lower() == "true" # env로 전
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
-MAX_BUDGET_PER_STOCK = 250_000   # 종목당 매수 금액 (원) - 100만원 단타 리스크 통제 (손절 -2.5% 시 약 6,250원)
+MAX_BUDGET_PER_STOCK = 350_000   # 종목당 매수 금액 (원) - 수익성·안정성 균형 (손절 -2.5% 시 약 8,750원)
 MAX_HOLDINGS = 4                 # 동시 최대 보유 종목 수 (이관 종목 포함)
 MAX_DAILY_BUYS = 10              # 하루 최대 신규 매수 횟수 (익절 후 회전 포함, 손절2회/-5만원 시 중단)
 MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 매수 자동 중단
