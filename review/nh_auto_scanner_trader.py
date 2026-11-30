@@ -1,11 +1,21 @@
 """
 NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실행, 내 사용량 0)
-- 공식 nhplug SDK 명세(/n2/acctinfo, /krstock/inquiry/v1/balance, /krstock/order/v1/cashBuy|cashSell) 기준
+- 공식 nhplug SDK 명세(/n2/acctinfo, /krstock/inquiry/v1/balance, /krstock/order/v1/cashBuy|cashSell,
+  /krstock/inquiry/v1/dailyOrderExecution) 기준
 - 안전장치:
   1) 계좌구분(acct_type) 자동 확인: USE_MOCK=True면 모의계좌(03), False면 실계좌(01/02)만 허용
-  2) 중복 주문 잠금(pending_orders): 주문 후 180초간 동일 종목 재주문 차단 & 실제 잔고 반영 후 추적
-  3) 봇 관리 수량 분리(bot_managed_qty): 기존 보유주 및 수동 추가매수 수량은 절대 매도하지 않음
-  4) 상태 파일(bot_state_nh.json) 자동 저장: 재시작 시 보호 목록·트레일링 고점 유지
+  2) 보유 한도(MAX_HOLDINGS) 엄수: 한 번의 후보 순회 중에도 매수 주문을 넣은 직후마다
+     "현재 보유 종목 + 미체결 매수 예약(pending_orders)"을 다시 계산해 한도에 닿으면 즉시 순회를 멈춘다.
+     봇 재시작 시에도 저장된 pending_orders와 계좌 미체결 주문을 불러와 한도에 반영한다.
+  3) 주문 접수 != 체결: 주문 API 응답(접수)만으로 보유 수량·평균단가·실현손익을 갱신하지 않는다.
+     접수 후 주문체결조회로 실제 체결수량·체결가를 확인하고(안 되면 잔고 변화로 대조),
+     미체결·부분체결은 pending_orders로 남겨 계속 추적한다. 실제 체결이 0주면 보유·손익을 갱신하지 않는다.
+  4) DRY_RUN 안전모드: DRY_RUN=True에서는 15:35 네이버 일일정산 메일 발송과 계좌 조회·주문 등
+     외부/계정 접근을 기본 차단하고 [DRY_RUN] 로그만 남긴다(공개 시세 조회는 허용).
+     DRY_RUN에서는 모의 잔고(가상 체결)로 로직 전체를 검증한다.
+  5) 중복 주문 잠금: 주문 후 일정 시간 동일 종목 재주문 차단
+  6) 봇 관리 수량 분리(bot_managed_qty): 기존 보유주 및 수동 추가매수 수량은 절대 매도하지 않음
+  7) 상태 파일(bot_state_nh.json) 자동 저장: 재시작 시 보호 목록·트레일링 고점·미체결 추적 유지
 - 매도 조건:
   1) +4.5% 도달 시: 2주 이상이면 절반(50%) 1차 익절 / 1주만 보유 시 트레일링 추적 시작
   2) 나머지 수량(또는 1주)은 +10.0% 도달 시 전량 익절, 또는 고점 대비 -2.0% 하락 시 자동 매도
@@ -20,6 +30,7 @@ import time
 import smtplib
 from email.mime.text import MIMEText
 from datetime import datetime
+
 import requests
 from dotenv import load_dotenv
 from nhplug import call, NhplugError, status_of
@@ -31,6 +42,7 @@ load_dotenv()
 # ========================
 DRY_RUN = True          # True: 테스트 로그만 / False: 실제 주문 전송
 USE_MOCK = True         # True: 모의투자(moapi) / False: 실계좌(api)
+DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
 MAX_BUDGET_PER_STOCK = 450_000   # 종목당 매수 금액 (원) - 30~40만원대 주도주 포함
@@ -55,6 +67,15 @@ MAX_CHANGE_PCT = 12.0            # 당일 최대 상승률 (상한가 추격 방
 PULLBACK_MIN_PCT = -3.5          # 당일 고점 대비 눌림 하한 (%)
 PULLBACK_MAX_PCT = -1.5          # 당일 고점 대비 눌림 상한 (%)
 
+# 체결 확인 (주문 '접수'와 '체결'은 다르다) - 접수 직후 이만큼 기다렸다가 실제 체결을 조회
+ORDER_FILL_WAIT_SEC = 2.0            # 주문 접수 후 첫 체결조회까지 대기 (초)
+ORDER_FILL_RETRIES = 3               # 체결조회 재시도 횟수
+ORDER_FILL_RETRY_INTERVAL_SEC = 1.5  # 재시도 간격 (초)
+PENDING_STALE_SEC = 900              # 이 시간이 지나도 미체결이면 계좌 미체결 목록으로 정리 시도 (초)
+
+# DRY_RUN 모의 계좌 (실제 계좌에 접근하지 않고 로직만 검증)
+DRY_RUN_START_CASH = 1_000_000
+
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state_nh.json")
 
 os.environ["NHPLUG_BASE_URL"] = (
@@ -63,9 +84,15 @@ os.environ["NHPLUG_BASE_URL"] = (
 
 # 상태 변수
 trailing_state = {}      # {code: {"half_sold": bool, "trailing_active": bool, "peak_pnl": float}}
-bot_managed_qty = {}     # {code: int} 봇이 직접 매수한 수량만 관리
-pending_orders = {}      # {code: {"side": "buy"|"sell", "qty": int, "ts": float}}
+bot_managed_qty = {}     # {code: int} 봇이 직접 매수한(=실제 체결된) 수량만 관리
+pending_orders = {}      # {code: {"side","qty","remaining_qty","filled_qty","ts","order_no","price_ref","avg_price","before_qty","reason"}}
+last_order_ts = {}       # {code: float} 중복 주문 쿨다운용 마지막 주문 시각
+dry_run_positions = {}   # {code: {"qty": int, "avg_price": float}} DRY_RUN 모의 보유
+dry_run_cash = float(DRY_RUN_START_CASH)  # DRY_RUN 모의 예수금
 daily_trades = []
+daily_buys = 0
+daily_stop_losses = 0
+daily_realized_pnl_krw = 0.0
 summary_sent_today = False
 ignored_codes = set()    # 기존 장기 보유 종목 보호 목록
 
@@ -76,6 +103,11 @@ REPORT_TO_EMAIL = os.getenv("REPORT_TO_EMAIL", NAVER_EMAIL)
 
 def current_mode_tag() -> str:
     return "DRY_RUN" if DRY_RUN else ("MOCK" if USE_MOCK else "LIVE")
+
+
+def account_access_allowed() -> bool:
+    """계좌/외부 계정 접근 허용 여부. DRY_RUN에서는 기본 차단(공개 시세 조회만 허용)."""
+    return (not DRY_RUN) or DRY_RUN_ALLOW_ACCOUNT_READ
 
 
 def load_state() -> dict:
@@ -89,7 +121,7 @@ def load_state() -> dict:
         return {}
 
 
-def save_state(daily_buys: int, daily_stop_losses: int, daily_realized_pnl_krw: float, last_day_str: str):
+def save_state(last_day_str: str):
     data = {
         "last_day": last_day_str,
         "mode_tag": current_mode_tag(),
@@ -101,6 +133,10 @@ def save_state(daily_buys: int, daily_stop_losses: int, daily_realized_pnl_krw: 
         "bot_managed_qty": bot_managed_qty,
         "trailing_state": trailing_state,
         "daily_trades": daily_trades,
+        "pending_orders": pending_orders,
+        "last_order_ts": last_order_ts,
+        "dry_run_positions": dry_run_positions,
+        "dry_run_cash": dry_run_cash,
     }
     try:
         tmp_file = f"{STATE_FILE}.tmp"
@@ -128,7 +164,10 @@ def normalize_acct(val: str) -> str:
 
 
 def verify_account_type() -> bool:
-    """/n2/acctinfo 로 계좌유형(03=모의, 01/02=실계좌) 검증"""
+    """/n2/acctinfo 로 계좌유형(03=모의, 01/02=실계좌) 검증 (DRY_RUN에서는 계좌 접근 안 함)"""
+    if not account_access_allowed():
+        print("[DRY_RUN] 계좌유형 확인(/n2/acctinfo) 생략 - 계좌 접근 차단 상태")
+        return True
     target = normalize_acct(ACCOUNT_NO)
     try:
         res = call("/n2/acctinfo", {})
@@ -139,34 +178,369 @@ def verify_account_type() -> bool:
             if normalize_acct(row.get("acct_no", "")) == target:
                 acct_type = str(row.get("acct_type", "")).strip()
                 if USE_MOCK and acct_type != "03":
-                    msg = f"[계좌불일치] USE_MOCK=True인데 계좌({ACCOUNT_NO})가 모의투자(03)가 아닙니다(acct_type={acct_type})."
+                    msg = f"[계좌불일치] USE_MOCK=True인데 계좌가 모의투자(03)가 아닙니다(acct_type={acct_type})."
                     print(msg)
                     return DRY_RUN
                 if not USE_MOCK and acct_type not in ("01", "02"):
-                    msg = f"[계좌불일치] USE_MOCK=False인데 계좌({ACCOUNT_NO})가 실계좌(01/02)가 아닙니다(acct_type={acct_type})."
+                    msg = f"[계좌불일치] USE_MOCK=False인데 계좌가 실계좌(01/02)가 아닙니다(acct_type={acct_type})."
                     print(msg)
                     return DRY_RUN
-                print(f"[계좌확인] {ACCOUNT_NO} (acct_type={acct_type}, MOCK={USE_MOCK})")
+                print(f"[계좌확인] acct_type={acct_type} (MOCK={USE_MOCK})")
                 return True
-        print(f"[계좌미확인] /n2/acctinfo 목록에서 계좌({ACCOUNT_NO})를 찾지 못했습니다.")
+        print("[계좌미확인] /n2/acctinfo 목록에서 계좌를 찾지 못했습니다.")
         return DRY_RUN
     except Exception as e:
         print(f"[계좌검증오류] 계좌유형 자동조회 실패({e})")
         return DRY_RUN
 
 
+# =========================================================================
+# 미체결(pending) 추적
+# =========================================================================
 def is_order_pending(code: str) -> bool:
+    """미체결 주문이 살아 있거나, 방금 주문해서 쿨다운 중이면 True"""
     info = pending_orders.get(code)
-    if not info:
-        return False
-    if (time.time() - info["ts"]) < ORDER_COOLDOWN_SEC:
+    if info and float(info.get("remaining_qty", 0)) > 0:
         return True
-    del pending_orders[code]
+    ts = float(last_order_ts.get(code, 0) or 0)
+    if ts and (time.time() - ts) < ORDER_COOLDOWN_SEC:
+        return True
     return False
 
 
+def count_open_positions(managed_holdings: dict) -> int:
+    """현재 보유(봇 관리) 종목 + 미체결 매수 예약 종목 수 = 한도 계산에 쓰는 실제 점유 칸"""
+    codes = set(managed_holdings.keys())
+    codes |= {c for c, q in bot_managed_qty.items() if int(q) > 0}
+    codes |= {
+        c for c, o in pending_orders.items()
+        if o.get("side") == "buy" and float(o.get("remaining_qty", 0)) > 0
+    }
+    return len(codes)
+
+
+def restore_pending_orders(saved_pending: dict):
+    """재시작 시 저장된 미체결 주문을 복원해 보유 한도 계산에 반영"""
+    if not isinstance(saved_pending, dict):
+        return
+    now = time.time()
+    restored = 0
+    for code, info in saved_pending.items():
+        if not isinstance(info, dict):
+            continue
+        try:
+            remaining = float(info.get("remaining_qty", info.get("qty", 0)) or 0)
+        except Exception:
+            continue
+        if remaining <= 0:
+            continue
+        # 너무 오래된 기록은 버린다(체결 여부는 계좌 미체결 조회로 다시 맞춘다)
+        if now - float(info.get("ts", 0) or 0) > PENDING_STALE_SEC * 4:
+            continue
+        pending_orders[code] = {
+            "side": info.get("side", "buy"),
+            "qty": int(float(info.get("qty", remaining) or remaining)),
+            "remaining_qty": int(remaining),
+            "filled_qty": int(float(info.get("filled_qty", 0) or 0)),
+            "ts": float(info.get("ts", now) or now),
+            "order_no": str(info.get("order_no", "") or ""),
+            "price_ref": float(info.get("price_ref", 0) or 0),
+            "avg_price": float(info.get("avg_price", 0) or 0),
+            "before_qty": info.get("before_qty"),
+            "reason": info.get("reason", "재시작 복원"),
+        }
+        restored += 1
+    if restored:
+        print(f"[재시작] 저장된 미체결 주문 {restored}건을 보유 한도 계산에 반영합니다.")
+
+
+def fetch_unfilled_rows():
+    """계좌의 미체결 주문 목록(Output_0 배열). 조회 실패/불가면 None(=알 수 없음)"""
+    if not account_access_allowed():
+        print("[DRY_RUN] 계좌 미체결 주문 조회 생략")
+        return None
+    try:
+        res = call("/krstock/inquiry/v1/dailyOrderExecution", {
+            "orr_dt": datetime.now().strftime("%Y%m%d"),
+            "act_no": ACCOUNT_NO,
+            "orr_mkt_cd": "00",
+            "ost_cns_dit": "2",   # 2.미체결
+        })
+    except Exception as e:
+        print(f"[미체결조회오류] {e}")
+        return None
+    if not isinstance(res, dict):
+        return None
+    rows = res.get("Output_0")
+    if isinstance(rows, dict):
+        rows = [rows]
+    if rows is None:
+        # 응답 블록은 데이터가 있을 때만 내려온다 → 오류 메시지가 아니면 '조회 0건(미체결 없음)'으로 본다
+        rsp_msg = str(res.get("rsp_msg", "") or "")
+        if any(w in rsp_msg for w in ("오류", "실패", "거부", "불가", "부족")):
+            print(f"[미체결조회] 조회 실패: {rsp_msg}")
+            return None
+        return []
+    return rows
+
+
+def sync_unfilled_orders_from_account() -> int:
+    """재시작 직후 계좌 미체결 주문을 pending_orders에 반영 (한도 초과 방지)"""
+    rows = fetch_unfilled_rows()
+    if rows is None:
+        return 0
+    added = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("iem_cd", "") or "").strip()
+        if not code or code in pending_orders:
+            continue
+        sby_nm = str(row.get("sby_dit_cd_nm", "") or "")
+        if "매수" in sby_nm:
+            side = "buy"
+        elif "매도" in sby_nm:
+            side = "sell"
+        else:
+            continue
+        try:
+            ord_qty = int(float(row.get("orr_qty") or 0))
+            cns_qty = int(float(row.get("tot_cns_qty") or 0))
+            remain = int(float(row.get("ny_cns_qty") or 0))
+        except Exception:
+            continue
+        if remain <= 0:
+            remain = max(0, ord_qty - cns_qty)
+        if remain <= 0:
+            continue
+        pending_orders[code] = {
+            "side": side,
+            "qty": ord_qty or remain,
+            "remaining_qty": remain,
+            "filled_qty": cns_qty,
+            "ts": time.time(),
+            "order_no": str(row.get("itg_orr_no", "") or "").strip(),
+            "price_ref": float(row.get("orr_pr") or 0),
+            "avg_price": 0.0,
+            "before_qty": None,
+            "reason": "계좌 미체결 동기화",
+        }
+        added += 1
+        print(f"[미체결동기화] {code} {side} {remain}주 미체결 주문 → 보유 한도 계산에 반영")
+    return added
+
+
+def query_order_fill(code: str, order_no: str, ordered_qty: int):
+    """주문체결조회로 실제 체결수량·체결가·남은 수량 확인. 확인 불가면 None"""
+    if not account_access_allowed():
+        return None
+    if not order_no:
+        # 주문번호가 없으면 하루 전체 체결내역에서 엉뚱한 주문을 집어올 수 있다 → 잔고 대조로 넘긴다
+        return None
+    try:
+        res = call("/krstock/inquiry/v1/dailyOrderExecution", {
+            "orr_dt": datetime.now().strftime("%Y%m%d"),
+            "act_no": ACCOUNT_NO,
+            "itg_orr_no": order_no,
+            "orr_mkt_cd": "00",
+            "ost_cns_dit": "0",   # 0.전체(체결+미체결)
+        })
+    except Exception as e:
+        print(f"[체결조회오류] {code} {order_no}: {e}")
+        return None
+    if not isinstance(res, dict):
+        return None
+    rows = res.get("Output_0")
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not rows:
+        return None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_no = str(row.get("itg_orr_no", "") or "").strip()
+        if order_no and row_no and row_no != str(order_no).strip():
+            continue
+        row_code = str(row.get("iem_cd", "") or "").strip()
+        if code and row_code and row_code != code:
+            continue
+        try:
+            filled = int(float(row.get("tot_cns_qty") or 0))
+            avg = float(row.get("cns_avg_uit_pr") or 0)
+            row_qty = int(float(row.get("orr_qty") or ordered_qty))
+        except Exception:
+            continue
+        remain_raw = row.get("ny_cns_qty")
+        try:
+            remain = int(float(remain_raw)) if remain_raw not in (None, "") else max(0, row_qty - filled)
+        except Exception:
+            remain = max(0, row_qty - filled)
+        return {
+            "filled_qty": filled,
+            "fill_price": avg,
+            "remaining_qty": remain,
+            "order_qty": row_qty,
+            "rejected": str(row.get("orr_rjt_rsn_cd_nm", "") or "").strip(),
+            "source": "체결조회",
+        }
+    return None
+
+
+def balance_based_fill(code: str, side: str, before_qty):
+    """주문체결조회가 안 될 때 잔고 변화로 체결수량 대조"""
+    try:
+        h = get_holdings()
+    except Exception as e:
+        print(f"[잔고대조오류] {code}: {e}")
+        return None
+    now_qty = int(h.get(code, {}).get("qty", 0)) if code in h else 0
+    base = int(before_qty) if before_qty is not None else 0
+    delta = now_qty - base
+    if side == "buy" and delta > 0:
+        return {"filled_qty": delta, "fill_price": 0.0, "remaining_qty": None, "source": "잔고대조"}
+    if side == "sell" and delta < 0:
+        return {"filled_qty": -delta, "fill_price": 0.0, "remaining_qty": None, "source": "잔고대조"}
+    return None
+
+
+def record_fill(code: str, side: str, filled_qty, fill_price, avg_price: float = 0.0, source: str = "") -> int:
+    """'실제 체결'된 수량만 보유 수량·실현손익에 반영한다. 체결 0주면 아무것도 바꾸지 않는다."""
+    global daily_realized_pnl_krw, dry_run_cash
+    try:
+        filled_qty = int(filled_qty)
+    except Exception:
+        return 0
+    if filled_qty <= 0:
+        return 0
+    fill_price = float(fill_price or 0)
+    prev = int(bot_managed_qty.get(code, 0))
+    if side == "buy":
+        bot_managed_qty[code] = prev + filled_qty
+        if DRY_RUN:
+            pos = dry_run_positions.get(code, {"qty": 0, "avg_price": 0.0})
+            new_qty = int(pos["qty"]) + filled_qty
+            new_avg = (
+                (float(pos["avg_price"]) * int(pos["qty"]) + fill_price * filled_qty) / new_qty
+                if new_qty > 0 else 0.0
+            )
+            dry_run_positions[code] = {"qty": new_qty, "avg_price": new_avg}
+            dry_run_cash = float(dry_run_cash) - fill_price * filled_qty
+    else:
+        bot_managed_qty[code] = max(0, prev - filled_qty)
+        if avg_price > 0 and fill_price > 0:
+            daily_realized_pnl_krw += (fill_price - avg_price) * filled_qty
+        if DRY_RUN:
+            pos = dry_run_positions.get(code)
+            if pos:
+                pos["qty"] = max(0, int(pos["qty"]) - filled_qty)
+                if pos["qty"] <= 0:
+                    dry_run_positions.pop(code, None)
+                dry_run_cash = float(dry_run_cash) + fill_price * filled_qty
+    print(f"[체결반영] {code} {side.upper()} {filled_qty}주 @{fill_price:,.0f}원 (근거={source or '확인'}) "
+          f"→ 봇관리 {bot_managed_qty.get(code, 0)}주")
+    return filled_qty
+
+
+def confirm_pending_order(code: str, before_qty=None, out: dict = None) -> dict:
+    """접수된 주문의 실제 체결을 확인해 반영. 미체결/부분체결은 pending에 남긴다."""
+    global daily_realized_pnl_krw
+    info = pending_orders.get(code)
+    if not info:
+        return out or {"accepted": True, "filled_qty": 0, "fill_price": 0.0, "pending_qty": 0, "order_no": ""}
+    out = out or {
+        "accepted": True,
+        "filled_qty": 0,
+        "fill_price": 0.0,
+        "pending_qty": int(float(info.get("remaining_qty", 0))),
+        "order_no": info.get("order_no", ""),
+    }
+    order_no = str(info.get("order_no", "") or "")
+    ordered_qty = int(float(info.get("qty", 0) or 0))
+
+    time.sleep(ORDER_FILL_WAIT_SEC)
+    q = None
+    for _ in range(max(1, ORDER_FILL_RETRIES)):
+        q = query_order_fill(code, order_no, ordered_qty)
+        if q and (int(q.get("filled_qty", 0)) > 0 or int(q.get("remaining_qty") or 0) == 0):
+            break
+        time.sleep(ORDER_FILL_RETRY_INTERVAL_SEC)
+
+    if q is None:
+        q = balance_based_fill(code, info.get("side", "buy"), before_qty if before_qty is not None else info.get("before_qty"))
+
+    if q is None:
+        # 체결을 확인할 수 없으면 보유·손익을 건드리지 않고 예약만 유지한다(한도 계산에는 계속 포함).
+        stale = (time.time() - float(info.get("ts", 0) or 0)) > PENDING_STALE_SEC
+        if stale:
+            rows = fetch_unfilled_rows()
+            still_open = None
+            if rows is not None:
+                still_open = any(
+                    str(r.get("itg_orr_no", "") or "").strip() == order_no
+                    for r in rows if isinstance(r, dict)
+                )
+            if still_open is False:
+                pending_orders.pop(code, None)
+                print(f"[미체결정리] {code} {info.get('side')} {ordered_qty}주: 체결 미확인 + 계좌 미체결 목록에도 없음 "
+                      f"→ 추적만 종료(보유·손익 갱신 안 함)")
+                out["pending_qty"] = 0
+                return out
+        print(f"[미체결추적] {code} {info.get('side')} {ordered_qty}주: 체결 미확인 → pending 유지(보유·손익 갱신 안 함)")
+        out["pending_qty"] = int(float(info.get("remaining_qty", 0)))
+        return out
+
+    already = int(float(info.get("filled_qty", 0) or 0))
+    cumulative = int(q.get("filled_qty", 0) or 0)
+    filled_now = max(0, cumulative - already)
+    fill_price = float(q.get("fill_price") or 0) or float(info.get("price_ref", 0) or 0)
+    applied = record_fill(
+        code, info.get("side", "buy"), filled_now, fill_price,
+        avg_price=float(info.get("avg_price", 0) or 0), source=str(q.get("source", "")),
+    )
+    info["filled_qty"] = already + applied
+    remain = q.get("remaining_qty")
+    if remain is None:
+        remain = max(0, ordered_qty - int(info["filled_qty"]))
+    info["remaining_qty"] = int(remain)
+    if int(info["remaining_qty"]) <= 0:
+        pending_orders.pop(code, None)
+        if applied <= 0:
+            print(f"[체결없음] {code} {info.get('side')} 주문이 체결 없이 종료(취소/거부) → 보유·손익 갱신 안 함")
+    else:
+        tag = "부분체결" if applied > 0 else "미체결"
+        print(f"[{tag}] {code} {info.get('side')} 잔량 {info['remaining_qty']}주 미체결 → 계속 추적")
+    out.update(
+        filled_qty=applied,
+        fill_price=fill_price,
+        pending_qty=int(info.get("remaining_qty", 0)) if code in pending_orders else 0,
+    )
+    if applied > 0:
+        daily_trades.append(
+            f"{datetime.now().strftime('%H:%M:%S')} [체결] {info.get('side','').upper()} {code} "
+            f"{applied}주 @{fill_price:,.0f}원"
+        )
+    return out
+
+
+def reconcile_pending_orders(holdings: dict):
+    """남아 있는 미체결 주문의 체결 진행을 주기적으로 재확인"""
+    for code in list(pending_orders.keys()):
+        info = pending_orders.get(code)
+        if not info:
+            continue
+        before = int(holdings.get(code, {}).get("qty", 0)) if code in holdings else 0
+        confirm_pending_order(code, before_qty=before)
+        info = pending_orders.get(code)
+        if info and (time.time() - float(info.get("ts", 0) or 0)) > PENDING_STALE_SEC:
+            print(f"[미체결장기] {code} {info.get('side')} 잔량 {info.get('remaining_qty')}주 "
+                  f"- 한도 계산에 계속 포함(추가 매수 차단)")
+
+
+# =========================================================================
+# 일일정산 메일
+# =========================================================================
 def send_daily_summary(holdings: dict):
-    """오후 15:35 이후 하루 1통 일일정산 메일 발송"""
+    """오후 15:35 이후 하루 1통 일일정산 메일 발송 (DRY_RUN에서는 실제 발송 차단)"""
     today_str = datetime.now().strftime("%Y-%m-%d")
     lines = [
         f"[NH 자동매매 일일정산] {today_str} (DRY_RUN={DRY_RUN}, MOCK={USE_MOCK})",
@@ -186,6 +560,9 @@ def send_daily_summary(holdings: dict):
         lines.append("- 보유 종목 없음")
 
     body = "\n".join(lines)
+    if DRY_RUN:
+        print(f"[DRY_RUN] 일일정산 메일 발송 생략(SMTP 접속 안 함)\n{body}")
+        return
     if not (NAVER_EMAIL and NAVER_APP_PW and REPORT_TO_EMAIL):
         print(f"[일일정산-메일미설정]\n{body}")
         return
@@ -220,7 +597,7 @@ def is_buy_window() -> bool:
 
 
 def scan_leading_stocks(limit: int = 30) -> list[dict]:
-    """네이버 금융 상승 상위(코스피+코스닥)에서 후보 스캔"""
+    """네이버 금융 상승 상위(코스피+코스닥)에서 후보 스캔 (공개 시세 - DRY_RUN에서도 허용)"""
     candidates = []
     headers = {"User-Agent": "Mozilla/5.0"}
     urls = [
@@ -247,7 +624,7 @@ def scan_leading_stocks(limit: int = 30) -> list[dict]:
 
 
 def get_nh_quote(code: str) -> tuple[int, int]:
-    """NH API로 현재가, 당일 고가 조회 (Output_0 기준)"""
+    """NH API로 현재가, 당일 고가 조회 (Output_0 기준) - 공개 시세, DRY_RUN에서도 허용"""
     res = call("/krstock/quote/v1/currentPrice", {"iem_cd": code, "market_cd": "KRX"})
     o0 = res.get("Output_0") if isinstance(res, dict) else None
     if not isinstance(o0, dict):
@@ -258,7 +635,13 @@ def get_nh_quote(code: str) -> tuple[int, int]:
 
 
 def get_holdings_and_cash() -> tuple[dict, int]:
-    """NH 공식 SDK 잔고 + 예수금 조회 (/krstock/inquiry/v1/balance, aly_qut_cd='1' 필수)"""
+    """NH 공식 SDK 잔고 + 예수금 조회 (DRY_RUN에서는 모의 잔고 사용 - 계좌 접근 차단)"""
+    if not account_access_allowed():
+        pos = {c: {"qty": int(p["qty"]), "avg_price": float(p["avg_price"])}
+               for c, p in dry_run_positions.items() if int(p["qty"]) > 0}
+        print(f"[DRY_RUN] 모의 잔고 사용(현금 {int(dry_run_cash):,}원, 보유 {len(pos)}종목) - 계좌 조회 안 함")
+        return pos, int(dry_run_cash)
+
     res = call("/krstock/inquiry/v1/balance", {
         "act_no": ACCOUNT_NO,
         "bnc_bse_cd": "5",
@@ -280,8 +663,8 @@ def get_holdings_and_cash() -> tuple[dict, int]:
         items = [items]
     for item in items:
         code = (item.get("iem_cd") or item.get("pdno") or "").strip()
-        qty = int(float(item.get("hldg_qty") or item.get("bnc_qty") or 0))
-        avg = float(item.get("pchs_avg_pric") or item.get("avg_pchs_pr") or 0)
+        qty = int(float(item.get("itg_bnc_qty") or item.get("hldg_qty") or item.get("bnc_qty") or 0))
+        avg = float(item.get("phs_pr") or item.get("pchs_avg_pric") or item.get("avg_pchs_pr") or 0)
         if code and qty > 0:
             holdings[code] = {"qty": qty, "avg_price": avg}
     return holdings, cash
@@ -292,20 +675,37 @@ def get_holdings() -> dict:
     return holdings
 
 
-def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = "") -> bool:
-    """NH 공식 SDK 현금 매수/매도 (/krstock/order/v1/cashBuy, cashSell)"""
+def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = "",
+                ref_price: float = 0, avg_price: float = 0.0, before_qty=None) -> dict:
+    """주문을 보내고 '실제 체결'까지만 확인해서 반환한다.
+    접수(응답)만으로는 보유 수량·평균단가·실현손익을 절대 갱신하지 않는다.
+    반환: {"accepted", "filled_qty", "fill_price", "pending_qty", "order_no"}
+    """
+    out = {"accepted": False, "filled_qty": 0, "fill_price": 0.0, "pending_qty": 0, "order_no": ""}
+    try:
+        qty = int(qty)
+    except Exception:
+        return out
+    if qty <= 0:
+        return out
     if is_order_pending(code):
-        print(f"[중복방지] {code} 주문 쿨다운 중({ORDER_COOLDOWN_SEC}초)")
-        return False
+        print(f"[중복방지] {code} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
+        return out
 
     tag = "[DRY_RUN]" if DRY_RUN else ("[모의]" if USE_MOCK else "[실주문]")
     now_str = datetime.now().strftime("%H:%M:%S")
     price_str = "시장가" if price == 0 else f"{price:,}원"
+
     if DRY_RUN:
+        fill_price = float(price or ref_price or 0)
+        print(f"[DRY_RUN] {side.upper()} {code} | {qty}주 | {price_str} | 가상체결 {fill_price:,.0f}원 "
+              f"(실제 주문·계좌접근 없음)")
+        applied = record_fill(code, side, qty, fill_price, avg_price=avg_price, source="DRY_RUN 가상체결")
+        out.update(accepted=True, filled_qty=applied, fill_price=fill_price, pending_qty=0,
+                   order_no=f"DRY-{int(time.time())}")
         daily_trades.append(f"{now_str} {tag} {side.upper()} {code} {qty}주 ({price_str}) {reason}".strip())
-        print(f"[DRY_RUN] {side.upper()} {code} | {qty}주 | {price_str}")
-        pending_orders[code] = {"side": side, "qty": qty, "ts": time.time()}
-        return True
+        last_order_ts[code] = time.time()
+        return out
 
     endpoint = "/krstock/order/v1/cashBuy" if side == "buy" else "/krstock/order/v1/cashSell"
     is_market = (price == 0)
@@ -330,25 +730,164 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
     print(f"[주문응답] {side.upper()} {code} {qty}주 -> [{rsp_cd}] {msg_str} | {o0}")
     if not o0 or any(w in msg_str for w in bad_words):
         print(f"[주문실패] {code} 주문 거부/실패: {msg_str}")
-        return False
+        return out
 
-    pending_orders[code] = {"side": side, "qty": qty, "ts": time.time()}
-    daily_trades.append(f"{now_str} {tag} {side.upper()} {code} {qty}주 ({price_str}) {reason}".strip())
-    return True
+    order_no = ""
+    if isinstance(o0, dict):
+        order_no = str(o0.get("mkt_orr_no") or o0.get("itg_orr_no") or "").strip()
+    # 접수 = '예약'으로만 기록 (체결 전에는 보유·손익을 갱신하지 않는다)
+    pending_orders[code] = {
+        "side": side,
+        "qty": qty,
+        "remaining_qty": qty,
+        "filled_qty": 0,
+        "ts": time.time(),
+        "order_no": order_no,
+        "price_ref": float(price or ref_price or 0),
+        "avg_price": float(avg_price or 0),
+        "before_qty": before_qty,
+        "reason": reason,
+    }
+    last_order_ts[code] = time.time()
+    daily_trades.append(f"{now_str} {tag} {side.upper()} {code} {qty}주 ({price_str}) 접수 {reason}".strip())
+    out.update(accepted=True, order_no=order_no, pending_qty=qty)
+    return confirm_pending_order(code, before_qty=before_qty, out=out)
+
+
+# =========================================================================
+# 매도 감시 / 신규 매수
+# =========================================================================
+def monitor_positions(managed_holdings: dict):
+    """봇이 실제로 산 수량만 분할 익절 / 트레일링 스탑 / 손절 감시"""
+    global daily_stop_losses
+    for code, pos in list(managed_holdings.items()):
+        if is_order_pending(code):
+            continue
+        cur, _ = get_nh_quote(code)
+        if cur <= 0:
+            continue
+        qty = int(pos["qty"])
+        if qty <= 0:
+            continue
+        pnl = ((cur - pos["avg_price"]) / pos["avg_price"]) * 100 if pos["avg_price"] > 0 else 0.0
+        st = trailing_state.setdefault(code, {"half_sold": False, "trailing_active": False, "peak_pnl": pnl})
+        if pnl > st["peak_pnl"]:
+            st["peak_pnl"] = pnl
+
+        print(f"[보유] {code} {qty}주 | 평단 {pos['avg_price']:,.0f} | 현재 {cur:,} "
+              f"({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%)")
+
+        def _sell(sell_qty: int, why: str) -> dict:
+            return place_order("sell", code, sell_qty, price=0, reason=why,
+                               ref_price=cur, avg_price=pos["avg_price"], before_qty=pos["qty"])
+
+        # 손절
+        if pnl <= STOP_LOSS_PCT:
+            print(f"🛑 {code} 손절({STOP_LOSS_PCT}%) 이탈 -> {qty}주 전량 매도")
+            res = _sell(qty, f"손절 {pnl:+.2f}%")
+            if res["filled_qty"] > 0:
+                daily_stop_losses += 1
+            continue
+
+        # 최종 목표 익절 (+10%)
+        if pnl >= FINAL_TAKE_PROFIT_PCT:
+            print(f"🚀 {code} 최종 목표({FINAL_TAKE_PROFIT_PCT}%) 도달 -> {qty}주 전량 매도")
+            _sell(qty, f"목표익절 {pnl:+.2f}%")
+            continue
+
+        # 1차 익절 (+4.5%)
+        if not st["trailing_active"] and pnl >= FIRST_TAKE_PROFIT_PCT:
+            if qty >= 2:
+                sell_qty = max(1, qty // 2)
+                print(f"🎯 {code} 1차 익절({FIRST_TAKE_PROFIT_PCT}%) -> {sell_qty}주 절반 매도")
+                res = _sell(sell_qty, f"1차익절 {pnl:+.2f}%")
+                if res["filled_qty"] > 0:
+                    st["half_sold"] = True
+                    st["trailing_active"] = True
+            else:
+                print(f"🎯 {code} +4.5% 도달 (1주 보유라 절반매도 생략, 트레일링 추적 시작)")
+                st["trailing_active"] = True
+            continue
+
+        # 트레일링 스탑 (최고 수익률 대비 -2.0% 하락 시 잔여 전량 매도)
+        if st["trailing_active"] and (st["peak_pnl"] - pnl) >= TRAILING_DROP_PCT:
+            print(f"📉 {code} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%) -> {qty}주 전량 매도")
+            _sell(qty, f"트레일링 {pnl:+.2f}%")
+
+
+def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int, candidates=None) -> int:
+    """신규 주도주 눌림목 스캔 및 매수.
+    매수 주문을 넣은 직후마다 '보유 + 미체결 매수 예약'을 다시 계산해 MAX_HOLDINGS를 넘지 않는다.
+    """
+    global daily_buys
+    if not (
+        is_buy_window()
+        and daily_buys < MAX_DAILY_BUYS
+        and daily_stop_losses < MAX_DAILY_STOP_LOSSES
+        and daily_realized_pnl_krw > MAX_DAILY_LOSS_KRW
+    ):
+        return 0
+    if count_open_positions(managed_holdings) >= MAX_HOLDINGS:
+        return 0
+
+    if candidates is None:
+        candidates = scan_leading_stocks(limit=25)
+
+    bought = 0
+    for c in candidates:
+        # 후보를 볼 때마다 한도를 다시 센다(직전 매수/미체결 예약 포함) → 순회 중 초과 불가
+        if count_open_positions(managed_holdings) >= MAX_HOLDINGS:
+            print(f"[한도] 최대 보유 {MAX_HOLDINGS}종목 도달(보유+미체결 예약) → 후보 순회 중단")
+            break
+        if daily_buys >= MAX_DAILY_BUYS:
+            print(f"[한도] 하루 최대 매수 {MAX_DAILY_BUYS}회 도달 → 후보 순회 중단")
+            break
+        code = c["code"]
+        if code in all_holdings or code in ignored_codes or code in bot_managed_qty or is_order_pending(code):
+            continue
+        cur, high = get_nh_quote(code)
+        if cur <= 0 or high <= 0 or cur > high:
+            continue
+        from_high_pct = ((cur - high) / high) * 100
+        if not (PULLBACK_MIN_PCT <= from_high_pct <= PULLBACK_MAX_PCT):
+            continue
+        # 예수금(DRY_RUN에서는 모의 예수금)을 넘지 않게 매수 금액 계산
+        budget = min(MAX_BUDGET_PER_STOCK, max(0, available_cash - MIN_CASH_RESERVE_KRW))
+        qty = int(budget // cur)
+        if qty < 1:
+            continue
+        print(f"⚡ [스캔포착] {c['name']}({code}) 고점대비 {from_high_pct:.2f}% 눌림 -> {qty}주 매수")
+        res = place_order("buy", code, qty, price=cur, reason=f"눌림 {from_high_pct:.2f}%", ref_price=cur)
+        if res["accepted"]:
+            daily_buys += 1
+            bought += 1
+            spent = res["filled_qty"] * (res["fill_price"] or cur)
+            if spent <= 0:
+                spent = qty * cur   # 미체결 예약분도 예수금에서 빼 둔다
+            available_cash = max(0, available_cash - int(spent))
+            if count_open_positions(managed_holdings) >= MAX_HOLDINGS:
+                print(f"[한도] 매수 접수 후 보유+미체결 예약이 {MAX_HOLDINGS}종목 도달 → 즉시 중단")
+                break
+    return bought
 
 
 def run_bot():
     global summary_sent_today, ignored_codes, bot_managed_qty, trailing_state, daily_trades
-    if not ACCOUNT_NO:
+    global daily_buys, daily_stop_losses, daily_realized_pnl_krw, dry_run_positions, dry_run_cash
+    if not ACCOUNT_NO and account_access_allowed():
         print("[중단] .env 파일에 NH_ACCOUNT_NO가 비어 있습니다.")
         return
+    if not ACCOUNT_NO:
+        print("[DRY_RUN] NH_ACCOUNT_NO 없이 모의 모드로 실행합니다(계좌 접근 없음).")
 
     if not verify_account_type():
         return
 
     today_str = datetime.now().strftime("%Y-%m-%d")
     saved = load_state()
-    if saved.get("last_day") == today_str and saved.get("mode_tag") == current_mode_tag():
+    mode_matches = saved.get("mode_tag") == current_mode_tag()
+    same_day = saved.get("last_day") == today_str and mode_matches
+    if same_day:
         daily_buys = int(saved.get("daily_buys", 0))
         daily_stop_losses = int(saved.get("daily_stop_losses", 0))
         daily_realized_pnl_krw = float(saved.get("daily_realized_pnl_krw", saved.get("daily_realized_loss_krw", 0.0)))
@@ -362,19 +901,43 @@ def run_bot():
         daily_trades = []
 
     ignored_codes = set(saved.get("ignored_codes", []))
-    bot_managed_qty = {k: int(v) for k, v in dict(saved.get("bot_managed_qty", {})).items() if int(v) > 0}
-    trailing_state = dict(saved.get("trailing_state", {}))
+    if mode_matches:
+        bot_managed_qty = {k: int(v) for k, v in dict(saved.get("bot_managed_qty", {})).items() if int(v) > 0}
+        trailing_state = dict(saved.get("trailing_state", {}))
+        last_order_ts.clear()
+        for k, v in dict(saved.get("last_order_ts", {})).items():
+            try:
+                last_order_ts[k] = float(v)
+            except Exception:
+                continue
+        restore_pending_orders(saved.get("pending_orders", {}))
+    else:
+        bot_managed_qty = {}
+        trailing_state = {}
+        pending_orders.clear()
+        last_order_ts.clear()
+    if DRY_RUN:
+        dry_run_positions = {
+            k: {"qty": int(float(v.get("qty", 0))), "avg_price": float(v.get("avg_price", 0))}
+            for k, v in dict(saved.get("dry_run_positions", {})).items()
+            if isinstance(v, dict) and float(v.get("qty", 0)) > 0
+        } if mode_matches else {}
+        dry_run_cash = float(saved.get("dry_run_cash", DRY_RUN_START_CASH)) if mode_matches else float(DRY_RUN_START_CASH)
     last_day = datetime.now().date()
 
     print(f"=== NH 자동 스캐너+트레일링 봇 시작 (DRY_RUN={DRY_RUN}, MOCK={USE_MOCK}) ===")
 
     try:
         initial = get_holdings()
-        newly_ignored = set(initial.keys()) - set(bot_managed_qty.keys())
-        ignored_codes.update(newly_ignored)
-        if ignored_codes:
-            print(f"[보호] 기존 보유 종목은 매매 제외됨: {', '.join(sorted(ignored_codes))}")
-        save_state(daily_buys, daily_stop_losses, daily_realized_pnl_krw, today_str)
+        if account_access_allowed():
+            newly_ignored = set(initial.keys()) - set(bot_managed_qty.keys())
+            ignored_codes.update(newly_ignored)
+            if ignored_codes:
+                print(f"[보호] 기존 보유 종목은 매매 제외됨: {', '.join(sorted(ignored_codes))}")
+            synced = sync_unfilled_orders_from_account()
+            if synced:
+                print(f"[재시작] 계좌 미체결 주문 {synced}건 반영 → 보유 한도 {MAX_HOLDINGS}종목 계산에 포함")
+        save_state(today_str)
     except Exception as e:
         print(f"[중단] 초기 잔고 조회 실패로 안전을 위해 종료합니다: {e}")
         return
@@ -392,7 +955,7 @@ def run_bot():
                 daily_trades.clear()
                 summary_sent_today = False
                 last_day = today
-                save_state(daily_buys, daily_stop_losses, daily_realized_pnl_krw, today_str)
+                save_state(today_str)
 
             if not is_market_open():
                 if now.weekday() < 5 and (now.hour * 100 + now.minute) >= 1535 and not summary_sent_today:
@@ -407,12 +970,14 @@ def run_bot():
                         managed_h = {}
                     send_daily_summary(managed_h)
                     summary_sent_today = True
-                    save_state(daily_buys, daily_stop_losses, daily_realized_pnl_krw, today_str)
+                    save_state(today_str)
                 print(f"[{now.strftime('%H:%M:%S')}] 장 운영시간 외 대기 중")
                 time.sleep(CHECK_INTERVAL_SEC)
                 continue
 
             holdings, available_cash = get_holdings_and_cash()
+            reconcile_pending_orders(holdings)
+
             managed_holdings = {}
             for c, p in holdings.items():
                 if c in bot_managed_qty and c not in ignored_codes:
@@ -425,92 +990,16 @@ def run_bot():
                 if c not in managed_holdings:
                     del trailing_state[c]
             for c in list(bot_managed_qty.keys()):
-                if c not in holdings and not DRY_RUN and not is_order_pending(c):
+                if c not in holdings and not is_order_pending(c):
                     del bot_managed_qty[c]
 
-            # 1. 봇이 매수한 수량만 분할 익절 / 트레일링 스탑 / 손절 감시
-            for code, pos in list(managed_holdings.items()):
-                if is_order_pending(code):
-                    continue
-                cur, _ = get_nh_quote(code)
-                if cur <= 0:
-                    continue
-                qty = pos["qty"]
-                pnl = ((cur - pos["avg_price"]) / pos["avg_price"]) * 100
-                st = trailing_state.setdefault(code, {"half_sold": False, "trailing_active": False, "peak_pnl": pnl})
-                if pnl > st["peak_pnl"]:
-                    st["peak_pnl"] = pnl
+            # 1. 봇이 실제 체결로 보유한 수량만 분할 익절 / 트레일링 스탑 / 손절 감시
+            monitor_positions(managed_holdings)
 
-                print(f"[보유] {code} {qty}주 | 평단 {pos['avg_price']:,.0f} | 현재 {cur:,} ({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%)")
+            # 2. 신규 주도주 눌림목 스캔 및 매수 (횟수·손절횟수·일일손실액 서킷브레이커 + 예수금 + 보유 한도)
+            scan_and_buy(managed_holdings, holdings, available_cash)
 
-                # 손절
-                if pnl <= STOP_LOSS_PCT:
-                    print(f"🛑 {code} 손절({STOP_LOSS_PCT}%) 이탈 -> {qty}주 전량 매도")
-                    if place_order("sell", code, qty, price=0, reason=f"손절 {pnl:+.2f}%"):
-                        daily_stop_losses += 1
-                        daily_realized_pnl_krw += (cur - pos["avg_price"]) * qty
-                        bot_managed_qty[code] = max(0, bot_managed_qty[code] - qty)
-                    continue
-
-                # 최종 목표 익절 (+10%)
-                if pnl >= FINAL_TAKE_PROFIT_PCT:
-                    print(f"🚀 {code} 최종 목표({FINAL_TAKE_PROFIT_PCT}%) 도달 -> {qty}주 전량 매도")
-                    if place_order("sell", code, qty, price=0, reason=f"목표익절 {pnl:+.2f}%"):
-                        daily_realized_pnl_krw += (cur - pos["avg_price"]) * qty
-                        bot_managed_qty[code] = max(0, bot_managed_qty[code] - qty)
-                    continue
-
-                # 1차 익절 (+4.5%)
-                if not st["trailing_active"] and pnl >= FIRST_TAKE_PROFIT_PCT:
-                    if qty >= 2:
-                        sell_qty = max(1, qty // 2)
-                        print(f"🎯 {code} 1차 익절({FIRST_TAKE_PROFIT_PCT}%) -> {sell_qty}주 절반 매도")
-                        if place_order("sell", code, sell_qty, price=0, reason=f"1차익절 {pnl:+.2f}%"):
-                            st["half_sold"] = True
-                            st["trailing_active"] = True
-                            daily_realized_pnl_krw += (cur - pos["avg_price"]) * sell_qty
-                            bot_managed_qty[code] = max(0, bot_managed_qty[code] - sell_qty)
-                    else:
-                        print(f"🎯 {code} +4.5% 도달 (1주 보유라 절반매도 생략, 트레일링 추적 시작)")
-                        st["trailing_active"] = True
-                    continue
-
-                # 트레일링 스탑 (최고 수익률 대비 -2.0% 하락 시 잔여 전량 매도)
-                if st["trailing_active"] and (st["peak_pnl"] - pnl) >= TRAILING_DROP_PCT:
-                    print(f"📉 {code} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%) -> {qty}주 전량 매도")
-                    if place_order("sell", code, qty, price=0, reason=f"트레일링 {pnl:+.2f}%"):
-                        daily_realized_pnl_krw += (cur - pos["avg_price"]) * qty
-                        bot_managed_qty[code] = max(0, bot_managed_qty[code] - qty)
-
-            # 2. 신규 주도주 눌림목 스캔 및 매수 (횟수·손절횟수·일일손실액 서킷브레이커 + 예수금 확인)
-            if (
-                is_buy_window()
-                and len(managed_holdings) < MAX_HOLDINGS
-                and daily_buys < MAX_DAILY_BUYS
-                and daily_stop_losses < MAX_DAILY_STOP_LOSSES
-                and daily_realized_pnl_krw > MAX_DAILY_LOSS_KRW
-            ):
-                for c in scan_leading_stocks(limit=25):
-                    code = c["code"]
-                    if code in holdings or code in ignored_codes or code in bot_managed_qty or is_order_pending(code):
-                        continue
-                    if len(managed_holdings) >= MAX_HOLDINGS or daily_buys >= MAX_DAILY_BUYS:
-                        break
-                    cur, high = get_nh_quote(code)
-                    if cur <= 0 or high <= 0 or cur > high:
-                        continue
-                    from_high_pct = ((cur - high) / high) * 100
-                    if PULLBACK_MIN_PCT <= from_high_pct <= PULLBACK_MAX_PCT:
-                        budget = min(MAX_BUDGET_PER_STOCK, max(0, available_cash - MIN_CASH_RESERVE_KRW)) if not DRY_RUN else MAX_BUDGET_PER_STOCK
-                        qty = int(budget // cur)
-                        if qty >= 1:
-                            print(f"⚡ [스캔포착] {c['name']}({code}) 고점대비 {from_high_pct:.2f}% 눌림 -> {qty}주 매수")
-                            if place_order("buy", code, qty, price=cur, reason=f"눌림 {from_high_pct:.2f}%"):
-                                bot_managed_qty[code] = qty
-                                daily_buys += 1
-                                available_cash = max(0, available_cash - qty * cur)
-
-            save_state(daily_buys, daily_stop_losses, daily_realized_pnl_krw, today_str)
+            save_state(today_str)
             consecutive_errors = 0
 
         except NhplugError as e:
