@@ -34,6 +34,7 @@ import json
 import os
 import time
 import smtplib
+from email.header import Header
 from email.mime.text import MIMEText
 from datetime import datetime
 
@@ -46,14 +47,14 @@ load_dotenv()
 # ========================
 # 1. 안전장치 및 기본 설정
 # ========================
-DRY_RUN = True          # True: 테스트 로그만 / False: 실제 주문 전송
-USE_MOCK = True         # True: 모의투자(moapi) / False: 실계좌(api)
+DRY_RUN = False         # True: 테스트 로그만 / False: 실제 주문 전송
+USE_MOCK = False        # True: 모의투자(moapi) / False: 실계좌(api)
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
 MAX_BUDGET_PER_STOCK = 450_000   # 종목당 매수 금액 (원) - 30~40만원대 주도주 포함
-MAX_HOLDINGS = 2                 # 동시 최대 보유 종목 수
-MAX_DAILY_BUYS = 4               # 하루 최대 신규 매수 횟수 (익절 후 회전 포함)
+MAX_HOLDINGS = 4                 # 동시 최대 보유 종목 수 (이관 종목 포함)
+MAX_DAILY_BUYS = 10              # 하루 최대 신규 매수 횟수 (익절 후 회전 포함, 손절2회/-5만원 시 중단)
 MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 매수 자동 중단
 MAX_DAILY_LOSS_KRW = -50_000     # 하루 누적 손절액 한도 (초과 시 당일 신규 매수 중단)
 MIN_CASH_RESERVE_KRW = 10_000    # 최소 남겨둘 여유 예수금 (수수료/세금 대비)
@@ -61,17 +62,21 @@ CHECK_INTERVAL_SEC = 60          # 감시 주기 (초)
 ORDER_COOLDOWN_SEC = 180         # 동일 종목 중복 주문 방지 잠금 시간 (초)
 
 # 익절 / 트레일링 / 손절 설정
-FIRST_TAKE_PROFIT_PCT = 4.5      # 1차 절반 익절 / 트레일링 활성화 기준 (%)
-FINAL_TAKE_PROFIT_PCT = 10.0     # 최종 목표 익절 기준 (%)
-TRAILING_DROP_PCT = 2.0          # 트레일링 활성화 후 고점 대비 하락 시 매도 (%)
-STOP_LOSS_PCT = -3.5             # 손절 기준 (%)
+FIRST_TAKE_PROFIT_PCT = 3.0      # 1차 절반 익절 / 트레일링 활성화 기준 (%)
+FINAL_TAKE_PROFIT_PCT = 15.0     # 최종 목표 익절 기준 (%)
+TRAILING_DROP_PCT = 1.5          # 트레일링 활성화 후 고점 대비 하락 시 매도 (% · +3~5% 구간)
+TRAILING_DROP_WIDE_PCT = 2.5     # +6% 이상 강한 주도주 트레일링 여유폭 (%)
+STOP_LOSS_PCT = -2.5             # 손절 기준 (%)
 
 # 스캐너 필터 (잡주/고점 추격 방지)
-MIN_PRICE = 10_000               # 최소 주가 (동전주 제외)
+MIN_PRICE = 5_000                # 최소 주가 (5천원 미만 저가주 제외)
 MIN_CHANGE_PCT = 2.0             # 당일 최소 상승률 (%)
-MAX_CHANGE_PCT = 12.0            # 당일 최대 상승률 (상한가 추격 방지)
+MAX_CHANGE_PCT = 8.0             # 당일 최대 상승률 (초반~중반 힘 붙는 주도주만, 끝물 추격 방지)
+MIN_TRADING_VALUE_MILLION = 30_000  # 최소 거래대금 300억원 (백만원 단위: 30,000)
 PULLBACK_MIN_PCT = -3.5          # 당일 고점 대비 눌림 하한 (%)
 PULLBACK_MAX_PCT = -1.5          # 당일 고점 대비 눌림 상한 (%)
+MARKET_PANIC_PCT = -1.5          # 코스피/코스닥 중 하나라도 이 이하 급락 시 신규 매수 정지 (%)
+MAX_DATA_DELAY_SEC = 5.0         # 시세 응답 지연이 이 초를 넘으면 해당 후보 신규 매수 스킵
 
 # 체결 확인 (주문 '접수'와 '체결'은 다르다) - 접수 직후 이만큼 기다렸다가 실제 체결을 조회
 ORDER_FILL_WAIT_SEC = 2.0            # 주문 접수 후 첫 체결조회까지 대기 (초)
@@ -109,6 +114,7 @@ dry_run_cash = float(DRY_RUN_START_CASH)  # DRY_RUN 모의 예수금
 daily_trades = []
 daily_buys = 0
 daily_stop_losses = 0
+daily_stop_loss_codes = set()
 daily_realized_pnl_krw = 0.0
 summary_sent_today = False
 ignored_codes = set()    # 기존 장기 보유 종목 보호 목록
@@ -144,6 +150,7 @@ def save_state(last_day_str: str):
         "mode_tag": current_mode_tag(),
         "daily_buys": daily_buys,
         "daily_stop_losses": daily_stop_losses,
+        "daily_stop_loss_codes": sorted(daily_stop_loss_codes),
         "daily_realized_pnl_krw": daily_realized_pnl_krw,
         "summary_sent_today": summary_sent_today,
         "ignored_codes": sorted(ignored_codes),
@@ -378,7 +385,7 @@ def query_order_fill(code: str, order_no: str, ordered_qty: int):
         res = call("/krstock/inquiry/v1/dailyOrderExecution", {
             "orr_dt": datetime.now().strftime("%Y%m%d"),
             "act_no": ACCOUNT_NO,
-            "itg_orr_no": order_no,
+            "itg_orr_no": int(order_no) if str(order_no).strip().isdigit() else order_no,
             "orr_mkt_cd": "00",
             "ost_cns_dit": "0",   # 0.전체(체결+미체결)
         })
@@ -652,7 +659,7 @@ def send_daily_summary(holdings: dict):
         return
     try:
         msg = MIMEText(body, _charset="utf-8")
-        msg["Subject"] = f"[NH 자동매매 일일정산] {today_str}"
+        msg["Subject"] = Header(f"[NH 자동매매 일일정산] {today_str}", "utf-8")
         msg["From"] = NAVER_EMAIL
         msg["To"] = REPORT_TO_EMAIL
         with smtplib.SMTP("smtp.naver.com", 587, timeout=10) as s:
@@ -680,6 +687,30 @@ def is_buy_window() -> bool:
     return 910 <= hhmm <= 1450
 
 
+def is_eod_close_window() -> bool:
+    """장 마감 전(15:14~15:18) 당일 단타 종목 일괄 정리 시간"""
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return False
+    hhmm = now.hour * 100 + now.minute
+    return 1514 <= hhmm <= 1518
+
+
+def is_market_panic() -> tuple[bool, str]:
+    """코스피/코스닥 중 하나라도 MARKET_PANIC_PCT 이하로 급락 중이면 신규 매수 중단"""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for idx in ("KOSPI", "KOSDAQ"):
+        try:
+            r = requests.get(f"https://m.stock.naver.com/api/index/{idx}/basic", headers=headers, timeout=5)
+            d = r.json()
+            ratio = float(str(d.get("fluctuationsRatio") or "0").replace(",", ""))
+            if ratio <= MARKET_PANIC_PCT:
+                return True, f"{idx} {ratio:+.2f}%"
+        except Exception:
+            continue
+    return False, ""
+
+
 def scan_leading_stocks(limit: int = 30) -> list[dict]:
     """네이버 금융 상승 상위(코스피+코스닥)에서 후보 스캔 (공개 시세 - DRY_RUN에서도 허용)"""
     candidates = []
@@ -693,22 +724,41 @@ def scan_leading_stocks(limit: int = 30) -> list[dict]:
             r = requests.get(url, headers=headers, timeout=5)
             data = r.json()
             for s in data.get("stocks", []):
-                code = s.get("itemCode")
-                name = s.get("stockName")
+                code = str(s.get("itemCode") or "").strip()
+                name = str(s.get("stockName") or "").strip()
+                if not code or not code.isdigit() or len(code) != 6:
+                    continue
+                # ETN·스팩·인버스·선물·채권만 제외 (5천원 이상 중소형주 및 레버리지 ETF 허용)
+                if any(kw in name.upper() for kw in ("ETN", "인버스", "스팩", "선물", "채권")):
+                    continue
                 price = int(str(s.get("closePrice", "0")).replace(",", "") or 0)
                 chg = float(s.get("fluctuationsRatio", 0) or 0)
+                tval = int(str(s.get("accumulatedTradingValue", "0")).replace(",", "") or 0)
                 if not code or price < MIN_PRICE:
+                    continue
+                if tval < MIN_TRADING_VALUE_MILLION:
                     continue
                 if not (MIN_CHANGE_PCT <= chg <= MAX_CHANGE_PCT):
                     continue
-                candidates.append({"code": code, "name": name, "price": price, "chg": chg})
+                candidates.append({"code": code, "name": name, "price": price, "chg": chg, "tval": tval})
         except Exception:
             continue
     return candidates
 
 
 def get_nh_quote(code: str) -> tuple[int, int]:
-    """NH API로 현재가, 당일 고가 조회 (Output_0 기준) - 공개 시세, DRY_RUN에서도 허용"""
+    """NH API로 현재가, 당일 고가 조회 (모의서버 USE_MOCK=True 시 네이버 실시간 시세 폴백)"""
+    if USE_MOCK:
+        r = requests.get(
+            f"https://m.stock.naver.com/api/stock/{code}/basic",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10,
+        )
+        r.raise_for_status()
+        d = r.json()
+        cur = int(str(d.get("closePrice") or "0").replace(",", "") or 0)
+        high = int(str(d.get("highPrice") or cur).replace(",", "") or cur)
+        return cur, high
     res = call("/krstock/quote/v1/currentPrice", {"iem_cd": code, "market_cd": "KRX"})
     o0 = res.get("Output_0") if isinstance(res, dict) else None
     if not isinstance(o0, dict):
@@ -716,6 +766,21 @@ def get_nh_quote(code: str) -> tuple[int, int]:
     cur = int(float(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0))
     high = int(float(o0.get("stck_hgpr") or o0.get("hgpr") or cur))
     return cur, high
+
+
+def get_nh_quote_with_open(code: str) -> tuple[int, int, int]:
+    """NH API로 현재가, 당일 고가, 당일 시가 조회 (모의서버 시 현재가=시가 폴백)"""
+    if USE_MOCK:
+        cur, high = get_nh_quote(code)
+        return cur, high, 0
+    res = call("/krstock/quote/v1/currentPrice", {"iem_cd": code, "market_cd": "KRX"})
+    o0 = res.get("Output_0") if isinstance(res, dict) else None
+    if not isinstance(o0, dict):
+        return 0, 0, 0
+    cur = int(float(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0))
+    high = int(float(o0.get("stck_hgpr") or o0.get("hgpr") or cur))
+    open_p = int(float(o0.get("stck_oprc") or o0.get("oprc") or 0))
+    return cur, high, open_p
 
 
 def get_holdings_and_cash() -> tuple[dict, int]:
@@ -726,28 +791,48 @@ def get_holdings_and_cash() -> tuple[dict, int]:
         print(f"[DRY_RUN] 모의 잔고 사용(현금 {int(dry_run_cash):,}원, 보유 {len(pos)}종목) - 계좌 조회 안 함")
         return pos, int(dry_run_cash)
 
-    res = call("/krstock/inquiry/v1/balance", {
-        "act_no": ACCOUNT_NO,
-        "bnc_bse_cd": "5",
-        "ltg_aot_dit_cd": "9",
-        "aet_bse": "2",
-        "qut_dit_cd": "UNT",
-        "aly_qut_cd": "1",
-    })
-    ok, msg = is_response_ok(res, "Output_0")
-    if not ok and not res.get("Output_1"):
-        raise RuntimeError(f"잔고 조회 오류: {msg}")
-    o0 = res.get("Output_0") or {}
-    if isinstance(o0, list):
-        o0 = o0[0] if o0 else {}
-    cash = int(float(o0.get("ord_psbl_cash") or o0.get("dca") or o0.get("dnca_tot_amt") or 0))
+    all_items = []
+    o0 = {}
+    cts = None
+    cts_flag = None
+    for _page in range(20):
+        params = {
+            "act_no": ACCOUNT_NO,
+            "bnc_bse_cd": "5",
+            "ltg_aot_dit_cd": "9",
+            "aet_bse": "2",
+            "qut_dit_cd": "UNT",
+            "aly_qut_cd": "1",
+        }
+        meta = None
+        try:
+            res_tuple = call("/krstock/inquiry/v1/balance", params, cts=cts, cts_flag=cts_flag, want_meta=True)
+            if isinstance(res_tuple, tuple) and len(res_tuple) >= 2:
+                res, meta = res_tuple[0], res_tuple[1]
+            else:
+                res = res_tuple
+        except TypeError:
+            res = call("/krstock/inquiry/v1/balance", params)
+        ok, msg = is_response_ok(res, "Output_0")
+        if _page == 0 and not ok and not res.get("Output_1"):
+            raise RuntimeError(f"잔고 조회 오류: {msg}")
+        if _page == 0:
+            o0 = res.get("Output_0") or {}
+            if isinstance(o0, list):
+                o0 = o0[0] if o0 else {}
+        page_items = res.get("Output_1") or []
+        if isinstance(page_items, dict):
+            page_items = [page_items]
+        all_items.extend(page_items)
+        cts = getattr(meta, "cts", None) if meta is not None else None
+        cts_flag = getattr(meta, "cts_flag", None) if meta is not None else None
+        if not cts or str(cts_flag) != "Y":
+            break
+    cash = int(float(o0.get("orr_pbl_amt2") or o0.get("orr_pbl_amt1") or o0.get("drn_pbl_amt") or o0.get("ord_psbl_cash") or o0.get("dca") or o0.get("dnca_tot_amt") or 0))
     holdings = {}
-    items = res.get("Output_1") or []
-    if isinstance(items, dict):
-        items = [items]
-    for item in items:
+    for item in all_items:
         code = (item.get("iem_cd") or item.get("pdno") or "").strip()
-        qty = int(float(item.get("itg_bnc_qty") or item.get("hldg_qty") or item.get("bnc_qty") or 0))
+        qty = int(float(item.get("rsdl_qty") or item.get("itg_bnc_qty") or item.get("hldg_qty") or item.get("bnc_qty") or 0))
         avg = float(item.get("phs_pr") or item.get("pchs_avg_pric") or item.get("avg_pchs_pr") or 0)
         if code and qty > 0:
             holdings[code] = {"qty": qty, "avg_price": avg}
@@ -934,12 +1019,19 @@ def monitor_positions(managed_holdings: dict):
             return place_order("sell", code, sell_qty, price=0, reason=why,
                                ref_price=cur, avg_price=pos["avg_price"], before_qty=pos["qty"])
 
+        # 장 마감 전(15:14~15:18) +1.0% 이상 수익 난 단타만 자동 익절
+        if is_eod_close_window() and pnl >= 1.0:
+            print(f"🔔 {code} 장 마감 전 수익 단타 자동 익절 ({pnl:+.2f}%) -> {qty}주 전량 매도")
+            _sell(qty, f"장마감수익정리 {pnl:+.2f}%")
+            continue
+
         # 손절
         if pnl <= STOP_LOSS_PCT:
             print(f"🛑 {code} 손절({STOP_LOSS_PCT}%) 이탈 -> {qty}주 전량 매도")
             res = _sell(qty, f"손절 {pnl:+.2f}%")
             if res["filled_qty"] > 0:
                 daily_stop_losses += 1
+                daily_stop_loss_codes.add(code)
             continue
 
         # 최종 목표 익절 (+10%)
@@ -962,10 +1054,23 @@ def monitor_positions(managed_holdings: dict):
                 st["trailing_active"] = True
             continue
 
-        # 트레일링 스탑 (최고 수익률 대비 -2.0% 하락 시 잔여 전량 매도)
-        if st["trailing_active"] and (st["peak_pnl"] - pnl) >= TRAILING_DROP_PCT:
-            print(f"📉 {code} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%) -> {qty}주 전량 매도")
+        # 동적 트레일링 스탑 (+6% 이상 강세주는 -2.5% 여유, 기본은 -1.5% 잠금)
+        drop_limit = TRAILING_DROP_WIDE_PCT if st["peak_pnl"] >= 6.0 else TRAILING_DROP_PCT
+        if st["trailing_active"] and (st["peak_pnl"] - pnl) >= drop_limit:
+            print(f"📉 {code} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, 기준 -{drop_limit}%) -> {qty}주 전량 매도")
             _sell(qty, f"트레일링 {pnl:+.2f}%")
+
+
+_prev_scan_prices: dict[str, int] = {}
+
+
+def is_bounce_confirmed(code: str, cur: int) -> bool:
+    """직전 스캔 가격 대비 하락이 멈추고 반등/횡보 전환했는지 확인한다."""
+    prev = _prev_scan_prices.get(code)
+    _prev_scan_prices[code] = cur
+    if prev is None:
+        return True
+    return cur >= prev
 
 
 def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int, candidates=None) -> int:
@@ -982,8 +1087,11 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
         return 0
     if count_open_positions(managed_holdings) >= MAX_HOLDINGS:
         return 0
-
     if candidates is None:
+        panic, panic_msg = is_market_panic()
+        if panic:
+            print(f"[급락방어] 지수 급락({panic_msg} <= {MARKET_PANIC_PCT}%) → 신규 매수 중단")
+            return 0
         candidates = scan_leading_stocks(limit=25)
 
     bought = 0
@@ -996,13 +1104,21 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             print(f"[한도] 하루 최대 매수 {MAX_DAILY_BUYS}회 도달 → 후보 순회 중단")
             break
         code = c["code"]
-        if code in all_holdings or code in ignored_codes or code in bot_managed_qty or is_order_pending(code):
+        if code in all_holdings or code in ignored_codes or code in bot_managed_qty or code in daily_stop_loss_codes or is_order_pending(code):
             continue
-        cur, high = get_nh_quote(code)
+        t0 = time.monotonic()
+        cur, high, open_p = get_nh_quote_with_open(code)
+        if time.monotonic() - t0 > MAX_DATA_DELAY_SEC:
+            continue
         if cur <= 0 or high <= 0 or cur > high:
             continue
+        if open_p > 0 and cur <= open_p:
+            continue  # 당일 시가 아래로 밀린 종목(음봉 전환) 제외
         from_high_pct = ((cur - high) / high) * 100
         if not (PULLBACK_MIN_PCT <= from_high_pct <= PULLBACK_MAX_PCT):
+            _prev_scan_prices[code] = cur
+            continue
+        if not is_bounce_confirmed(code, cur):
             continue
         # 예수금(DRY_RUN에서는 모의 예수금)을 넘지 않게 매수 금액 계산
         budget = min(MAX_BUDGET_PER_STOCK, max(0, available_cash - MIN_CASH_RESERVE_KRW))
@@ -1026,7 +1142,7 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
 
 def run_bot():
     global summary_sent_today, ignored_codes, bot_managed_qty, trailing_state, daily_trades
-    global daily_buys, daily_stop_losses, daily_realized_pnl_krw, dry_run_positions, dry_run_cash
+    global daily_buys, daily_stop_losses, daily_stop_loss_codes, daily_realized_pnl_krw, dry_run_positions, dry_run_cash
     if not ACCOUNT_NO and account_access_allowed():
         print("[중단] .env 파일에 NH_ACCOUNT_NO가 비어 있습니다.")
         return
@@ -1043,12 +1159,14 @@ def run_bot():
     if same_day:
         daily_buys = int(saved.get("daily_buys", 0))
         daily_stop_losses = int(saved.get("daily_stop_losses", 0))
+        daily_stop_loss_codes = set(saved.get("daily_stop_loss_codes", []))
         daily_realized_pnl_krw = float(saved.get("daily_realized_pnl_krw", saved.get("daily_realized_loss_krw", 0.0)))
         summary_sent_today = bool(saved.get("summary_sent_today", False))
         daily_trades = list(saved.get("daily_trades", []))
     else:
         daily_buys = 0
         daily_stop_losses = 0
+        daily_stop_loss_codes = set()
         daily_realized_pnl_krw = 0.0
         summary_sent_today = False
         daily_trades = []
@@ -1107,6 +1225,7 @@ def run_bot():
             if today != last_day:
                 daily_buys = 0
                 daily_stop_losses = 0
+                daily_stop_loss_codes.clear()
                 daily_realized_pnl_krw = 0.0
                 daily_trades.clear()
                 summary_sent_today = False
