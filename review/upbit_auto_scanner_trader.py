@@ -382,6 +382,9 @@ def sync_open_orders_from_account() -> int:
         ticker = str(row.get("market", "") or "").strip()
         if not ticker or ticker in pending_orders:
             continue
+        identifier = str(row.get("identifier", "") or "").strip()
+        if not identifier.startswith("SUB-"):
+            continue
         side = str(row.get("side", "") or "").strip().lower()
         if side not in ("bid", "ask"):
             continue
@@ -802,14 +805,16 @@ def adopt_open_order_for_uncertain(ticker: str, info: dict) -> bool:
 
 
 def balance_based_fill(ticker: str, side: str, before_qty):
-    """주문조회가 안 될 때 잔고 변화로 체결수량 대조"""
+    """주문조회가 안 될 때 잔고 변화로 체결수량 대조 (before_qty 없으면 오인 방지를 위해 생략)."""
+    if before_qty is None:
+        return None
     try:
         h = get_all_positions()
     except Exception as e:
         print(f"[잔고대조오류] {ticker}: {e}")
         return None
     now_qty = float(h.get(ticker, {}).get("qty", 0.0)) if ticker in h else 0.0
-    base = float(before_qty) if before_qty is not None else 0.0
+    base = float(before_qty)
     delta = now_qty - base
     if side == "buy" and delta > 0:
         return {"filled_qty": delta, "fill_price": 0.0, "remaining_qty": None, "source": "잔고대조"}
@@ -1365,7 +1370,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         return out
     stop_loss_flag = bool(is_stop_loss) if is_stop_loss is not None else is_stop_loss_reason(reason)
     half_tp_flag = bool(is_half_tp)
-    if is_order_pending(ticker):
+    if (has_active_pending_order(ticker) if stop_loss_flag else is_order_pending(ticker)):
         print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
     now_str = datetime.now().strftime("%H:%M:%S")
@@ -1557,7 +1562,7 @@ def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
                     return True, pct_15m
         return False, 0.0
     except Exception:
-        return False, 0.0
+        return True, 0.0
 
 
 def is_uptrend_1h(ticker: str) -> bool:
