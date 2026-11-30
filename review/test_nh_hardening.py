@@ -1,7 +1,12 @@
 import json
 import os
+import sys
 import tempfile
+import types
 import unittest
+
+if "requests" not in sys.modules:
+    sys.modules["requests"] = types.ModuleType("requests")
 
 import trading_bot.nh_auto_scanner_trader as nh
 
