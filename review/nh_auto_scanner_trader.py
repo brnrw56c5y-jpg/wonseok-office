@@ -23,10 +23,10 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
   9) save_state() fail-closed: 주문 의도 기록 직후·주문 응답 직후·체결 반영 직후마다 저장하며,
      저장이 실패하면 경고 후 계속하지 않고 StateSaveError를 상위로 전파해 봇을 안전 정지시킨다.
 - 매도 조건:
-  1) +4.5% 도달 시: 2주 이상이면 절반(50%) 1차 익절 / 1주만 보유 시 트레일링 추적 시작
-  2) 나머지 수량(또는 1주)은 +10.0% 도달 시 전량 익절, 또는 고점 대비 -2.0% 하락 시 자동 매도
-  3) 매수가 대비 -3.5% 이탈 시 전량 손절
-- 기본값: DRY_RUN = True, USE_MOCK = True
+  1) +3.0% 도달 시: 2주 이상이면 절반(50%) 1차 익절 / 1주만 보유 시 트레일링 추적 시작
+  2) 나머지 수량(또는 1주)은 +15.0% 도달 시 전량 익절, 또는 고점 대비 -1.5%(+6% 이상 시 -2.5%) 하락 시 자동 매도
+  3) 매수가 대비 -2.5% 이탈 시 전량 손절, 15:14~15:18 당일 단타 전량 정리
+- 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
 
@@ -47,8 +47,8 @@ load_dotenv()
 # ========================
 # 1. 안전장치 및 기본 설정
 # ========================
-DRY_RUN = os.getenv("DRY_RUN", "false").strip().lower() == "true"   # env로 전환 가능 (기본 False: 실거래)
-USE_MOCK = os.getenv("USE_MOCK", "false").strip().lower() == "true" # env로 전환 가능 (기본 False: 실계좌)
+DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() == "true"   # 기본 True(안전모드), 실전은 env=false 명시
+USE_MOCK = os.getenv("USE_MOCK", "true").strip().lower() == "true" # 기본 True(모의계좌), 실전은 env=false 명시
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
@@ -499,6 +499,7 @@ def adopt_open_order_for_uncertain(code: str, info: dict) -> bool:
         return False
     want_side = info.get("side", "buy")
     want_qty = float(info.get("qty", 0) or 0)
+    candidates = []
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -514,13 +515,19 @@ def adopt_open_order_for_uncertain(code: str, info: dict) -> bool:
             ord_qty = 0
         if want_qty > 0 and ord_qty > 0 and ord_qty != int(want_qty):
             continue   # 수량이 다르면 다른 주문일 수 있으므로 채택하지 않는다
-        info["order_no"] = str(row.get("itg_orr_no", "") or "").strip()
-        if ord_qty > 0:
-            info["qty"] = ord_qty
-            info["remaining_qty"] = ord_qty
-        info["status"] = ORDER_STATUS_ACCEPTED
-        print(f"[불확실주문-해소] {code} {want_side} → 계좌 미체결 목록에서 주문번호 {info['order_no']} 채택")
-        return True
+        candidates.append((row, ord_qty))
+    if len(candidates) != 1:
+        if len(candidates) >= 2:
+            print(f"[불확실주문-오매칭방지] {code} {want_side}: 미체결 후보 {len(candidates)}건 → 잠금 유지")
+        return False
+    row, ord_qty = candidates[0]
+    info["order_no"] = str(row.get("itg_orr_no", "") or "").strip()
+    if ord_qty > 0:
+        info["qty"] = ord_qty
+        info["remaining_qty"] = ord_qty
+    info["status"] = ORDER_STATUS_ACCEPTED
+    print(f"[불확실주문-해소] {code} {want_side} → 계좌 미체결 단일 후보 주문번호 {info['order_no']} 채택")
+    return True
     return False
 
 
