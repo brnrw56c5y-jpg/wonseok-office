@@ -1,0 +1,1086 @@
+"""
+업비트 봇 '실전 전 보완' 검증 테스트 (실계좌·실제 주문·네트워크 없이 전부 모의)
+
+검증 항목
+  구) 셋톡 키링 지적 3건
+  1) 지연/부분 손절 체결 시 daily_stop_losses 누락 방지 → 첫 확인 체결에서만 정확히 1회 집계
+  2) 불확실 주문(uncertain) 오매칭 방지 → identifier 최우선, 폴백은 '정확히 1건'일 때만 채택
+  3) 주문번호 없는 uncertain 영구 잠금 → identifier·완료/취소 이력 재확인 + 매 순회 [수동대사필요] 경고
+     (잠금은 임의 해제하지 않음 = 중복 주문 방지)
+  신) 셋톡 큐(id 147) 지적 4건
+  1) identifier 실제 전송·조회: build_order_params/place_market_order/upbit_api_call로 POST /v1/orders에
+     identifier를 싣고, GET /v1/order?identifier=로 조회·채택(reconcile 포함)이 동작하는지
+  2) LIVE/DRY_RUN 상태 파일 분리: 모드별 파일 저장, 모드 전환이 실전 미결 잠금을 초기화하지 않는지
+  3) 상태 파일 손상 시 fail-closed(StateLoadError·비던어쓰기) + 지연 체결 시 daily_buys 1회·half_sold=True 갱신
+
+실행: python3 test_upbit_hardening.py
+"""
+import inspect
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import types
+import py_compile
+from datetime import datetime
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE)
+
+# ---------------- 외부 패키지 스텁 (네트워크·계좌 접근 없이 import) ----------------
+_requests = types.ModuleType("requests")
+
+
+def _no_http(*a, **k):
+    raise RuntimeError("테스트에서는 실제 HTTP를 쓰지 않습니다")
+
+
+_requests.get = _no_http
+_requests.post = _no_http
+_requests.delete = _no_http
+sys.modules["requests"] = _requests
+
+_dotenv = types.ModuleType("dotenv")
+_dotenv.load_dotenv = lambda *a, **k: None
+sys.modules["dotenv"] = _dotenv
+
+_pyupbit = types.ModuleType("pyupbit")
+
+
+class _StubUpbit:
+    def __init__(self, *a, **k):
+        pass
+
+
+_pyupbit.Upbit = _StubUpbit
+_pyupbit.get_current_price = lambda *a, **k: None
+_pyupbit.get_ohlcv = lambda *a, **k: None
+sys.modules["pyupbit"] = _pyupbit
+
+import upbit_auto_scanner_trader as up  # noqa: E402
+
+PASSED = []
+FAILED = []
+
+
+def check(name, fn):
+    try:
+        fn()
+        PASSED.append(name)
+        print(f"PASS  {name}")
+    except AssertionError as e:
+        FAILED.append((name, str(e)))
+        print(f"FAIL  {name}  -> {e}")
+    except Exception as e:  # noqa: BLE001
+        FAILED.append((name, f"{type(e).__name__}: {e}"))
+        print(f"FAIL  {name}  -> {type(e).__name__}: {e}")
+
+
+# ---------------- 모의 업비트 ----------------
+def iso(ts):
+    return datetime.fromtimestamp(ts, up.KST).isoformat()
+
+
+class FakeUpbit:
+    """업비트 REST 응답을 흉내내는 모의 객체 (주문/조회만, 실제 호출 없음)"""
+
+    def __init__(self, cash=1_000_000.0, balances=None, price=1_000.0):
+        self.cash = float(cash)
+        self.balances = {k: list(v) for k, v in (balances or {}).items()}   # currency -> [qty, avg]
+        self.price = float(price)
+        self.orders = {}            # uuid -> order dict
+        self.seq = 0
+        self.account_calls = []
+        self.buy_behavior = "full"      # full | none | partial
+        self.sell_behavior = "full"     # full | none | partial
+        self.order_error = None
+        self.ambiguous = False
+        self.reject = False
+        self.next_created_at = None     # 새 주문의 created_at(epoch) 강제 지정
+        self.order_by_identifier = {}   # identifier -> order dict (identifier 조회 지원 흉내)
+        self.sent_identifiers = []      # 실제 주문 요청에 실린 identifier 기록
+
+    # --- 계좌 ---
+    def get_balances(self):
+        self.account_calls.append("get_balances")
+        rows = [{"currency": "KRW", "balance": str(self.cash), "locked": "0", "avg_buy_price": "0"}]
+        for cur, (qty, avg) in self.balances.items():
+            rows.append({"currency": cur, "balance": str(qty), "locked": "0", "avg_buy_price": str(avg)})
+        return rows
+
+    def get_balance(self, cur="KRW"):
+        self.account_calls.append(f"get_balance:{cur}")
+        return str(self.cash) if cur == "KRW" else str(self.balances.get(cur, [0, 0])[0])
+
+    # --- 주문 생성 ---
+    def _mk(self, ticker, side, vol, identifier=None):
+        self.seq += 1
+        uuid = f"u{self.seq}"
+        created = self.next_created_at if self.next_created_at is not None else time.time()
+        o = {"uuid": uuid, "market": ticker, "side": side, "state": "wait", "price": "0",
+             "volume": str(vol), "executed_volume": "0", "remaining_volume": str(vol),
+             "created_at": iso(created), "trades": []}
+        if identifier:
+            o["identifier"] = identifier
+            self.order_by_identifier[identifier] = o
+        self.orders[uuid] = o
+        return o
+
+    def _fill(self, o, qty):
+        qty = float(qty)
+        o["executed_volume"] = str(qty)
+        o["remaining_volume"] = str(max(0.0, float(o["volume"]) - qty))
+        o["state"] = "done" if float(o["remaining_volume"]) <= 0 else "wait"
+        o["trades"] = [{"price": str(self.price), "volume": str(qty)}]
+
+    def buy_market_order(self, ticker, krw, identifier=None):
+        self.account_calls.append(("buy", ticker, krw, identifier))
+        if identifier:
+            self.sent_identifiers.append(identifier)
+        if self.order_error is not None:
+            raise self.order_error
+        if self.reject:
+            return {"error": {"name": "insufficient_funds", "message": "주문가능 금액 부족"}}
+        if self.ambiguous:
+            return {}
+        vol = float(krw) / self.price
+        o = self._mk(ticker, "bid", vol, identifier=identifier)
+        if self.buy_behavior in ("full", "partial"):
+            done = vol if self.buy_behavior == "full" else vol / 2
+            self._fill(o, done)
+            self.balances[ticker.split("-")[1]] = [done, self.price]
+            self.cash -= float(krw) * (done / vol)
+        return {"uuid": o["uuid"], "market": ticker, "side": "bid"}
+
+    def sell_market_order(self, ticker, qty, identifier=None):
+        self.account_calls.append(("sell", ticker, qty, identifier))
+        if identifier:
+            self.sent_identifiers.append(identifier)
+        if self.order_error is not None:
+            raise self.order_error
+        if self.reject:
+            return {"error": {"name": "insufficient_funds", "message": "주문가능 수량 부족"}}
+        if self.ambiguous:
+            return {}
+        o = self._mk(ticker, "ask", qty, identifier=identifier)
+        if self.sell_behavior in ("full", "partial"):
+            done = float(qty) if self.sell_behavior == "full" else float(qty) / 2
+            self._fill(o, done)
+            self.cash += done * self.price
+        return {"uuid": o["uuid"], "market": ticker, "side": "ask"}
+
+    # --- 조회 ---
+    def get_order(self, uuid=None, state=None, market=None, identifier=None):
+        self.account_calls.append(("get_order", uuid, state, market, identifier))
+        if identifier is not None:
+            return self.order_by_identifier.get(identifier, {})
+        if uuid:
+            return self.orders.get(uuid, {})
+        rows = list(self.orders.values())
+        if state:
+            rows = [r for r in rows if r["state"] == state]
+        if market:
+            rows = [r for r in rows if r["market"] == market]
+        return rows
+
+    def get_orders(self, state=None, market=None, limit=100, identifiers=None, **kwargs):
+        self.account_calls.append(("get_orders", state, market, identifiers))
+        if identifiers:
+            return [o for i in identifiers for o in [self.order_by_identifier.get(i)] if o]
+        rows = list(self.orders.values())
+        if state:
+            rows = [r for r in rows if r["state"] == state]
+        if market:
+            rows = [r for r in rows if r["market"] == market]
+        return rows[:limit]
+
+    # --- 테스트 조작 ---
+    def add_order(self, ticker, side, vol, state="wait", created_at=None, filled=0.0, identifier=None):
+        self.seq += 1
+        uuid = f"x{self.seq}"
+        created = created_at if created_at is not None else time.time()
+        remain = max(0.0, float(vol) - float(filled))
+        o = {"uuid": uuid, "market": ticker, "side": side, "state": state, "price": "0",
+             "volume": str(vol), "executed_volume": str(filled), "remaining_volume": str(remain),
+             "created_at": iso(created), "trades": ([{"price": str(self.price), "volume": str(filled)}]
+                                                    if filled > 0 else [])}
+        if identifier:
+            o["identifier"] = identifier
+            self.order_by_identifier[identifier] = o
+        self.orders[uuid] = o
+        return o
+
+    def fill_order(self, uuid, qty=None):
+        o = self.orders[uuid]
+        self._fill(o, qty if qty is not None else float(o["volume"]))
+
+
+class FakeClose(list):
+    @property
+    def iloc(self):
+        return self
+
+    def __getitem__(self, key):
+        val = list.__getitem__(self, key)
+        return FakeClose(val) if isinstance(key, slice) else val
+
+
+class FakeDF:
+    def __init__(self, price):
+        self._s = FakeClose([price] * 60)
+
+    def __len__(self):
+        return 60
+
+    def __getitem__(self, key):
+        return self._s
+
+
+TMP_STATE = os.path.join(tempfile.gettempdir(), f"bot_state_upbit_hardening_{os.getpid()}.json")
+
+
+def reset():
+    for p in (TMP_STATE, f"{TMP_STATE}.tmp"):
+        if os.path.exists(p):
+            os.remove(p)
+    up.STATE_FILE = TMP_STATE
+    up.DRY_RUN = False
+    up.DRY_RUN_ALLOW_ACCOUNT_READ = False
+    up.API_CALL_TRANSPORT = None
+    up.ORDER_FILL_WAIT_SEC = 0.0
+    up.ORDER_FILL_RETRY_INTERVAL_SEC = 0.0
+    up.ORDER_FILL_RETRIES = 2
+    up.upbit = None
+    up.trailing_state.clear()
+    up.bot_managed_qty.clear()
+    up.pending_orders.clear()
+    up.last_order_ts.clear()
+    up.dry_run_positions.clear()
+    up.dry_run_cash = float(up.DRY_RUN_START_KRW)
+    up.daily_trades.clear()
+    up.daily_buys = 0
+    up.daily_stop_losses = 0
+    up.daily_realized_pnl_krw = 0.0
+    up.ignored_tickers.clear()
+
+
+def quotes(prices):
+    _pyupbit.get_current_price = lambda t: prices.get(t)
+    _pyupbit.get_ohlcv = lambda ticker, interval="minute15", count=60: FakeDF(prices.get(ticker, 1.0))
+    up.calc_wilder_rsi = lambda series, period=14: 20.0
+
+
+def read_state():
+    with open(up.STATE_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def capture_stdout(fn):
+    buf = io.StringIO()
+    old = sys.stdout
+    sys.stdout = buf
+    try:
+        fn()
+    finally:
+        sys.stdout = old
+    return buf.getvalue()
+
+
+# =====================================================================
+# ① 지연·부분 손절 체결 카운트 (주문 1건당 1회)
+# =====================================================================
+def test_stop_loss_immediate_fill_counted_once():
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    fake.sell_behavior = "full"
+    up.upbit = fake
+    quotes({"KRW-Z": 900.0})
+    up.bot_managed_qty["KRW-Z"] = 100.0
+    up.monitor_positions({"KRW-Z": {"qty": 100.0, "avg_price": 1000.0}})
+    assert up.daily_stop_losses == 1, f"즉시 체결 손절 집계 {up.daily_stop_losses}회 (기대 1회)"
+    assert not up.pending_orders, f"전량 체결인데 pending 남음: {up.pending_orders}"
+
+
+def test_stop_loss_delayed_fill_counted_once():
+    """손절 주문이 미체결로 남았다가 나중에 체결돼도 카운터가 정확히 1회 오른다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    fake.sell_behavior = "none"
+    up.upbit = fake
+    quotes({"KRW-Z": 900.0})
+    up.bot_managed_qty["KRW-Z"] = 100.0
+    up.monitor_positions({"KRW-Z": {"qty": 100.0, "avg_price": 1000.0}})
+    assert up.daily_stop_losses == 0, "미체결인데 손절로 집계됨"
+    info = up.pending_orders["KRW-Z"]
+    assert info["is_stop_loss"] is True and info["stop_loss_counted"] is False, f"손절 플래그 미기록: {info}"
+    on_disk = read_state()["pending_orders"]["KRW-Z"]
+    assert on_disk["is_stop_loss"] is True and on_disk["stop_loss_counted"] is False, \
+        f"상태 파일에 손절 플래그 없음: {on_disk}"
+
+    fake.fill_order(info["order_no"], 100.0)          # 뒤늦게 전량 체결
+    up.reconcile_pending_orders({"KRW-Z": {"qty": 100.0, "avg_price": 1000.0}})
+    assert up.daily_stop_losses == 1, f"지연 체결 손절 집계 {up.daily_stop_losses}회 (기대 1회)"
+    assert not up.pending_orders, "지연 체결 후 pending이 남음"
+
+    up.reconcile_pending_orders({})                    # 추가 호출에도 중복 집계 금지
+    assert up.daily_stop_losses == 1, f"중복 집계 발생: {up.daily_stop_losses}회"
+    assert any("[손절집계]" in t for t in up.daily_trades), "손절 집계 로그 없음"
+
+
+def test_stop_loss_partial_then_rest_counted_once():
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"P": [100.0, 1000.0]}, price=900.0)
+    fake.sell_behavior = "partial"                     # 절반만 체결
+    up.upbit = fake
+    quotes({"KRW-P": 900.0})
+    up.bot_managed_qty["KRW-P"] = 100.0
+    up.monitor_positions({"KRW-P": {"qty": 100.0, "avg_price": 1000.0}})
+    assert up.daily_stop_losses == 1, f"부분 체결 첫 손절 집계 {up.daily_stop_losses}회"
+    info = up.pending_orders["KRW-P"]
+    assert info["stop_loss_counted"] is True and info["remaining_qty"] > 0
+
+    fake.fill_order(info["order_no"], 100.0)           # 잔량까지 체결
+    up.reconcile_pending_orders({"KRW-P": {"qty": 100.0, "avg_price": 1000.0}})
+    assert up.daily_stop_losses == 1, f"잔량 체결에서 중복 집계: {up.daily_stop_losses}회"
+
+
+def test_stop_loss_state_restored_after_restart():
+    """재시작 복원한 손절 주문도 집계되고, 이미 집계된 건은 다시 세지 않는다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"R": [10.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    o = fake.add_order("KRW-R", "ask", 10.0, state="wait", filled=0.0)
+    up.restore_pending_orders({
+        "KRW-R": {"side": "sell", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+                  "ts": time.time(), "order_no": o["uuid"], "price_ref": 900.0,
+                  "avg_price": 1000.0, "before_qty": 10.0, "reason": "손절 -10.00%",
+                  "status": "accepted"},
+    })
+    assert up.pending_orders["KRW-R"]["is_stop_loss"] is True, "재시작 복원 시 손절 플래그 유실(구버전 상태파일 호환 실패)"
+    fake.fill_order(o["uuid"], 10.0)
+    up.reconcile_pending_orders({"KRW-R": {"qty": 10.0, "avg_price": 1000.0}})
+    assert up.daily_stop_losses == 1, f"재시작 후 지연 손절 집계 {up.daily_stop_losses}회 (기대 1회)"
+
+    reset()
+    up.upbit = fake
+    o2 = fake.add_order("KRW-S", "ask", 10.0, state="done", filled=10.0)
+    up.restore_pending_orders({
+        "KRW-S": {"side": "sell", "qty": 10.0, "remaining_qty": 5.0, "filled_qty": 5.0,
+                  "ts": time.time(), "order_no": o2["uuid"], "price_ref": 900.0,
+                  "avg_price": 1000.0, "before_qty": 10.0, "reason": "손절 -10.00%",
+                  "status": "accepted", "is_stop_loss": True, "stop_loss_counted": True},
+    })
+    up.reconcile_pending_orders({"KRW-S": {"qty": 10.0, "avg_price": 1000.0}})
+    assert up.daily_stop_losses == 0, f"이미 집계된 손절을 재집계: {up.daily_stop_losses}회"
+
+
+def test_stop_loss_count_blocks_new_buys():
+    """지연 체결로 늘어난 손절 횟수가 당일 신규 매수 중단(서킷브레이커)에 반영된다"""
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    up.upbit = fake
+    quotes({"KRW-A": 1_000.0})
+    up.daily_stop_losses = up.MAX_DAILY_STOP_LOSSES
+    bought = up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-A"])
+    assert bought == 0 and fake.account_calls == [], f"손절 한도 도달인데 매수 시도: {fake.account_calls}"
+
+
+# =====================================================================
+# ② 불확실 주문 오매칭 방지
+# =====================================================================
+def _uncertain_info(intent_ts, qty=10.0, intent_id="SUB-BUY-KRW-X-1"):
+    return {"side": "buy", "qty": qty, "remaining_qty": qty, "filled_qty": 0.0,
+            "ts": intent_ts, "order_no": "", "price_ref": 1000.0, "avg_price": 0.0,
+            "before_qty": None, "reason": "테스트", "status": "uncertain",
+            "intent_id": intent_id}
+
+
+def test_uncertain_two_candidates_not_adopted():
+    """같은 코인·방향·수량 후보가 2건이면(수동 주문 혼동 위험) 채택하지 않고 잠금 유지"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    intent_ts = time.time() - 60
+    fake.add_order("KRW-X", "bid", 10.0, state="wait", created_at=intent_ts + 3)
+    fake.add_order("KRW-X", "bid", 10.0, state="wait", created_at=intent_ts + 4)
+    info = _uncertain_info(intent_ts)
+    adopted = up.adopt_open_order_for_uncertain("KRW-X", info)
+    assert adopted is False, "후보 2건인데 채택됨(오매칭)"
+    assert info["order_no"] == "" and info["status"] == "uncertain", f"잠금이 풀림: {info}"
+
+
+def test_uncertain_zero_candidates_not_adopted():
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    info = _uncertain_info(time.time() - 60)
+    assert up.adopt_open_order_for_uncertain("KRW-X", info) is False
+    assert info["status"] == "uncertain" and info["order_no"] == ""
+
+
+def test_uncertain_single_candidate_adopted():
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    intent_ts = time.time() - 60
+    o = fake.add_order("KRW-X", "bid", 10.0, state="wait", created_at=intent_ts + 3)
+    info = _uncertain_info(intent_ts)
+    assert up.adopt_open_order_for_uncertain("KRW-X", info) is True, "후보 1건인데 채택 실패"
+    assert info["order_no"] == o["uuid"] and info["status"] == "accepted", f"채택 정보 오류: {info}"
+
+
+def test_uncertain_candidate_created_before_intent_rejected():
+    """주문 의도 시각보다 먼저 만들어진 주문(사용자 기존 주문)은 내 주문이 아니다"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    intent_ts = time.time() - 60
+    fake.add_order("KRW-X", "bid", 10.0, state="wait", created_at=intent_ts - 600)
+    info = _uncertain_info(intent_ts)
+    assert up.adopt_open_order_for_uncertain("KRW-X", info) is False, "의도 시각 이전 주문을 채택함"
+    assert info["status"] == "uncertain"
+
+
+def test_uncertain_candidate_without_created_at_rejected():
+    """생성시각을 확인할 수 없는 후보는 '내 주문'이라 단정하지 않는다"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    o = fake.add_order("KRW-X", "bid", 10.0, state="wait")
+    o["created_at"] = ""
+    info = _uncertain_info(time.time() - 60)
+    assert up.adopt_open_order_for_uncertain("KRW-X", info) is False, "시각 미상 후보를 채택함"
+
+
+def test_uncertain_identifier_match_wins():
+    """identifier(고유 intent_id)가 일치하면 생성시각·후보 수와 무관하게 최우선 채택"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    intent_id = "SUB-BUY-KRW-X-777"
+    intent_ts = time.time() - 60
+    o = fake.add_order("KRW-X", "bid", 10.0, state="wait", created_at=intent_ts - 600, identifier=intent_id)
+    fake.add_order("KRW-X", "bid", 10.0, state="wait", created_at=intent_ts + 1)   # 경쟁 후보(2건 상황)
+    info = _uncertain_info(intent_ts, intent_id=intent_id)
+    assert up.adopt_open_order_for_uncertain("KRW-X", info) is True, "identifier 일치 주문 채택 실패"
+    assert info["order_no"] == o["uuid"], f"엉뚱한 주문 채택: {info['order_no']} != {o['uuid']}"
+
+
+def test_reconcile_keeps_lock_with_two_candidates():
+    """reconcile 경로에서도 후보 2건이면 잠금 유지 + 재주문 금지"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    intent_ts = time.time() - 30
+    fake.add_order("KRW-X", "bid", 10.0, state="wait", created_at=intent_ts + 1)
+    fake.add_order("KRW-X", "bid", 10.0, state="wait", created_at=intent_ts + 2)
+    up.pending_orders["KRW-X"] = _uncertain_info(intent_ts)
+    up.reconcile_pending_orders({"KRW-X": {"qty": 10.0, "avg_price": 1000.0}})
+    info = up.pending_orders.get("KRW-X")
+    assert info and info["status"] == "uncertain" and info["order_no"] == "", f"잠금 해제됨: {info}"
+    assert up.is_order_pending("KRW-X"), "잠금 주문이 재주문 차단을 못 함"
+    assert up.count_open_positions({}) >= 1, "잠금 주문이 한도 슬롯을 잃음"
+
+
+def test_uncertain_without_order_no_ignores_balance_change():
+    """주문번호 없는 uncertain은 잔고 증가만으로 '내 체결'이라 단정하지 않는다(수동 매수 오매칭 방지)"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"X": [10.0, 1000.0]}, price=1000.0)
+    up.upbit = fake
+    up.pending_orders["KRW-X"] = _uncertain_info(time.time() - 30)
+    up.reconcile_pending_orders({})
+    assert float(up.bot_managed_qty.get("KRW-X", 0) or 0) == 0.0, \
+        f"주문번호 없는 uncertain인데 잔고 변화로 체결 반영: {up.bot_managed_qty}"
+    assert up.pending_orders["KRW-X"]["status"] == "uncertain"
+
+
+# =====================================================================
+# ③ 주문번호 없는 uncertain 영구 잠금 → 수동 대사 경고
+# =====================================================================
+def test_uncertain_stale_warns_manual_reconcile_every_loop():
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    up.pending_orders["KRW-W"] = _uncertain_info(time.time() - up.PENDING_STALE_SEC - 300, qty=5.0)
+    out = capture_stdout(lambda: (up.reconcile_pending_orders({}), up.reconcile_pending_orders({})))
+    assert out.count("[수동대사필요]") == 2, f"매 순회 [수동대사필요] 경고 {out.count('[수동대사필요]')}회 (기대 2회)"
+    info = up.pending_orders.get("KRW-W")
+    assert info and info["status"] == "uncertain" and info["order_no"] == "", f"잠금이 임의 해제됨: {info}"
+    assert up.is_order_pending("KRW-W") and up.count_open_positions({}) == 1, "잠금 슬롯 유지 실패"
+    assert "완료/취소" in out, "완료/취소 이력 확인 안내가 경고에 없음"
+    assert any("[수동대사필요]" in t for t in up.daily_trades), "일일정산 로그에 수동대사 항목이 없음"
+    on_disk = read_state()["pending_orders"]["KRW-W"]
+    assert on_disk["manual_reconcile_warned"] is True, "경고 1회 표시 플래그가 저장되지 않음"
+
+
+def test_uncertain_short_age_no_manual_warning_yet():
+    """아직 PENDING_STALE_SEC이 지나지 않았으면 수동 대사 경고는 나오지 않는다(미체결 추적 단계)"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    up.pending_orders["KRW-N"] = _uncertain_info(time.time() - 10, qty=5.0)
+    out = capture_stdout(lambda: up.reconcile_pending_orders({}))
+    assert "[수동대사필요]" not in out, "아직 stale이 아닌데 수동 대사 경고가 나옴"
+    assert "잠금유지" in out, "불확실 잠금 유지 로그가 없음"
+
+
+def test_uncertain_closed_history_candidate_reported_not_adopted():
+    """완료/취소 이력에 후보 1건만 보여도 식별자 불일치면 채택하지 않고 안내만 한다"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    intent_ts = time.time() - up.PENDING_STALE_SEC - 120
+    o = fake.add_order("KRW-H", "ask", 10.0, state="cancel", created_at=intent_ts + 2)
+    up.pending_orders["KRW-H"] = {"side": "sell", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+                                 "ts": intent_ts, "order_no": "", "price_ref": 1000.0, "avg_price": 1000.0,
+                                 "before_qty": 10.0, "reason": "손절 -10.00%", "status": "uncertain",
+                                 "intent_id": "SUB-SELL-KRW-H-42"}
+    out = capture_stdout(lambda: up.reconcile_pending_orders({}))
+    info = up.pending_orders.get("KRW-H")
+    assert info and info["status"] == "uncertain" and info["order_no"] == "", f"이력 후보를 자동 채택함: {info}"
+    assert o["uuid"][:8] in out, "이력 후보 uuid가 경고에 안내되지 않음"
+    assert "[수동대사필요]" in out
+
+
+def test_uncertain_identifier_found_in_history_is_adopted():
+    """identifier로 완료/취소 이력에서 정확히 찾으면 uuid를 채택해 정상 대사로 넘긴다"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    intent_id = "SUB-SELL-KRW-I-9"
+    intent_ts = time.time() - up.PENDING_STALE_SEC - 60
+    o = fake.add_order("KRW-I", "ask", 10.0, state="cancel", created_at=intent_ts + 1, identifier=intent_id)
+    up.pending_orders["KRW-I"] = {"side": "sell", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+                                 "ts": intent_ts, "order_no": "", "price_ref": 1000.0, "avg_price": 1000.0,
+                                 "before_qty": 10.0, "reason": "손절 -10.00%", "status": "uncertain",
+                                 "intent_id": intent_id}
+    up.reconcile_pending_orders({"KRW-I": {"qty": 10.0, "avg_price": 1000.0}})
+    assert "KRW-I" not in up.pending_orders, "취소로 확인된 주문이 pending에 남음"
+    assert float(up.bot_managed_qty.get("KRW-I", 0) or 0) == 0.0
+    assert up.daily_stop_losses == 0, "체결 없는 취소인데 손절로 집계됨"
+    assert o["uuid"] not in [r.get("order_no") for r in up.pending_orders.values()]
+
+
+# =====================================================================
+# ④ 봇 전체 순회 경로 확인 (DRY_RUN=False, 모의 업비트)
+# =====================================================================
+class StopRun(BaseException):
+    """순회 1바퀴만 돌리고 빠져나오기 위한 신호(봇의 except Exception에는 안 걸림)"""
+
+
+def test_run_bot_live_loop_warns_stale_uncertain():
+    """봇 전체 순회에서도 주문번호 없는 stale uncertain이 [수동대사필요]로 매번 경고되고 잠금이 유지된다"""
+    import contextlib
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    up.upbit = fake
+    stale_ts = time.time() - up.PENDING_STALE_SEC - 200
+    with open(up.STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump({"last_day": datetime.now().strftime("%Y-%m-%d"),
+                   "mode_tag": "LIVE",
+                   "pending_orders": {"KRW-W": {
+                       "side": "buy", "qty": 5.0, "remaining_qty": 5.0, "filled_qty": 0.0,
+                       "ts": stale_ts, "order_no": "", "price_ref": 1000.0, "avg_price": 0.0,
+                       "before_qty": None, "reason": "RSI 20.00", "status": "uncertain",
+                       "intent_id": "SUB-BUY-KRW-W-1"}},
+                   "bot_managed_qty": {}, "ignored_tickers": [], "trailing_state": {},
+                   "daily_trades": [], "daily_buys": 0, "daily_stop_losses": 0,
+                   "daily_realized_pnl_krw": 0.0}, f, ensure_ascii=False)
+    _pyupbit.get_current_price = lambda t: 1_000.0
+    _pyupbit.get_ohlcv = lambda ticker, interval="minute15", count=60: FakeDF(1_000.0)
+    up.calc_wilder_rsi = lambda series, period=14: 80.0     # 신규 매수 안 되게
+    up.get_top_krw_tickers = lambda top_n=10: []
+    buf = io.StringIO()
+    old_save = up.save_state
+
+    def _save(day):
+        old_save(day)
+        if "[수동대사필요]" in buf.getvalue():
+            raise StopRun()
+
+    up.save_state = _save
+    try:
+        with contextlib.redirect_stdout(buf):
+            up.run_bot()
+    except StopRun:
+        pass
+    finally:
+        up.save_state = old_save
+    out = buf.getvalue()
+    assert "[수동대사필요]" in out, "봇 순회에서 수동 대사 경고가 출력되지 않음"
+    info = up.pending_orders.get("KRW-W")
+    assert info and info["status"] == "uncertain", f"순회 중 잠금이 풀림: {info}"
+    assert up.is_order_pending("KRW-W"), "순회 후 재주문 차단이 사라짐"
+    assert read_state()["pending_orders"]["KRW-W"]["manual_reconcile_warned"] is True
+
+
+# =====================================================================
+# ⑤ 컴파일·민감정보
+# =====================================================================
+class ModeFiles:
+    """LIVE/DRY_RUN 상태 파일 경로를 임시 파일로 바꿔 분리 동작을 검사하는 컨텍스트."""
+
+    def __enter__(self):
+        self.live = os.path.join(tempfile.gettempdir(), f"bot_state_live_{os.getpid()}.json")
+        self.dry = os.path.join(tempfile.gettempdir(), f"bot_state_dry_{os.getpid()}.json")
+        for p in (self.live, self.dry, f"{self.live}.tmp", f"{self.dry}.tmp"):
+            if os.path.exists(p):
+                os.remove(p)
+        self.old = (up.STATE_FILE, up.STATE_FILE_LIVE, up.STATE_FILE_DRY)
+        up.STATE_FILE = ""
+        up.STATE_FILE_LIVE = self.live
+        up.STATE_FILE_DRY = self.dry
+        return self
+
+    def __exit__(self, *exc):
+        up.STATE_FILE, up.STATE_FILE_LIVE, up.STATE_FILE_DRY = self.old
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+
+
+def read_json(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# =====================================================================
+# ⑥ identifier 실제 전송·조회 (큐 지적 1)
+# =====================================================================
+def test_order_params_include_identifier():
+    p = up.build_order_params("buy", "KRW-BTC", krw=100_000, identifier="SUB-B-BTC-1")
+    assert p["market"] == "KRW-BTC" and p["side"] == "bid" and p["ord_type"] == "price"
+    assert p["price"] == "100000" and p["identifier"] == "SUB-B-BTC-1", f"매수 파라미터 오류: {p}"
+    s = up.build_order_params("sell", "KRW-ETH", qty=0.123456789, identifier="SUB-S-ETH-2")
+    assert s["side"] == "ask" and s["ord_type"] == "market" and s["identifier"] == "SUB-S-ETH-2"
+    assert s["volume"] == "0.12345678", f"매도 수량 문자열(보유량 초과 금지·내림) 오류: {s['volume']}"
+    assert up.format_qty(50.0) == "50" and up.format_qty(0.000000001) == "0", "수량 문자열 변환 오류"
+    assert "price" not in s, "시장가 매도에 price가 들어감"
+
+
+def test_intent_id_is_unique_and_short():
+    ids = {up.make_intent_id("buy", "KRW-BTC") for _ in range(50)}
+    assert len(ids) == 50, "identifier(intent_id)가 중복 생성됨"
+    for i in ids:
+        assert len(i) <= 36, f"identifier가 36자를 넘음: {i} ({len(i)}자)"
+        assert i.startswith("SUB-B-") and i.replace("-", "").isalnum(), f"identifier 형식 오류: {i}"
+    assert up.make_intent_id("sell", "KRW-ETH").startswith("SUB-S-")
+
+
+def test_buy_and_sell_requests_carry_identifier():
+    """execute_buy/execute_sell이 실제 주문 요청에 identifier를 실어 보낸다"""
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, balances={"Z": [100.0, 1000.0]}, price=1_000.0)
+    up.upbit = fake
+    res = up.execute_buy("KRW-B", 100_000, reason="테스트", est_price=1_000.0)
+    assert res["accepted"] and res["filled_qty"] > 0, f"매수 실패: {res}"
+    assert len(fake.sent_identifiers) == 1, f"주문 요청에 identifier 미전달: {fake.sent_identifiers}"
+    buy_id = fake.sent_identifiers[0]
+    assert buy_id.startswith("SUB-B-KRW-B-") or buy_id.startswith("SUB-B-B-"), f"identifier 형식 오류: {buy_id}"
+    assert buy_id in fake.order_by_identifier, "identifier가 주문에 기록되지 않음"
+
+    up.last_order_ts.clear()
+    up.bot_managed_qty["KRW-Z"] = 100.0
+    up.trailing_state["KRW-Z"] = {"half_sold": False, "peak_pnl": 0.0}
+    res = up.execute_sell("KRW-Z", 50.0, reason="1차익절 +3.00%", avg_price=1000.0,
+                          ref_price=1_000.0, before_qty=100.0, is_half_tp=True)
+    assert res["accepted"], f"매도 실패: {res}"
+    assert len(fake.sent_identifiers) == 2 and fake.sent_identifiers[1].startswith("SUB-S-"), \
+        f"매도 요청에 identifier 미전달: {fake.sent_identifiers}"
+
+
+def test_signed_post_used_when_client_lacks_identifier():
+    """pyupbit처럼 identifier를 지원하지 않는 실클라이언트 → 서명 POST /v1/orders에 identifier 포함"""
+    reset()
+    captured = {}
+
+    class NoIdClient:
+        def buy_market_order(self, ticker, krw):
+            raise AssertionError("identifier를 못 싣는 클라이언트 메서드가 호출됨")
+
+        def sell_market_order(self, ticker, qty):
+            raise AssertionError("identifier를 못 싣는 클라이언트 메서드가 호출됨")
+
+        def get_order(self, uuid=None):
+            return {}
+
+    def transport(method, path, params):
+        captured.update(method=method, path=path, params=dict(params))
+        return {"uuid": "ord-1", "market": "KRW-BTC", "side": "bid", "state": "wait",
+                "volume": "0.1", "executed_volume": "0", "remaining_volume": "0.1",
+                "created_at": iso(time.time())}
+
+    old_real = up._is_real_upbit_client
+    up.upbit = NoIdClient()
+    up._is_real_upbit_client = lambda: True
+    up.API_CALL_TRANSPORT = transport
+    try:
+        out = up.execute_buy("KRW-BTC", 100_000, reason="테스트", est_price=1_000.0)
+    finally:
+        up._is_real_upbit_client = old_real
+    assert captured.get("method") == "post" and captured.get("path") == "/v1/orders", \
+        f"직접 서명 주문 경로를 쓰지 않음: {captured}"
+    params = captured["params"]
+    assert params.get("identifier", "").startswith("SUB-B-"), f"identifier 누락: {params}"
+    assert params["side"] == "bid" and params["ord_type"] == "price" and params["price"] == "100000"
+    assert out["accepted"] and out["order_no"] == "ord-1", f"주문 접수 처리 오류: {out}"
+
+
+def test_query_order_by_intent_uses_signed_get():
+    """클라이언트가 identifier 조회를 지원하지 않아도 GET /v1/order?identifier=로 찾는다"""
+    reset()
+    seen = {}
+
+    class NoIdClient:
+        def get_order(self, uuid=None):
+            return {}
+
+    def transport(method, path, params):
+        seen.update(method=method, path=path, params=dict(params))
+        return {"uuid": "u-9", "market": "KRW-X", "side": "bid", "state": "wait",
+                "volume": "10", "executed_volume": "0", "remaining_volume": "10"}
+
+    up.upbit = NoIdClient()
+    up.API_CALL_TRANSPORT = transport
+    row = up.query_order_by_intent("SUB-B-KRW-X-123")
+    assert seen.get("path") == "/v1/order", f"identifier 직접 조회를 쓰지 않음: {seen}"
+    assert seen["params"].get("identifier") == "SUB-B-KRW-X-123", f"identifier 미전달: {seen}"
+    assert row and row["uuid"] == "u-9", f"identifier 조회 결과 없음: {row}"
+
+
+def test_uncertain_order_adopted_by_identifier_then_fill_confirmed():
+    """reconcile 경로: identifier로 내 주문을 찾아 채택 → 체결 확인까지 동작"""
+    reset()
+    intent_id = "SUB-B-KRW-Q-777"
+    pending = _uncertain_info(time.time() - 30, qty=10.0, intent_id=intent_id)
+    up.pending_orders["KRW-Q"] = pending
+
+    class NoIdClient:
+        def __init__(self):
+            self.order = {"uuid": "u-adopted", "market": "KRW-Q", "side": "bid", "state": "done",
+                          "volume": "10", "executed_volume": "10", "remaining_volume": "0",
+                          "price": "10000", "created_at": iso(time.time()),
+                          "trades": [{"price": "1000", "volume": "10"}]}
+
+        def get_order(self, uuid=None):
+            return self.order if uuid == "u-adopted" else {}
+
+        def get_balances(self):
+            return []
+
+    def transport(method, path, params):
+        if path == "/v1/order" and params.get("identifier") == intent_id:
+            return {"uuid": "u-adopted", "market": "KRW-Q", "side": "bid", "state": "wait",
+                    "volume": "10", "executed_volume": "0", "remaining_volume": "10",
+                    "identifier": intent_id, "created_at": iso(time.time())}
+        if path == "/v1/orders/open":
+            return []
+        return {}
+
+    up.upbit = NoIdClient()
+    up.API_CALL_TRANSPORT = transport
+    up.reconcile_pending_orders({})
+    assert "KRW-Q" not in up.pending_orders, f"체결 확인 후에도 pending이 남음: {up.pending_orders}"
+    assert float(up.bot_managed_qty.get("KRW-Q", 0) or 0) == 10.0, \
+        f"identifier 채택 후 체결 반영 실패: {up.bot_managed_qty}"
+    assert up.daily_buys == 1, f"지연 체결 매수 집계 {up.daily_buys}회 (기대 1회)"
+
+
+# =====================================================================
+# ⑦ LIVE / DRY_RUN 상태 파일 분리 (큐 지적 2)
+# =====================================================================
+def test_state_path_switches_by_mode():
+    reset()
+    old = up.STATE_FILE
+    up.STATE_FILE = ""
+    try:
+        up.DRY_RUN = True
+        assert up.state_file_path() == up.STATE_FILE_DRY, "DRY_RUN 상태 파일 경로 오류"
+        up.DRY_RUN = False
+        assert up.state_file_path() == up.STATE_FILE_LIVE, "실전 상태 파일 경로 오류"
+        assert up.STATE_FILE_LIVE.endswith("bot_state_upbit.json")
+        assert up.STATE_FILE_DRY.endswith("bot_state_upbit_dry.json")
+        assert up.STATE_FILE_LIVE != up.STATE_FILE_DRY
+    finally:
+        up.STATE_FILE = old
+
+
+def test_state_files_written_separately_per_mode():
+    reset()
+    with ModeFiles() as mf:
+        up.DRY_RUN = True
+        up.save_state("2026-11-30")
+        assert os.path.exists(mf.dry), "DRY_RUN 상태 파일이 생성되지 않음"
+        assert not os.path.exists(mf.live), "DRY_RUN인데 실전 상태 파일이 생성됨"
+        assert read_json(mf.dry)["mode_tag"] == "DRY_RUN"
+
+        up.DRY_RUN = False
+        up.save_state("2026-11-30")
+        assert os.path.exists(mf.live), "실전 상태 파일이 생성되지 않음"
+        assert read_json(mf.live)["mode_tag"] == "LIVE"
+        assert read_json(mf.dry)["mode_tag"] == "DRY_RUN", "실전 저장이 DRY 파일을 바꿈"
+
+
+def test_mode_switch_does_not_clear_live_pending_locks():
+    """DRY_RUN으로 전환해 실행해도 실전 미결 잠금이 남은 파일은 읽지도 쓰지도 않는다"""
+    reset()
+    with ModeFiles() as mf:
+        lock = {"side": "buy", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+                "ts": time.time(), "order_no": "", "price_ref": 1000.0, "avg_price": 0.0,
+                "before_qty": None, "reason": "RSI 20.00", "status": "uncertain",
+                "intent_id": "SUB-B-KRW-L-1"}
+        write_json(mf.live, {"last_day": datetime.now().strftime("%Y-%m-%d"),
+                             "mode_tag": "LIVE", "pending_orders": {"KRW-L": lock},
+                             "bot_managed_qty": {"KRW-L": 0.0}, "daily_buys": 1})
+        before = read_json(mf.live)
+
+        up.DRY_RUN = True
+        saved = up.load_state()
+        assert saved == {}, f"DRY_RUN이 실전 상태 파일을 읽음: {saved}"
+        up.save_state("2026-11-30")
+        after = read_json(mf.live)
+        assert after == before, "DRY_RUN 실행이 실전 상태 파일을 덮어씀"
+        assert after["pending_orders"]["KRW-L"]["status"] == "uncertain", "실전 미결 잠금이 사라짐"
+        assert os.path.exists(mf.dry) and read_json(mf.dry)["pending_orders"] == {}
+
+
+def test_save_refuses_to_overwrite_other_mode_file():
+    reset()
+    with ModeFiles() as mf:
+        up.DRY_RUN = False
+        write_json(mf.live, {"mode_tag": "DRY_RUN", "pending_orders": {"KRW-X": {"status": "uncertain"}}})
+        before = read_json(mf.live)
+        try:
+            up.save_state("2026-11-30")
+        except up.StateSaveError:
+            pass
+        else:
+            raise AssertionError("다른 모드 파일을 덮어씀(StateSaveError 없음)")
+        assert read_json(mf.live) == before, "다른 모드 파일 내용이 바뀜"
+
+
+# =====================================================================
+# ⑧ 상태 파일 손상 시 fail-closed (큐 지적 3)
+# =====================================================================
+def test_load_state_missing_file_is_empty():
+    reset()
+    assert up.load_state() == {}, "파일이 없을 때 초기 상태가 아님"
+
+
+def test_load_state_corrupt_json_raises():
+    reset()
+    with open(up.STATE_FILE, "w", encoding="utf-8") as f:
+        f.write('{"pending_orders": {"KRW-X": ')
+    try:
+        up.load_state()
+    except up.StateLoadError:
+        pass
+    else:
+        raise AssertionError("손상 JSON인데 빈 상태로 시작함(fail-closed 아님)")
+    with open(up.STATE_FILE, "r", encoding="utf-8") as f:
+        assert f.read().startswith('{"pending_orders"'), "손상 파일이 변경됨"
+
+
+def test_load_state_non_dict_raises():
+    reset()
+    with open(up.STATE_FILE, "w", encoding="utf-8") as f:
+        f.write("[1, 2, 3]")
+    try:
+        up.load_state()
+    except up.StateLoadError:
+        return
+    raise AssertionError("최상위가 객체가 아닌데 예외 없이 통과")
+
+
+def test_load_state_read_error_raises():
+    reset()
+    os.makedirs(up.STATE_FILE, exist_ok=True)      # 파일 자리에 디렉터리 → 읽기 오류
+    try:
+        up.load_state()
+    except up.StateLoadError:
+        return
+    finally:
+        os.rmdir(up.STATE_FILE)
+    raise AssertionError("읽기 오류인데 예외 없이 통과")
+
+
+def test_run_bot_stops_on_corrupt_state_without_overwrite():
+    reset()
+    up.DRY_RUN = True
+    corrupt = '{"pending_orders": {"KRW-W": '
+    with open(up.STATE_FILE, "w", encoding="utf-8") as f:
+        f.write(corrupt)
+    saved_calls = []
+    old_save = up.save_state
+    up.save_state = lambda day: saved_calls.append(day)
+    out = capture_stdout(up.run_bot)
+    up.save_state = old_save
+    assert "[안전정지]" in out and "[상태로드실패-FAIL CLOSED]" in out, f"손상 상태 정지 로그 없음:\n{out}"
+    assert saved_calls == [], f"손상 상태인데 저장을 시도함: {saved_calls}"
+    with open(up.STATE_FILE, "r", encoding="utf-8") as f:
+        assert f.read() == corrupt, "손상 파일을 덮어씀"
+
+
+# =====================================================================
+# ⑨ 지연 체결 시 daily_buys / half_sold 일관 갱신 (큐 지적 3)
+# =====================================================================
+def test_delayed_buy_fill_counts_daily_buy_once():
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"D": [0.0, 0.0]}, price=1_000.0)
+    up.upbit = fake
+    o = fake.add_order("KRW-D", "bid", 100.0, state="wait", filled=0.0)
+    up.pending_orders["KRW-D"] = {
+        "side": "buy", "qty": 100.0, "remaining_qty": 100.0, "filled_qty": 0.0,
+        "ts": time.time(), "order_no": o["uuid"], "price_ref": 1_000.0, "avg_price": 0.0,
+        "before_qty": 0.0, "reason": "재시작 복원", "status": "accepted",
+        "intent_id": "SUB-B-KRW-D-1"}
+    assert up.daily_buys == 0
+    fake.fill_order(o["uuid"], 100.0)
+    up.reconcile_pending_orders({"KRW-D": {"qty": 100.0, "avg_price": 1_000.0}})
+    assert up.daily_buys == 1, f"지연 체결 매수 집계 {up.daily_buys}회 (기대 1회)"
+    up.reconcile_pending_orders({"KRW-D": {"qty": 100.0, "avg_price": 1_000.0}})
+    assert up.daily_buys == 1, f"중복 집계 발생: {up.daily_buys}회"
+
+
+def test_accepted_unfilled_buy_then_fill_counts_once():
+    """접수 시 1회, 이후 지연 체결에서도 추가 집계 없음"""
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    fake.buy_behavior = "none"
+    up.upbit = fake
+    res = up.execute_buy("KRW-E", 100_000, reason="테스트", est_price=1_000.0)
+    assert res["accepted"] and up.daily_buys == 1, f"접수 매수 집계 {up.daily_buys}회 (기대 1회)"
+    info = up.pending_orders["KRW-E"]
+    fake.fill_order(info["order_no"], float(info["qty"]))
+    up.reconcile_pending_orders({})
+    assert up.daily_buys == 1, f"지연 체결에서 중복 집계: {up.daily_buys}회"
+    assert float(up.bot_managed_qty.get("KRW-E", 0) or 0) > 0, "지연 체결이 보유에 반영되지 않음"
+
+
+def test_delayed_half_take_profit_sets_half_sold():
+    """1차(절반) 익절이 미체결로 남았다가 체결되면 half_sold=True로 전환·저장"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"H": [100.0, 1000.0]}, price=1040.0)
+    fake.sell_behavior = "none"
+    up.upbit = fake
+    quotes({"KRW-H": 1040.0})
+    up.bot_managed_qty["KRW-H"] = 100.0
+    up.monitor_positions({"KRW-H": {"qty": 100.0, "avg_price": 1000.0}})
+    info = up.pending_orders.get("KRW-H")
+    assert info is not None, "1차 익절 주문이 기록되지 않음"
+    assert info["is_half_tp"] is True, f"1차 익절 플래그 미기록: {info}"
+    assert up.trailing_state["KRW-H"]["half_sold"] is False, "미체결인데 half_sold가 켜짐"
+
+    fake.fill_order(info["order_no"], float(info["qty"]))
+    up.reconcile_pending_orders({"KRW-H": {"qty": 100.0, "avg_price": 1000.0}})
+    assert up.trailing_state["KRW-H"]["half_sold"] is True, \
+        f"지연 체결 1차 익절인데 half_sold 미갱신: {up.trailing_state.get('KRW-H')}"
+    assert "KRW-H" not in up.pending_orders, "자금 체결 후 pending이 남음"
+    assert read_state()["trailing_state"]["KRW-H"]["half_sold"] is True, "half_sold가 파일에 저장되지 않음"
+
+
+def test_immediate_half_take_profit_sets_half_sold_and_trailing():
+    """즉시 체결 경로도 half_sold=True → 이후 하락 시 트레일링 매도로 넘어간다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"T": [100.0, 1000.0]}, price=1040.0)
+    up.upbit = fake
+    quotes({"KRW-T": 1040.0})
+    up.bot_managed_qty["KRW-T"] = 100.0
+    up.monitor_positions({"KRW-T": {"qty": 100.0, "avg_price": 1000.0}})
+    assert up.trailing_state["KRW-T"]["half_sold"] is True, "즉시 체결 1차 익절인데 half_sold 미갱신"
+    up.last_order_ts.clear()
+    quotes({"KRW-T": 1020.0})       # 고점 1040 대비 -1.9% → 트레일링(-1.5%) 발동
+    fake.price = 1020.0
+    up.monitor_positions({"KRW-T": {"qty": 50.0, "avg_price": 1000.0}})
+    assert any("트레일링" in str(t) or "SELL" in str(t) for t in up.daily_trades), \
+        f"트레일링 매도로 넘어가지 않음: {up.daily_trades}"
+
+def test_py_compile():
+    py_compile.compile(os.path.join(BASE, "upbit_auto_scanner_trader.py"), doraise=True)
+
+
+def test_no_hardcoded_secrets():
+    import re
+    email_re = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+    phone_re = re.compile(r"\b01\d[-\\s]?\d{3,4}[-\\s]?\d{4}\b")
+    long_digits = re.compile(r"(?<!\d)\d{10,}(?!\d)")
+    token_re = re.compile(r"(AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_\-]{10,}|-----BEGIN)")
+    problems = []
+    with open(os.path.join(BASE, "upbit_auto_scanner_trader.py"), "r", encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            for label, rx in (("이메일", email_re), ("전화번호", phone_re),
+                              ("10자리 이상 숫자", long_digits), ("토큰/키", token_re)):
+                if rx.search(line):
+                    problems.append(f"{lineno}:{label}")
+    assert not problems, "민감정보 하드코딩 의심: " + ", ".join(problems)
+
+
+def test_functions_exist():
+    for name in ("count_stop_loss_once", "adopt_open_order_for_uncertain",
+                 "resolve_uncertain_without_order_no", "warn_manual_reconcile",
+                 "query_order_by_intent", "fetch_orders_by_state",
+                 "make_intent_id", "build_order_params", "place_market_order",
+                 "upbit_api_call", "count_daily_buy_once", "mark_half_sold",
+                 "state_file_path", "load_state", "save_state"):
+        assert callable(getattr(up, name, None)), f"{name} 함수 없음"
+    src = inspect.getsource(up.monitor_positions)
+    assert "daily_stop_losses += 1" not in src, "monitor_positions에 즉시 집계가 남아 중복 집계 위험"
+
+
+if __name__ == "__main__":
+    tests = [
+        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
+        ("① 손절 지연 체결 → 1회 집계·중복 없음", test_stop_loss_delayed_fill_counted_once),
+        ("① 손절 부분 체결 → 첫 체결 1회만", test_stop_loss_partial_then_rest_counted_once),
+        ("① 재시작 복원 손절 주문 집계/중복 방지", test_stop_loss_state_restored_after_restart),
+        ("① 손절 집계가 당일 매수 중단에 반영", test_stop_loss_count_blocks_new_buys),
+        ("② 후보 2건 → 채택 금지(잠금 유지)", test_uncertain_two_candidates_not_adopted),
+        ("② 후보 0건 → 채택 금지", test_uncertain_zero_candidates_not_adopted),
+        ("② 후보 1건 → 채택", test_uncertain_single_candidate_adopted),
+        ("② 의도 시각 이전 주문 → 채택 금지", test_uncertain_candidate_created_before_intent_rejected),
+        ("② 생성시각 미상 후보 → 채택 금지", test_uncertain_candidate_without_created_at_rejected),
+        ("② identifier 일치 → 최우선 채택", test_uncertain_identifier_match_wins),
+        ("② reconcile 경로에서도 후보 2건 잠금 유지", test_reconcile_keeps_lock_with_two_candidates),
+        ("② 주문번호 없는 uncertain은 잔고 변화로 체결 단정 안 함", test_uncertain_without_order_no_ignores_balance_change),
+        ("③ stale uncertain → 매 순회 [수동대사필요] 경고", test_uncertain_stale_warns_manual_reconcile_every_loop),
+        ("③ 아직 stale 아니면 잠금유지 로그만", test_uncertain_short_age_no_manual_warning_yet),
+        ("③ 완료/취소 이력 후보 → 안내만(자동 채택 금지)", test_uncertain_closed_history_candidate_reported_not_adopted),
+        ("③ identifier 이력 일치 → 채택 후 정상 대사", test_uncertain_identifier_found_in_history_is_adopted),
+        ("④ 봇 전체 순회에서도 [수동대사필요] 경고·잠금 유지", test_run_bot_live_loop_warns_stale_uncertain),
+        ("⑥ 주문 파라미터에 identifier 포함", test_order_params_include_identifier),
+        ("⑥ intent_id 유일성·36자 이내", test_intent_id_is_unique_and_short),
+        ("⑥ 매수·매도 실제 요청에 identifier 전달", test_buy_and_sell_requests_carry_identifier),
+        ("⑥ identifier 미지원 클라이언트 → 서명 POST에 identifier", test_signed_post_used_when_client_lacks_identifier),
+        ("⑥ identifier 직접 GET 조회", test_query_order_by_intent_uses_signed_get),
+        ("⑥ identifier 채택 → 지연 체결 확정(reconcile)", test_uncertain_order_adopted_by_identifier_then_fill_confirmed),
+        ("⑦ DRY_RUN/LIVE 상태 파일 경로 분리", test_state_path_switches_by_mode),
+        ("⑦ 모드별 상태 파일 분리 저장", test_state_files_written_separately_per_mode),
+        ("⑦ 모드 전환이 실전 미결 잠금을 지우지 않음", test_mode_switch_does_not_clear_live_pending_locks),
+        ("⑦ 다른 모드 파일은 저장 거부", test_save_refuses_to_overwrite_other_mode_file),
+        ("⑧ 상태 파일 없음 → 초기 상태", test_load_state_missing_file_is_empty),
+        ("⑧ 손상 JSON → StateLoadError(fail-closed)", test_load_state_corrupt_json_raises),
+        ("⑧ 최상위 비객체 → StateLoadError", test_load_state_non_dict_raises),
+        ("⑧ 읽기 오류(디렉터리) → StateLoadError", test_load_state_read_error_raises),
+        ("⑧ run_bot이 손상 상태에서 정지·비덮어쓰기", test_run_bot_stops_on_corrupt_state_without_overwrite),
+        ("⑨ 지연 매수 체결 → daily_buys 1회", test_delayed_buy_fill_counts_daily_buy_once),
+        ("⑨ 접수 후 지연 체결 → daily_buys 중복 없음", test_accepted_unfilled_buy_then_fill_counts_once),
+        ("⑨ 지연 1차 익절 → half_sold=True", test_delayed_half_take_profit_sets_half_sold),
+        ("⑨ 즉시 1차 익절 → half_sold·트레일링", test_immediate_half_take_profit_sets_half_sold_and_trailing),
+        ("④ py_compile 통과", test_py_compile),
+        ("④ 민감정보 하드코딩 0건", test_no_hardcoded_secrets),
+        ("④ 필수 함수·중복집계 제거 확인", test_functions_exist),
+    ]
+    for name, fn in tests:
+        check(name, fn)
+
+    print("\n" + "=" * 60)
+    print(f"총 {len(tests)}건 | PASS {len(PASSED)} | FAIL {len(FAILED)}")
+    if FAILED:
+        for name, reason in FAILED:
+            print(f"  FAIL {name}: {reason}")
+        sys.exit(1)
+    print("RESULT: PASS (전체 통과)")

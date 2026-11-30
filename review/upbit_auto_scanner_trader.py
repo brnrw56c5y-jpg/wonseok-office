@@ -30,17 +30,31 @@
  12) 주문번호 없는 uncertain 영구 잠금 경로: identifier·완료/취소 주문 이력까지 한 번 더 확인하고,
      PENDING_STALE_SEC이 지나도 확인되지 않으면 매 순회마다 [수동대사필요] 경고를 남긴다.
      잠금은 임의로 풀지 않는다(중복 주문 방지 우선). 해소는 사람이 주문내역을 대조해 처리한다.
+ 13) identifier 실제 전송: 주문 1건마다 고유 intent_id(≤36자)를 만들어 POST /v1/orders에 identifier로
+     반드시 싣는다. pyupbit의 buy/sell_market_order는 identifier 인자를 지원하지 않으므로 JWT 서명으로
+     직접 호출한다(pyupbit 서명 헬퍼가 있으면 같은 방식 사용). 불확실 주문 대사는
+     GET /v1/order?identifier=... 조회를 최우선으로 쓴다.
+ 14) 상태 파일 LIVE/DRY_RUN 분리: 실전은 bot_state_upbit.json, 테스트는 bot_state_upbit_dry.json.
+     모드별 파일만 읽고 쓰므로 DRY_RUN을 바꿔 실행해도 실전 미결 잠금을 덮어쓰거나 초기화하지 않는다.
+ 15) 상태 파일 손상 시 fail-closed: 파일이 있는데 읽기·JSON 파싱에 실패하면 빈 상태로 시작하지 않고
+     StateLoadError로 정지한다(파일이 아예 없을 때만 초기 상태). 다른 모드의 파일은 저장도 거부한다.
+ 16) 지연 체결 일관 갱신: 매수가 지연 체결로 확정되면 daily_buys를 주문 1건당 정확히 1회 올리고,
+     절반 익절 매도가 지연 체결로 확정되면 half_sold=True로 바꿔 트레일링 추적으로 넘긴다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
 
+import hashlib
 import inspect
 import json
 import os
 import time
 import smtplib
+import uuid
+from decimal import Decimal, ROUND_DOWN
 from email.mime.text import MIMEText
 from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote, urlencode
 
 import requests
 import pyupbit
@@ -85,7 +99,16 @@ KST = timezone(timedelta(hours=9))
 # DRY_RUN 모의 계좌 (실계좌 접근 없이 로직만 검증)
 DRY_RUN_START_KRW = 300_000.0
 
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state_upbit.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# LIVE/DRY_RUN 상태 파일 분리: 모드를 바꿔 실행해도 다른 모드의 미결 주문 잠금을 건드리지 않는다.
+STATE_FILE_LIVE = os.path.join(BASE_DIR, "bot_state_upbit.json")
+STATE_FILE_DRY = os.path.join(BASE_DIR, "bot_state_upbit_dry.json")
+STATE_FILE = ""   # 명시 경로(테스트·수동 지정). 비우면 DRY_RUN 여부에 따라 LIVE/DRY 파일을 자동 선택
+
+# 업비트 REST 직접 서명 호출 (identifier 전송·조회 경로)
+UPBIT_API_BASE = "https://api.upbit.com"
+API_REQUEST_TIMEOUT = 10
+API_CALL_TRANSPORT = None   # 테스트 주입용: fn(method, path, params) -> dict/list
 
 # DRY_RUN에서는 실계좌 클라이언트를 아예 만들지 않는다(계좌 접근 차단)
 if DRY_RUN:
@@ -129,22 +152,62 @@ def account_access_allowed() -> bool:
     return (not DRY_RUN) or DRY_RUN_ALLOW_ACCOUNT_READ
 
 
+def state_file_path() -> str:
+    """현재 모드가 쓰는 상태 파일 경로 (DRY_RUN/실전 분리)."""
+    if STATE_FILE:
+        return STATE_FILE
+    return STATE_FILE_DRY if DRY_RUN else STATE_FILE_LIVE
+
+
 class StateSaveError(RuntimeError):
     """상태 파일 저장 실패 = fail-closed(자동매매 안전 정지) 신호"""
 
 
+class StateLoadError(RuntimeError):
+    """상태 파일 손상/모드 불일치 = fail-closed(자동매매 안전 정지) 신호"""
+
+
+def _file_mode_tag(path: str) -> str:
+    """상태 파일의 mode_tag(읽기 불가·파싱 불가면 빈 문자열)."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return str(data.get("mode_tag") or "") if isinstance(data, dict) else ""
+    except Exception:
+        return ""
+
+
 def load_state() -> dict:
-    if not os.path.exists(STATE_FILE):
+    """상태 파일 로드. 파일이 없을 때만 초기({}) 상태이고, 손상·모드 불일치는 정지(fail-closed)."""
+    path = state_file_path()
+    if not os.path.exists(path):
         return {}
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    except Exception as e:
+        print(f"[상태로드실패-FAIL CLOSED] {path} 읽기/JSON 파싱 실패: {type(e).__name__}: {e}")
+        print("[상태로드실패-FAIL CLOSED] 빈 상태로 시작하면 미결 주문 잠금이 사라져 중복 주문 위험이 "
+              "있습니다 → 파일을 덮어쓰지 않고 봇을 정지합니다.")
+        raise StateLoadError(f"상태 파일 손상: {path}: {e}") from e
+    if not isinstance(data, dict):
+        print(f"[상태로드실패-FAIL CLOSED] {path} 최상위 구조가 객체(dict)가 아닙니다 → 봇을 정지합니다.")
+        raise StateLoadError(f"상태 파일 형식 오류(최상위 객체 아님): {path}")
+    saved_mode = str(data.get("mode_tag") or "")
+    if saved_mode and saved_mode != current_mode_tag():
+        print(f"[상태로드실패-FAIL CLOSED] {path}의 mode_tag={saved_mode} ≠ 현재 모드 {current_mode_tag()} "
+              f"→ 다른 모드의 미결 잠금을 보호하기 위해 이 파일을 쓰지 않고 봇을 정지합니다.")
+        raise StateLoadError(f"상태 파일 모드 불일치: {path} ({saved_mode} ≠ {current_mode_tag()})")
+    return data
 
 
 def save_state(last_day_str: str):
+    path = state_file_path()
+    existing_mode = _file_mode_tag(path)
+    if existing_mode and existing_mode != current_mode_tag():
+        print(f"[상태저장거부-FAIL CLOSED] {path}는 {existing_mode} 모드 파일입니다 "
+              f"→ {current_mode_tag()} 모드에서 덮어쓰지 않습니다(다른 모드의 미결 주문 잠금 보호).")
+        raise StateSaveError(f"상태 파일 모드 불일치로 저장 거부: {path} ({existing_mode})")
     data = {
         "last_day": last_day_str,
         "mode_tag": current_mode_tag(),
@@ -161,11 +224,11 @@ def save_state(last_day_str: str):
         "dry_run_positions": dry_run_positions,
         "dry_run_cash": dry_run_cash,
     }
-    tmp_file = f"{STATE_FILE}.tmp"
+    tmp_file = f"{path}.tmp"
     try:
         with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_file, STATE_FILE)
+        os.replace(tmp_file, path)
     except Exception as e:
         # fail-closed: 저장 실패를 삼키고 계속 주문하면 재시작 시 주문 의도가 사라진다 → 상위로 전파해 정지
         print(f"[상태저장실패-FAIL CLOSED] {e} → 자동매매를 중단합니다(주문 의도/체결 기록 보존 불가)")
@@ -242,6 +305,9 @@ def restore_pending_orders(saved_pending: dict):
             "stop_loss_counted": bool(info.get("stop_loss_counted", False)),
             "history_checked_ts": float(info.get("history_checked_ts", 0) or 0),
             "manual_reconcile_warned": bool(info.get("manual_reconcile_warned", False)),
+            # 지연 체결 일관 갱신용 플래그(1차 익절 절반 매도 / 매수 1회 집계)
+            "is_half_tp": bool(info.get("is_half_tp", False)),
+            "daily_buy_counted": bool(info.get("daily_buy_counted", False)),
         }
         restored += 1
         if status in LOCKED_STATUSES:
@@ -251,21 +317,36 @@ def restore_pending_orders(saved_pending: dict):
         print(f"[재시작] 저장된 미체결 주문 {restored}건을 보유 한도 계산에 반영합니다.")
 
 
+def _normalize_order_rows(res):
+    """주문 응답(dict 1건 / list / 없음)을 list[dict]로 정규화. 해석 불가면 None."""
+    if isinstance(res, dict):
+        return [res] if res.get("uuid") else []
+    if isinstance(res, list):
+        return [r for r in res if isinstance(r, dict)]
+    return None
+
+
 def fetch_open_orders():
-    """계좌의 미체결 주문 목록(가능하면). 조회 불가면 None"""
+    """계좌의 미체결 주문 목록(가능하면). 조회 불가면 None
+
+    pyupbit.get_order는 시장/주문번호가 필수라 `state`만으로는 TypeError가 난다.
+    그럴 때는 GET /v1/orders/open을 직접 서명 호출해 미체결 목록을 가져온다(identifier 대사에 필요).
+    """
     if not account_access_allowed() or not upbit:
         print("[DRY_RUN] 계좌 미체결 주문 조회 생략")
         return None
+    rows = None
     try:
-        res = upbit.get_order(state="wait")
+        rows = _normalize_order_rows(upbit.get_order(state="wait"))
     except Exception as e:
-        print(f"[미체결조회오류] 업비트 미체결 주문 조회 실패(무시하고 저장된 기록으로 진행): {e}")
-        return None
-    if isinstance(res, dict):
-        res = [res] if "market" in res else []
-    if not isinstance(res, list):
-        return None
-    return [r for r in res if isinstance(r, dict)]
+        print(f"[미체결조회] 클라이언트 조회 불가({type(e).__name__}: {e}) → 직접 서명 조회로 대체")
+    if rows is None:
+        try:
+            rows = _normalize_order_rows(upbit_api_call("get", "/v1/orders/open", {"state": "wait"}))
+        except Exception as e:
+            print(f"[미체결조회오류] 업비트 미체결 주문 조회 실패(무시하고 저장된 기록으로 진행): {e}")
+            return None
+    return rows
 
 
 def sync_open_orders_from_account() -> int:
@@ -396,6 +477,36 @@ def count_stop_loss_once(info: dict, ticker: str, applied_qty: float = 0.0) -> b
     return True
 
 
+def count_daily_buy_once(info, ticker: str, note: str = "") -> bool:
+    """신규 매수 1건을 daily_buys에 '정확히 1회' 반영한다(재시작 지연 체결 포함).
+
+    info에 daily_buy_counted 플래그를 남겨 주문 접수 시 1회, 지연 체결 확인 시 중복 집계를 막는다.
+    """
+    global daily_buys
+    if isinstance(info, dict):
+        if info.get("daily_buy_counted"):
+            print(f"[매수카운트-중복방지] {ticker} 이미 집계된 매수 주문 → 오늘 매수 {daily_buys}회 유지")
+            return False
+        info["daily_buy_counted"] = True
+    daily_buys += 1
+    print(f"[매수카운트] {ticker} 신규 매수 {daily_buys}회/{MAX_DAILY_BUYS}회"
+          f"{' (' + note + ')' if note else ''}")
+    return True
+
+
+def mark_half_sold(ticker: str, info: dict = None) -> None:
+    """1차(절반) 익절 매도가 실제 체결로 확정되면 half_sold=True로 바꿔 트레일링 추적으로 넘긴다.
+
+    즉시 체결이든 reconcile의 지연·부분 체결이든 이 함수를 지나므로 상태가 어긋나지 않는다.
+    """
+    st = trailing_state.setdefault(ticker, {"half_sold": False, "peak_pnl": 0.0})
+    if st.get("half_sold"):
+        return
+    st["half_sold"] = True
+    print(f"[1차익절확정] {ticker} 절반 매도 체결 확인 → 트레일링 스탑 추적 시작")
+    daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [1차익절확정] {ticker} 절반 매도 체결 → 트레일링 추적")
+
+
 def order_created_epoch(row: dict) -> float:
     """주문 응답의 생성시각(epoch sec). created_at(ISO8601, 표기 없으면 KST) 우선, 없으면 0(미상)
 
@@ -472,6 +583,17 @@ def query_order_by_intent(intent_id: str):
                 if isinstance(r, dict) and str(r.get("uuid", "") or "") \
                         and str(r.get("identifier") or "") == intent_id:
                     return r
+    # pyupbit은 identifier 조회를 지원하지 않는다 → GET /v1/order?identifier=... 직접 호출
+    if API_CALL_TRANSPORT is not None or (ACCESS_KEY and SECRET_KEY):
+        try:
+            row = upbit_api_call("get", "/v1/order", {"identifier": intent_id})
+        except Exception as e:
+            print(f"[identifier조회] {intent_id} 직접 조회 실패: {type(e).__name__}: {e}")
+            row = None
+        if isinstance(row, dict) and str(row.get("uuid", "") or ""):
+            if not row.get("identifier"):
+                row["identifier"] = intent_id   # identifier로 조회한 응답이므로 일치로 간주
+            return row
     return None
 
 
@@ -495,10 +617,19 @@ def fetch_orders_by_state(ticker: str, state: str, limit: int = 20):
         except Exception as e:
             print(f"[주문이력조회오류] {ticker} state={state}: {type(e).__name__}: {e}")
             continue
-        if isinstance(res, list):
-            return [r for r in res if isinstance(r, dict)]
-        if isinstance(res, dict):
-            return [res] if res.get("uuid") else []
+        rows = _normalize_order_rows(res)
+        if rows is not None:
+            return rows
+    # pyupbit은 주문 이력 조회를 지원하지 않는다 → GET /v1/orders/closed 직접 호출
+    if API_CALL_TRANSPORT is not None or (ACCESS_KEY and SECRET_KEY):
+        try:
+            rows = _normalize_order_rows(upbit_api_call(
+                "get", "/v1/orders/closed",
+                {"market": ticker, "state": state, "limit": limit, "order_by": "desc"}))
+        except Exception as e:
+            print(f"[주문이력조회오류] {ticker} state={state} 직접 조회 실패: {type(e).__name__}: {e}")
+            return None
+        return rows
     return None
 
 
@@ -561,7 +692,7 @@ def warn_manual_reconcile(ticker: str, info: dict, age_sec: float, history_check
           f"   - 계좌 미체결 목록·{hist_txt} 내 주문으로 특정되지 않았습니다.\n"
           f"   - 업비트 앱 > 주문내역(전체)에서 {ticker} {side.upper()} 주문(의도시각 전후)을 직접 대조하세요.\n"
           f"   - 확인 전까지 이 코인은 재주문 금지·보유 한도 슬롯 유지(중복 주문 방지).\n"
-          f"   - 주문이 실제로 없으면 봇을 세우고 bot_state_upbit.json의 "
+          f"   - 주문이 실제로 없으면 봇을 세우고 {os.path.basename(state_file_path())}의 "
           f"pending_orders['{ticker}']를 삭제한 뒤 재시작하세요. 있으면 그 uuid를 order_no에 넣고 재시작하세요.")
     if not info.get("manual_reconcile_warned"):
         info["manual_reconcile_warned"] = True
@@ -791,6 +922,12 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
     # 손절 주문은 '첫 확인 체결'에서만 1회 집계(즉시·지연·부분 체결 모두 이 지점을 지난다)
     if applied > 0:
         count_stop_loss_once(info, ticker, applied)
+        if side == "buy":
+            # 매수가 지연(재시작 후) 체결로 확정돼도 daily_buys에서 누락되지 않게 1회만 반영
+            count_daily_buy_once(info, ticker, f"지연 체결 {applied:.8f}")
+        elif info.get("is_half_tp"):
+            # 1차(절반) 익절이 지연 체결로 확정되면 half_sold=True로 올려 트레일링 추적
+            mark_half_sold(ticker, info)
     info["filled_qty"] = already + applied
     remain = q.get("remaining_qty")
     if remain is None:
@@ -942,6 +1079,134 @@ def is_order_ok(res) -> bool:
 
 
 # =========================================================================
+# 업비트 REST 직접 호출 (identifier 실제 전송·조회)
+# =========================================================================
+def format_qty(qty) -> str:
+    """주문 수량 문자열(소수 8자리). 보유량을 넘지 않도록 내림(truncate)한다."""
+    try:
+        d = Decimal(str(float(qty))).quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
+    except Exception:
+        return "0"
+    txt = format(d, "f")
+    if "." in txt:
+        txt = txt.rstrip("0").rstrip(".")
+    return txt or "0"
+
+
+def make_intent_id(side: str, ticker: str) -> str:
+    """업비트 identifier(계정 내 유일, 재사용 금지) 생성. 최대 36자로 자른다."""
+    tag = "B" if side == "buy" else "S"
+    sym = str(ticker).split("-", 1)[-1]
+    return f"SUB-{tag}-{sym}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:4]}"[:36]
+
+
+def build_order_params(side: str, ticker: str, krw: float = None, qty: float = None,
+                       identifier: str = "") -> dict:
+    """POST /v1/orders 파라미터. 시장가 매수는 price(원), 매도는 volume(수량)."""
+    if side == "buy":
+        params = {"market": ticker, "side": "bid", "ord_type": "price",
+                  "price": str(int(round(float(krw))))}
+    else:
+        params = {"market": ticker, "side": "ask", "ord_type": "market",
+                  "volume": format_qty(qty)}
+    if identifier:
+        params["identifier"] = identifier
+    return params
+
+
+def _signed_headers(params: dict) -> dict:
+    """JWT 서명 헤더. pyupbit의 서명 헬퍼가 있으면 그대로 써서 호환성을 유지하고, 없으면 직접 만든다."""
+    fn = getattr(upbit, "_request_headers", None)
+    if callable(fn):
+        try:
+            headers = fn(params)
+            if isinstance(headers, dict) and headers.get("Authorization"):
+                return dict(headers)
+        except Exception as e:
+            print(f"[서명헤더] pyupbit 서명 실패({type(e).__name__}: {e}) → 직접 서명으로 대체")
+    try:
+        import jwt as _jwt
+    except Exception as e:  # PyJWT 미설치
+        raise RuntimeError(f"PyJWT가 없어 JWT 서명을 만들 수 없습니다: {e}")
+    payload = {"access_key": ACCESS_KEY, "nonce": uuid.uuid4().hex}
+    if params:
+        query_string = urlencode(params, doseq=True).replace("%5B%5D=", "[]=")
+        payload["query_hash"] = hashlib.sha512(query_string.encode()).hexdigest()
+        payload["query_hash_alg"] = "SHA512"
+    token = _jwt.encode(payload, SECRET_KEY, algorithm="HS256")
+    if isinstance(token, bytes):
+        token = token.decode("utf-8")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def upbit_api_call(method: str, path: str, params: dict = None):
+    """업비트 REST를 JWT 서명으로 직접 호출 (identifier 전송·조회 경로). 실패 시 예외.
+
+    pyupbit은 identifier를 주문에 실을 수 없고 내부에서 예외를 삼키므로,
+    주문·식별자 조회는 이 경로로 호출해 실제 요청에 identifier가 포함되게 한다.
+    """
+    params = {k: v for k, v in (params or {}).items() if v is not None}
+    if API_CALL_TRANSPORT is not None:   # 테스트/모의 주입
+        return API_CALL_TRANSPORT(str(method).lower(), path, dict(params))
+    if not (ACCESS_KEY and SECRET_KEY):
+        raise RuntimeError("업비트 API 키(UPBIT_ACCESS_KEY/UPBIT_SECRET_KEY)가 없어 직접 호출할 수 없습니다")
+    headers = _signed_headers(params)
+    headers.setdefault("Accept", "application/json")
+    url = f"{UPBIT_API_BASE}{path}"
+    method = str(method).lower()
+    if method == "get":
+        resp = requests.get(url, params=params, headers=headers, timeout=API_REQUEST_TIMEOUT)
+    elif method == "delete":
+        resp = requests.delete(url, params=params, headers=headers, timeout=API_REQUEST_TIMEOUT)
+    else:
+        headers.setdefault("Content-Type", "application/json")
+        resp = requests.post(url, data=json.dumps(params), headers=headers, timeout=API_REQUEST_TIMEOUT)
+    try:
+        return resp.json()
+    except Exception:
+        return {}
+
+
+def _client_accepts_kwarg(method_name: str, kwarg: str) -> bool:
+    fn = getattr(upbit, method_name, None)
+    if fn is None:
+        return False
+    try:
+        return kwarg in inspect.signature(fn).parameters
+    except Exception:
+        return False
+
+
+def _is_real_upbit_client() -> bool:
+    """실제 pyupbit 클라이언트인지(테스트 모의 객체와 구분)."""
+    try:
+        return isinstance(upbit, pyupbit.Upbit)
+    except Exception:
+        return False
+
+
+def place_market_order(side: str, ticker: str, krw: float = None, qty: float = None,
+                       identifier: str = "") -> dict:
+    """시장가 주문 전송. identifier를 실제 요청(POST /v1/orders)에 반드시 싣는다.
+
+    - 클라이언트가 identifier 인자를 지원하면 그대로 넘긴다.
+    - 실제 pyupbit 클라이언트는 identifier를 지원하지 않으므로 서명 POST를 직접 호출한다.
+    - 테스트 모의 객체(실 클라이언트 아님)는 기존 메서드로 호출한다.
+    """
+    if upbit is None:
+        raise RuntimeError("업비트 클라이언트가 없습니다")
+    method_name = "buy_market_order" if side == "buy" else "sell_market_order"
+    args = (ticker, float(krw)) if side == "buy" else (ticker, float(qty))
+    if identifier and _client_accepts_kwarg(method_name, "identifier"):
+        return getattr(upbit, method_name)(*args, identifier=identifier)
+    if not _is_real_upbit_client():
+        return getattr(upbit, method_name)(*args)
+    res = upbit_api_call("post", "/v1/orders",
+                         build_order_params(side, ticker, krw=krw, qty=qty, identifier=identifier))
+    return res if isinstance(res, dict) else {}
+
+
+# =========================================================================
 # 주문 실행 (접수 → 실제 체결 확인)
 # =========================================================================
 def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.0) -> dict:
@@ -959,6 +1224,7 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
         print(f"[DRY_RUN] BUY {ticker} {krw:,.0f}원 @{fill_price:,.1f} 가상체결 {fill_qty:.8f} "
               f"(실제 주문·계좌조회 없음)")
         applied = record_fill(ticker, "buy", fill_qty, fill_price, source="DRY_RUN 가상체결")
+        count_daily_buy_once({"daily_buy_counted": False}, ticker, "DRY_RUN 가상체결")
         out.update(accepted=True, filled_qty=applied, fill_price=fill_price, pending_qty=0.0,
                    order_no=f"DRY-{int(time.time())}")
         daily_trades.append(f"{now_str} [DRY_RUN] BUY {ticker} {krw:,.0f}원 ({reason})".strip())
@@ -967,20 +1233,20 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
 
     # ---------- ① 주문 의도 선기록 + 즉시 저장 (API 호출 직전) ----------
     # 저장이 실패하면 StateSaveError가 전파되어 주문은 전송되지 않는다(fail-closed).
-    intent_id = f"SUB-BUY-{ticker}-{int(time.time() * 1000)}"
+    intent_id = make_intent_id("buy", ticker)
     pending_orders[ticker] = {
         "side": "buy", "qty": est_qty, "remaining_qty": est_qty, "filled_qty": 0.0,
         "ts": time.time(), "order_no": "", "price_ref": float(est_price or 0),
         "avg_price": 0.0, "before_qty": None, "reason": reason,
         "status": ORDER_STATUS_SUBMITTING, "intent_id": intent_id,
-        "is_stop_loss": False, "stop_loss_counted": False,
+        "is_stop_loss": False, "stop_loss_counted": False, "daily_buy_counted": False,
     }
     last_order_ts[ticker] = time.time()
     save_state(today_str_now())
     print(f"[주문의도기록] {ticker} BUY status=submitting 저장 완료(intent={intent_id})")
 
     try:
-        res = upbit.buy_market_order(ticker, krw)
+        res = place_market_order("buy", ticker, krw=krw, identifier=intent_id)
     except Exception as e:  # 타임아웃·네트워크 오류·응답 유실
         info = pending_orders.setdefault(ticker, {
             "side": "buy", "qty": est_qty, "remaining_qty": est_qty, "filled_qty": 0.0,
@@ -1029,6 +1295,8 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
     info.update(status=ORDER_STATUS_ACCEPTED, order_no=order_no)
     info.pop("error", None)
     pending_orders[ticker] = info
+    # 신규 매수는 주문 접수 시점에 1회 집계(지연 체결 확정 시 중복 집계 방지는 daily_buy_counted 플래그)
+    count_daily_buy_once(info, ticker, "주문 접수")
     # ---------- ② 주문 응답 수신 직후 즉시 저장 ----------
     save_state(today_str_now())
     daily_trades.append(f"{now_str} BUY {ticker} {krw:,.0f}원 접수 ({reason})".strip())
@@ -1038,11 +1306,13 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
 
 
 def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0.0,
-                 ref_price: float = 0.0, before_qty=None, is_stop_loss: bool = None) -> dict:
+                 ref_price: float = 0.0, before_qty=None, is_stop_loss: bool = None,
+                 is_half_tp: bool = False) -> dict:
     """시장가 매도 주문 후 실제 체결을 확인해 반환.
 
     is_stop_loss: 손절 매도면 True. 생략하면 reason에 '손절'이 있는지로 판단한다.
-    판단 결과는 pending_orders에 저장되어 지연·부분 체결에서도 첫 체결 시 1회만 집계된다.
+    is_half_tp: 1차(절반) 익절 매도면 True → 지연 체결로 확정돼도 half_sold=True로 넘긴다.
+    판단 결과는 pending_orders에 저장되어 지연·부분 체결에서도 상태가 일관되게 갱신된다.
     """
     out = {"accepted": False, "filled_qty": 0.0, "fill_price": 0.0, "pending_qty": 0.0, "order_no": ""}
     try:
@@ -1052,6 +1322,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
     if qty <= 0:
         return out
     stop_loss_flag = bool(is_stop_loss) if is_stop_loss is not None else is_stop_loss_reason(reason)
+    half_tp_flag = bool(is_half_tp)
     if is_order_pending(ticker):
         print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
@@ -1064,6 +1335,8 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         if applied > 0 and stop_loss_flag:
             count_stop_loss_once({"is_stop_loss": True, "stop_loss_counted": False, "reason": reason},
                                  ticker, applied)
+        if applied > 0 and half_tp_flag:
+            mark_half_sold(ticker)
         out.update(accepted=True, filled_qty=applied, fill_price=fill_price, pending_qty=0.0,
                    order_no=f"DRY-{int(time.time())}")
         daily_trades.append(f"{now_str} [DRY_RUN] SELL {ticker} {qty:.8f} ({reason})".strip())
@@ -1071,26 +1344,28 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         return out
 
     # ---------- ① 주문 의도 선기록 + 즉시 저장 (API 호출 직전) ----------
-    intent_id = f"SUB-SELL-{ticker}-{int(time.time() * 1000)}"
+    intent_id = make_intent_id("sell", ticker)
     pending_orders[ticker] = {
         "side": "sell", "qty": qty, "remaining_qty": qty, "filled_qty": 0.0,
         "ts": time.time(), "order_no": "", "price_ref": float(ref_price or 0),
         "avg_price": float(avg_price or 0), "before_qty": before_qty, "reason": reason,
         "status": ORDER_STATUS_SUBMITTING, "intent_id": intent_id,
         "is_stop_loss": stop_loss_flag, "stop_loss_counted": False,
+        "is_half_tp": half_tp_flag,
     }
     last_order_ts[ticker] = time.time()
     save_state(today_str_now())
     print(f"[주문의도기록] {ticker} SELL {qty:.8f} status=submitting 저장 완료(intent={intent_id})")
 
     try:
-        res = upbit.sell_market_order(ticker, qty)
+        res = place_market_order("sell", ticker, qty=qty, identifier=intent_id)
     except Exception as e:  # 타임아웃·네트워크 오류·응답 유실
         info = pending_orders.setdefault(ticker, {
             "side": "sell", "qty": qty, "remaining_qty": qty, "filled_qty": 0.0,
             "ts": time.time(), "order_no": "", "price_ref": float(ref_price or 0),
             "avg_price": float(avg_price or 0), "before_qty": before_qty, "reason": reason,
             "intent_id": intent_id, "is_stop_loss": stop_loss_flag, "stop_loss_counted": False,
+            "is_half_tp": half_tp_flag,
         })
         info["status"] = ORDER_STATUS_UNCERTAIN
         info["error"] = f"{type(e).__name__}: {e}"
@@ -1114,6 +1389,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
             "ts": time.time(), "order_no": "", "price_ref": float(ref_price or 0),
             "avg_price": float(avg_price or 0), "before_qty": before_qty, "reason": reason,
             "intent_id": intent_id, "is_stop_loss": stop_loss_flag, "stop_loss_counted": False,
+            "is_half_tp": half_tp_flag,
         }
         info["status"] = ORDER_STATUS_UNCERTAIN
         info["error"] = f"응답 불명: {res}"
@@ -1129,6 +1405,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         "ts": time.time(), "price_ref": float(ref_price or 0),
         "avg_price": float(avg_price or 0), "before_qty": before_qty, "reason": reason,
         "intent_id": intent_id, "is_stop_loss": stop_loss_flag, "stop_loss_counted": False,
+        "is_half_tp": half_tp_flag,
     }
     info.update(status=ORDER_STATUS_ACCEPTED, order_no=order_no)
     info.pop("error", None)
@@ -1163,9 +1440,9 @@ def monitor_positions(managed_positions: dict):
         print(f"[{now_str}] [보유] {ticker} | 평단 {pos['avg_price']:,.1f} | 현재 {cur:,.1f} "
               f"({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%)")
 
-        def _sell(sell_qty: float, why: str) -> dict:
+        def _sell(sell_qty: float, why: str, half_tp: bool = False) -> dict:
             return execute_sell(ticker, sell_qty, reason=why, avg_price=pos["avg_price"],
-                                ref_price=float(cur), before_qty=pos["qty"])
+                                ref_price=float(cur), before_qty=pos["qty"], is_half_tp=half_tp)
 
         if pnl <= STOP_LOSS_PCT:
             print(f"🛑 {ticker} 손절({STOP_LOSS_PCT}%) 이탈 -> 전량 매도")
@@ -1185,7 +1462,7 @@ def monitor_positions(managed_positions: dict):
             # 업비트 최소 주문금액(5,000원) 미만 분할 방지
             if (sell_qty * cur) >= MIN_UPBIT_ORDER_KRW and ((qty - sell_qty) * cur) >= MIN_UPBIT_ORDER_KRW:
                 print(f"🎯 {ticker} 1차 익절({FIRST_TAKE_PROFIT_PCT}%) -> 절반 매도")
-                res = _sell(sell_qty, f"1차익절 {pnl:+.2f}%")
+                res = _sell(sell_qty, f"1차익절 {pnl:+.2f}%", half_tp=True)
                 if res["filled_qty"] > 0:
                     st["half_sold"] = True
             else:
@@ -1238,7 +1515,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         est_price = float(df["close"].iloc[-1])
         res = execute_buy(ticker, BUDGET_PER_COIN, reason=f"RSI {rsi:.1f}", est_price=est_price)
         if res["accepted"]:
-            daily_buys += 1
+            # daily_buys는 execute_buy가 주문 접수 시 count_daily_buy_once로 정확히 1회 집계한다
             bought += 1
             spent = res["filled_qty"] * (res["fill_price"] or est_price)
             if spent <= 0:
@@ -1254,7 +1531,14 @@ def run_bot():
     global summary_sent_date, ignored_tickers, bot_managed_qty, trailing_state, daily_trades
     global daily_buys, daily_stop_losses, daily_realized_pnl_krw, dry_run_positions, dry_run_cash
     today_str = datetime.now().strftime("%Y-%m-%d")
-    saved = load_state()
+    print(f"[상태파일] 모드={current_mode_tag()} 파일={state_file_path()}")
+    try:
+        saved = load_state()
+    except StateLoadError as e:
+        print(f"[안전정지] 상태 파일을 읽을 수 없어 자동매매를 시작하지 않습니다: {e}")
+        print("[안전정지] 손상 파일은 덮어쓰지 않았습니다. 파일을 백업·확인하고(미결 주문은 업비트 주문내역과 대사) "
+              "다시 시작하세요.")
+        return
     mode_matches = saved.get("mode_tag") == current_mode_tag()
     same_day = saved.get("last_day") == today_str and mode_matches
     if same_day:
@@ -1282,6 +1566,8 @@ def run_bot():
                 continue
         restore_pending_orders(saved.get("pending_orders", {}))
     else:
+        # 새 파일(또는 비어있는 상태) → 초기 상태로 시작. 다른 모드 파일이면 load_state가 StateLoadError로
+        # 먼저 정지시키므로(모드 불일치), 여기서 실전 미결 잠금을 지우는 경우는 없다.
         bot_managed_qty = {}
         trailing_state = {}
         pending_orders.clear()
