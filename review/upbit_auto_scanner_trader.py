@@ -66,7 +66,7 @@ load_dotenv()
 # ========================
 # 1. 안전장치 및 기본 설정
 # ========================
-DRY_RUN = os.getenv("DRY_RUN", "false").strip().lower() == "true"   # env로 전환 가능 (기본 False: 실거래)
+DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() == "true"   # 기본 True(안전모드), 실전은 env=false 명시
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 실계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCESS_KEY = os.getenv("UPBIT_ACCESS_KEY", "").strip()
 SECRET_KEY = os.getenv("UPBIT_SECRET_KEY", "").strip()
