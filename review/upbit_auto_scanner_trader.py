@@ -95,8 +95,6 @@ BTC_PANIC_15M_PCT = -0.7    # BTC 15분봉 급락 시 알트코인 신규 진입
 TIME_EXIT_SEC = 3600        # 진입 후 60분 경과 시 부진 포지션 시간청산
 TIME_EXIT_MIN_PEAK_PCT = 1.0# 시간청산 예외 고점 기준 (+1.0% 이상 찍었으면 유지)
 MAX_DATA_DELAY_SEC = 5.0    # 시세 응답 지연 5초 초과 시 신규 주문 중단
-NIGHT_LOW_LIQ_SPREAD_PCT = 0.12          # 새벽(02~07시) 저유동성 구간 호가 스프레드 상한 (%)
-NIGHT_LOW_LIQ_MIN_VALUE_KRW = 15_000_000_000  # 새벽(02~07시) 최소 24시간 거래대금 150억원
 US_OPEN_BTC_PANIC_1H_PCT = -1.0          # 미장 개장 전후(23:00~00:30) BTC 1시간봉 방어 기준 (%)
 
 # 체결 확인 (주문 '접수'와 '체결'은 다르다)
@@ -140,8 +138,8 @@ trailing_state = {}
 bot_managed_qty = {}     # {ticker: float} 봇이 실제 체결로 보유한 수량만 관리
 pending_orders = {}      # {ticker: {"side","qty","remaining_qty","filled_qty","ts","order_no","price_ref","avg_price","before_qty","reason"}}
 last_order_ts = {}       # {ticker: float} 중복 주문 쿨다운용
-stop_loss_cooldown = {}  # {ticker: float} 손절 코인 2시간 재매수 금지용
-STOP_LOSS_COOLDOWN_SEC = 7200
+stop_loss_cooldown = {}  # {ticker: float} 손절 코인 24시간(당일) 재매수 금지용
+STOP_LOSS_COOLDOWN_SEC = 86400
 dry_run_positions = {}   # {ticker: {"qty": float, "avg_price": float}} DRY_RUN 모의 보유
 dry_run_cash = float(DRY_RUN_START_KRW)  # DRY_RUN 모의 원화 잔고
 daily_trades = []
@@ -1043,9 +1041,7 @@ def get_top_krw_tickers(top_n: int = 10) -> list[str]:
                 all_tickers.extend(data)
         all_tickers = [
             d for d in all_tickers
-            if float(d.get("acc_trade_price_24h", 0) or 0) >= (
-                NIGHT_LOW_LIQ_MIN_VALUE_KRW if is_night_low_liquidity_window() else MIN_24H_TRADING_VALUE_KRW
-            )
+            if float(d.get("acc_trade_price_24h", 0) or 0) >= MIN_24H_TRADING_VALUE_KRW
         ]
         all_tickers.sort(key=lambda x: x.get("acc_trade_price_24h", 0), reverse=True)
         return [d["market"] for d in all_tickers[:top_n]]
@@ -1527,19 +1523,6 @@ def get_kst_now() -> datetime:
     return datetime.now(KST)
 
 
-def is_upbit_daily_reset_window(now_kst: datetime | None = None) -> bool:
-    """업비트 KST 09:00 일봉 리셋 직후 변동성 구간(08:58~09:05) 여부."""
-    now = now_kst or get_kst_now()
-    hm = now.hour * 100 + now.minute
-    return 858 <= hm <= 905
-
-
-def is_night_low_liquidity_window(now_kst: datetime | None = None) -> bool:
-    """새벽 저유동성 시간대(02:00~07:00 KST) 여부."""
-    now = now_kst or get_kst_now()
-    return 2 <= now.hour < 7
-
-
 def is_us_open_volatility_window(now_kst: datetime | None = None) -> bool:
     """미장 개장 전후(23:00~00:30 KST) 비트코인 급변동 시간대 여부."""
     now = now_kst or get_kst_now()
@@ -1570,21 +1553,28 @@ def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
         return False, 0.0
 
 
-def is_uptrend_or_rsi_turning(ticker: str, df_15m, rsi_now: float) -> bool:
-    """15분봉 RSI가 직전 봉보다 상승 전환했거나 1시간봉 20EMA 위 상승 추세인지 확인."""
+def is_uptrend_1h(ticker: str) -> bool:
+    """1시간봉 종가가 20EMA 위에 있는지 확인."""
     try:
-        if len(df_15m) >= 27:
-            rsi_prev = calc_wilder_rsi(df_15m["close"].iloc[:-2], 14)
-            if rsi_now > rsi_prev:
-                return True
         df_1h = pyupbit.get_ohlcv(ticker, interval="minute60", count=30)
         if df_1h is not None and len(df_1h) >= 20:
             ema20 = float(df_1h["close"].ewm(span=20, adjust=False).mean().iloc[-1])
-            if float(df_1h["close"].iloc[-1]) > ema20:
-                return True
+            return float(df_1h["close"].iloc[-1]) > ema20
         return False
     except Exception:
-        return True
+        return False
+
+
+def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
+    """하락 추세(1시간봉 20EMA 아래)에서는 RSI 40 이하→상승 전환 + 직전 15분봉 고가 회복 시만 진입."""
+    if len(df_15m) < 27:
+        return False
+    rsi_prev = calc_wilder_rsi(df_15m["close"].iloc[:-2], 14)
+    if not (rsi_prev <= 40.0 and rsi_now > rsi_prev):
+        return False
+    prev_high = float(df_15m["high"].iloc[-2])
+    cur_price = float(df_15m["close"].iloc[-1])
+    return prev_high > 0 and cur_price >= prev_high
 
 
 def get_orderbook_spread_pct(ticker: str) -> float | None:
@@ -1620,15 +1610,12 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
     if count_open_positions(managed_positions) >= MAX_HOLDINGS:
         return 0
 
-    if is_upbit_daily_reset_window():
-        return 0
-
     if tickers is None:
         tickers = get_top_krw_tickers(TOP_N_VOLUME)
 
     btc_threshold = US_OPEN_BTC_PANIC_1H_PCT if is_us_open_volatility_window() else BTC_PANIC_1H_PCT
     btc_panic, btc_pct = is_btc_panic(btc_threshold)
-    spread_limit = NIGHT_LOW_LIQ_SPREAD_PCT if is_night_low_liquidity_window() else MAX_SPREAD_PCT
+    spread_limit = MAX_SPREAD_PCT
 
     bought = 0
     for ticker in tickers:
@@ -1664,18 +1651,25 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         rsi = calc_wilder_rsi(df["close"].iloc[:-1], 14)
         if rsi > RSI_BUY_THRESHOLD:
             continue
-        if not is_uptrend_or_rsi_turning(ticker, df, rsi):
+        uptrend_1h = is_uptrend_1h(ticker)
+        if uptrend_1h:
+            order_budget = BUDGET_PER_COIN
+        else:
+            if not is_downtrend_bounce_ready(df, rsi):
+                continue
+            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * 0.5))
+        if krw_cash < order_budget:
             continue
         print(f"⚡ [{datetime.now().strftime('%H:%M:%S')}] [스캔포착] {ticker} 15분 RSI {rsi:.1f} "
-              f"-> {BUDGET_PER_COIN:,}원 매수")
+              f"({'상승추세' if uptrend_1h else '하락반등·비중50%'}) -> {order_budget:,}원 매수")
         est_price = float(df["close"].iloc[-1])
-        res = execute_buy(ticker, BUDGET_PER_COIN, reason=f"RSI {rsi:.1f}", est_price=est_price)
+        res = execute_buy(ticker, order_budget, reason=f"RSI {rsi:.1f}", est_price=est_price)
         if res["accepted"]:
             # daily_buys는 execute_buy가 주문 접수 시 count_daily_buy_once로 정확히 1회 집계한다
             bought += 1
             spent = res["filled_qty"] * (res["fill_price"] or est_price)
             if spent <= 0:
-                spent = float(BUDGET_PER_COIN)   # 미체결 예약분도 예수금에서 빼 둔다
+                spent = float(order_budget)   # 미체결 예약분도 예수금에서 빼 둔다
             krw_cash = max(0.0, krw_cash - spent)
             if count_open_positions(managed_positions) >= MAX_HOLDINGS:
                 print(f"[한도] 매수 접수 후 보유+미체결 예약이 {MAX_HOLDINGS}코인 도달 → 즉시 중단")
