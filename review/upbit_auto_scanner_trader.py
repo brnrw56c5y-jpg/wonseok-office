@@ -66,7 +66,7 @@ load_dotenv()
 # ========================
 # 1. 안전장치 및 기본 설정
 # ========================
-DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() == "true"   # 기본 True(안전모드), 실전은 env=false 명시
+DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() not in ("false", "0", "no")   # 'false' 등 명시 시만 실거래(기본 True: 안전모드)
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 실계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCESS_KEY = os.getenv("UPBIT_ACCESS_KEY", "").strip()
 SECRET_KEY = os.getenv("UPBIT_SECRET_KEY", "").strip()
@@ -254,12 +254,16 @@ def today_str_now() -> str:
 # =========================================================================
 # 미체결(pending) 추적
 # =========================================================================
-def has_active_pending_order(ticker: str) -> bool:
-    """실제 미체결/잠금 주문 존재 여부 (손절 감시 시 3분 쿨다운 때문에 손절이 지연되지 않도록 분리)."""
+def has_active_pending_order(ticker: str, side: str = None) -> bool:
+    """실제 미체결/잠금 주문 존재 여부 (side='sell' 지정 시 매도 잠금만 확인해 매수 미체결이 손절을 막지 않도록 함)."""
     info = pending_orders.get(ticker)
-    if info and float(info.get("remaining_qty", 0) or 0) > 0:
+    if not info:
+        return False
+    if side and info.get("side") != side:
+        return False
+    if float(info.get("remaining_qty", 0) or 0) > 0:
         return True
-    if info and str(info.get("status") or "") in LOCKED_STATUSES:
+    if str(info.get("status") or "") in LOCKED_STATUSES:
         return True
     return False
 
@@ -1370,7 +1374,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         return out
     stop_loss_flag = bool(is_stop_loss) if is_stop_loss is not None else is_stop_loss_reason(reason)
     half_tp_flag = bool(is_half_tp)
-    if (has_active_pending_order(ticker) if stop_loss_flag else is_order_pending(ticker)):
+    if (has_active_pending_order(ticker, side="sell") if stop_loss_flag else is_order_pending(ticker)):
         print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
     now_str = datetime.now().strftime("%H:%M:%S")
@@ -1468,14 +1472,22 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
 # =========================================================================
 # 매도 감시 / 신규 매수
 # =========================================================================
+consecutive_price_failures = 0
+
+
 def monitor_positions(managed_positions: dict):
+    global consecutive_price_failures
     now_str = datetime.now().strftime("%H:%M:%S")
     for ticker, pos in list(managed_positions.items()):
-        if has_active_pending_order(ticker):
+        if has_active_pending_order(ticker, side="sell"):
             continue
         cur = pyupbit.get_current_price(ticker)
         if not cur:
+            consecutive_price_failures += 1
+            if consecutive_price_failures >= 3:
+                print(f"[시세경고] {ticker} 시세 조회 연속 {consecutive_price_failures}회 실패 → 신규 매수 일시 중단")
             continue
+        consecutive_price_failures = 0
         qty = float(pos["qty"])
         if qty <= 0:
             continue
@@ -1570,7 +1582,7 @@ def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
     try:
         df_1h = pyupbit.get_ohlcv(ticker, interval="minute60", count=30)
         if df_1h is None or len(df_1h) < 20:
-            return False, 1.0
+            return False, 0.0
         ema20 = float(df_1h["close"].ewm(span=20, adjust=False).mean().iloc[-1])
         uptrend = float(df_1h["close"].iloc[-1]) > ema20
 
@@ -1587,7 +1599,7 @@ def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
                 vol_scale = 0.5
         return uptrend, vol_scale
     except Exception:
-        return False, 1.0
+        return False, 0.0
 
 
 def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
@@ -1625,6 +1637,9 @@ def get_orderbook_spread_pct(ticker: str) -> float | None:
 def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, tickers=None) -> int:
     """거래대금 상위 코인 RSI 눌림 매수. 매수 직후마다 보유+미체결 예약으로 한도를 다시 센다."""
     global daily_buys
+    if consecutive_price_failures >= 3:
+        print(f"[매수중단] 시세 조회 연속 {consecutive_price_failures}회 실패 상태 → 신규 매수 스킵")
+        return 0
     if not (
         daily_buys < MAX_DAILY_BUYS
         and daily_stop_losses < MAX_DAILY_STOP_LOSSES
@@ -1652,7 +1667,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             break
         if ticker in all_positions or ticker in ignored_tickers or ticker in bot_managed_qty or is_order_pending(ticker):
             continue
-        if btc_panic and ticker != "KRW-BTC":
+        if btc_panic:
             continue
         if time.time() < float(stop_loss_cooldown.get(ticker, 0)):
             continue
