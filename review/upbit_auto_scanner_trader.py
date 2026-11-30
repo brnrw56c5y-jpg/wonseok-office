@@ -60,17 +60,18 @@ BUDGET_PER_COIN = 100_000   # 코인당 매수 금액 (원)
 MAX_HOLDINGS = 2            # 동시 최대 보유 코인 수
 MAX_DAILY_BUYS = 2          # 하루 최대 신규 매수 횟수
 MAX_DAILY_STOP_LOSSES = 2   # 하루 손절 2회 시 당일 신규 매수 자동 중단
-FIRST_TAKE_PROFIT_PCT = 4.5 # 1차 절반 익절 (%)
-FINAL_TAKE_PROFIT_PCT = 10.0# 최종 목표 익절 (%)
-TRAILING_DROP_PCT = 2.0     # 1차 익절 후 고점 대비 하락 매도 (%)
-STOP_LOSS_PCT = -4.5        # 손절률 (%)
+FIRST_TAKE_PROFIT_PCT = 3.0 # 1차 절반 익절 (%)
+FINAL_TAKE_PROFIT_PCT = 15.0# 최종 목표 익절 (%)
+TRAILING_DROP_PCT = 1.5     # 1차 익절 후 고점 대비 하락 매도 (% · +3~5% 구간)
+TRAILING_DROP_WIDE_PCT = 2.5# +6% 이상 급등 코인 트레일링 여유폭 (%)
+STOP_LOSS_PCT = -2.5        # 손절률 (%)
 RSI_BUY_THRESHOLD = 35.0    # 15분봉 Wilder RSI 매수 기준
 TOP_N_VOLUME = 10           # 거래대금 상위 10개만 감시 (잡코인 제외)
 STABLECOINS = {"KRW-USDT", "KRW-USDC"}  # 단타 제외 스테이블코인
 CHECK_INTERVAL_SEC = 60
 ORDER_COOLDOWN_SEC = 180    # 동일 코인 중복 주문 방지 (초)
 MIN_UPBIT_ORDER_KRW = 5_500 # 업비트 최소 주문 금액(5,000원) 안전 여유치
-MAX_DAILY_LOSS_KRW = -15_000# 하루 누적 손절액 한도 (초과 시 당일 신규 매수 중단)
+MAX_DAILY_LOSS_KRW = -10_000# 하루 누적 손절액 한도 (초과 시 당일 신규 매수 중단)
 
 # 체결 확인 (주문 '접수'와 '체결'은 다르다)
 ORDER_FILL_WAIT_SEC = 1.0            # 주문 접수 후 첫 체결조회까지 대기 (초)
@@ -1183,12 +1184,13 @@ def monitor_positions(managed_positions: dict):
                 if res["filled_qty"] > 0:
                     st["half_sold"] = True
             else:
-                print(f"🎯 {ticker} +4.5% 도달 (최소 주문금액 기준 보호로 절반매도 생략, 트레일링 추적 시작)")
+                print(f"🎯 {ticker} +{FIRST_TAKE_PROFIT_PCT}% 도달 (최소 주문금액 기준 보호로 절반매도 생략, 트레일링 추적 시작)")
                 st["half_sold"] = True
             continue
 
-        if st["half_sold"] and (st["peak_pnl"] - pnl) >= TRAILING_DROP_PCT:
-            print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%) -> 잔여 전량 매도")
+        drop_limit = TRAILING_DROP_WIDE_PCT if st["peak_pnl"] >= 6.0 else TRAILING_DROP_PCT
+        if st["half_sold"] and (st["peak_pnl"] - pnl) >= drop_limit:
+            print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, 기준 -{drop_limit}%) -> 잔여 전량 매도")
             _sell(qty, f"트레일링 {pnl:+.2f}%")
 
 
