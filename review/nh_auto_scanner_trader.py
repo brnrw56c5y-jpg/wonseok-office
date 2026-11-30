@@ -52,7 +52,7 @@ USE_MOCK = False        # True: 모의투자(moapi) / False: 실계좌(api)
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
-MAX_BUDGET_PER_STOCK = 450_000   # 종목당 매수 금액 (원) - 30~40만원대 주도주 포함
+MAX_BUDGET_PER_STOCK = 250_000   # 종목당 매수 금액 (원) - 100만원 단타 리스크 통제 (손절 -2.5% 시 약 6,250원)
 MAX_HOLDINGS = 4                 # 동시 최대 보유 종목 수 (이관 종목 포함)
 MAX_DAILY_BUYS = 10              # 하루 최대 신규 매수 횟수 (익절 후 회전 포함, 손절2회/-5만원 시 중단)
 MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 매수 자동 중단
@@ -1019,10 +1019,10 @@ def monitor_positions(managed_holdings: dict):
             return place_order("sell", code, sell_qty, price=0, reason=why,
                                ref_price=cur, avg_price=pos["avg_price"], before_qty=pos["qty"])
 
-        # 장 마감 전(15:14~15:18) +1.0% 이상 수익 난 단타만 자동 익절
-        if is_eod_close_window() and pnl >= 1.0:
-            print(f"🔔 {code} 장 마감 전 수익 단타 자동 익절 ({pnl:+.2f}%) -> {qty}주 전량 매도")
-            _sell(qty, f"장마감수익정리 {pnl:+.2f}%")
+        # 장 마감 전(15:14~15:18) 당일 단타 전량 정리 (오버나이트 갭 리스크 차단)
+        if is_eod_close_window():
+            print(f"🔔 {code} 장 마감 전 당일 단타 전량 정리 ({pnl:+.2f}%) -> {qty}주 전량 매도")
+            _sell(qty, f"장마감전량정리 {pnl:+.2f}%")
             continue
 
         # 손절
