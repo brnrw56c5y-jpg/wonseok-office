@@ -66,7 +66,8 @@ TRAILING_DROP_PCT = 1.5     # 1차 익절 후 고점 대비 하락 매도 (% · 
 TRAILING_DROP_WIDE_PCT = 2.5# +6% 이상 급등 코인 트레일링 여유폭 (%)
 STOP_LOSS_PCT = -2.5        # 손절률 (%)
 RSI_BUY_THRESHOLD = 35.0    # 15분봉 Wilder RSI 매수 기준
-TOP_N_VOLUME = 10           # 거래대금 상위 10개만 감시 (잡코인 제외)
+TOP_N_VOLUME = 25           # 거래대금 상위 25개 감시 (유의종목·100억 미만 잡코인 제외)
+MIN_24H_TRADING_VALUE_KRW = 10_000_000_000  # 24시간 최소 거래대금 100억원 이상
 STABLECOINS = {"KRW-USDT", "KRW-USDC"}  # 단타 제외 스테이블코인
 CHECK_INTERVAL_SEC = 60
 ORDER_COOLDOWN_SEC = 180    # 동일 코인 중복 주문 방지 (초)
@@ -886,6 +887,10 @@ def get_top_krw_tickers(top_n: int = 10) -> list[str]:
             data = r.json()
             if isinstance(data, list):
                 all_tickers.extend(data)
+        all_tickers = [
+            d for d in all_tickers
+            if float(d.get("acc_trade_price_24h", 0) or 0) >= MIN_24H_TRADING_VALUE_KRW
+        ]
         all_tickers.sort(key=lambda x: x.get("acc_trade_price_24h", 0), reverse=True)
         return [d["market"] for d in all_tickers[:top_n]]
     except Exception as e:
