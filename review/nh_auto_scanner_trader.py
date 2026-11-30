@@ -47,8 +47,8 @@ load_dotenv()
 # ========================
 # 1. 안전장치 및 기본 설정
 # ========================
-DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() == "true"   # 기본 True(안전모드), 실전은 env=false 명시
-USE_MOCK = os.getenv("USE_MOCK", "true").strip().lower() == "true" # 기본 True(모의계좌), 실전은 env=false 명시
+DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() not in ("false", "0", "no")   # 'false' 등 명시 시만 실거래(기본 True: 안전모드)
+USE_MOCK = os.getenv("USE_MOCK", "true").strip().lower() not in ("false", "0", "no") # 'false' 등 명시 시만 실계좌(기본 True: 모의계좌)
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
@@ -233,6 +233,20 @@ def verify_account_type() -> bool:
 # =========================================================================
 # 미체결(pending) 추적
 # =========================================================================
+def is_sell_order_pending(code: str) -> bool:
+    """매도 미체결/잠금 존재 여부 (매수 미체결이 남아 있어도 손절 감시는 막지 않음)."""
+    info = pending_orders.get(code)
+    if not info:
+        return False
+    if info.get("side") != "sell":
+        return False
+    if float(info.get("remaining_qty", 0) or 0) > 0:
+        return True
+    if str(info.get("status") or "") in LOCKED_STATUSES:
+        return True
+    return False
+
+
 def is_order_pending(code: str) -> bool:
     """미체결 주문이 살아 있거나, 접수 미확인(submitting/uncertain) 잠금, 쿨다운 중이면 True"""
     info = pending_orders.get(code)
@@ -294,6 +308,8 @@ def restore_pending_orders(saved_pending: dict):
             "status": status,
             "intent_id": str(info.get("intent_id", "") or ""),
             "error": info.get("error", ""),
+            "is_stop_loss": bool(info.get("is_stop_loss", False)),
+            "stop_loss_counted": bool(info.get("stop_loss_counted", False)),
         }
         restored += 1
         if status in LOCKED_STATUSES:
@@ -515,6 +531,16 @@ def adopt_open_order_for_uncertain(code: str, info: dict) -> bool:
             ord_qty = 0
         if want_qty > 0 and ord_qty > 0 and ord_qty != int(want_qty):
             continue   # 수량이 다르면 다른 주문일 수 있으므로 채택하지 않는다
+        orr_hms = str(row.get("orr_hms") or row.get("ord_tmd") or "").strip().replace(":", "")
+        sub_ts = float(info.get("submitted_at") or info.get("ts") or 0)
+        if len(orr_hms) >= 6 and orr_hms[:6].isdigit() and sub_ts > 0:
+            try:
+                now_d = datetime.fromtimestamp(sub_ts)
+                ord_dt = now_d.replace(hour=int(orr_hms[:2]), minute=int(orr_hms[2:4]), second=int(orr_hms[4:6]))
+                if ord_dt.timestamp() < sub_ts - 10.0:
+                    continue
+            except Exception:
+                pass
         candidates.append((row, ord_qty))
     if len(candidates) != 1:
         if len(candidates) >= 2:
@@ -1016,15 +1042,22 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
 # =========================================================================
 # 매도 감시 / 신규 매수
 # =========================================================================
+consecutive_price_failures = 0
+
+
 def monitor_positions(managed_holdings: dict):
     """봇이 실제로 산 수량만 분할 익절 / 트레일링 스탑 / 손절 감시"""
-    global daily_stop_losses
+    global daily_stop_losses, consecutive_price_failures
     for code, pos in list(managed_holdings.items()):
-        if is_order_pending(code):
+        if is_sell_order_pending(code):
             continue
         cur, _ = get_nh_quote(code)
         if cur <= 0:
+            consecutive_price_failures += 1
+            if consecutive_price_failures >= 3:
+                print(f"[시세경고] {code} 시세 조회 연속 {consecutive_price_failures}회 실패 → 신규 매수 일시 중단")
             continue
+        consecutive_price_failures = 0
         qty = int(pos["qty"])
         if qty <= 0:
             continue
@@ -1101,6 +1134,9 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
     매수 주문을 넣은 직후마다 '보유 + 미체결 매수 예약'을 다시 계산해 MAX_HOLDINGS를 넘지 않는다.
     """
     global daily_buys
+    if consecutive_price_failures >= 3:
+        print(f"[매수중단] 시세 조회 연속 {consecutive_price_failures}회 실패 상태 → 신규 매수 스킵")
+        return 0
     if not (
         is_buy_window()
         and daily_buys < MAX_DAILY_BUYS
