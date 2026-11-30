@@ -21,16 +21,26 @@
      때까지 해당 코인 재주문과 MAX_HOLDINGS 슬롯 해제를 하지 않는다(명시적 거절일 때만 해제).
   9) save_state() fail-closed: 주문 의도 기록 직후·주문 응답 직후·체결 반영 직후마다 저장하며,
      저장이 실패하면 경고 후 계속하지 않고 StateSaveError를 상위로 전파해 봇을 안전 정지시킨다.
+ 10) 손절 집계는 '주문 1건당 1회': 손절 매도는 pending_orders에 is_stop_loss / stop_loss_counted를 남기고,
+     즉시 체결이든 reconcile의 지연·부분 체결이든 '첫 확인 체결(filled_qty > 0)'에서만
+     daily_stop_losses를 1회 증가시킨다(지연 체결로 서킷브레이커가 빠지는 일 방지·중복 집계 방지).
+ 11) 불확실 주문은 추측 채택 금지: identifier(고유 intent_id) 일치를 최우선으로 쓰고, 폴백은
+     주문 의도 시각(info["ts"]) 이후 생성된 후보가 '정확히 1건'일 때만 채택한다.
+     후보 0건·2건 이상·생성시각 미상이면 채택하지 않고 uncertain 잠금을 유지한다(수동 주문과 혼동 방지).
+ 12) 주문번호 없는 uncertain 영구 잠금 경로: identifier·완료/취소 주문 이력까지 한 번 더 확인하고,
+     PENDING_STALE_SEC이 지나도 확인되지 않으면 매 순회마다 [수동대사필요] 경고를 남긴다.
+     잠금은 임의로 풀지 않는다(중복 주문 방지 우선). 해소는 사람이 주문내역을 대조해 처리한다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
 
+import inspect
 import json
 import os
 import time
 import smtplib
 from email.mime.text import MIMEText
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import requests
 import pyupbit
@@ -67,6 +77,8 @@ ORDER_FILL_WAIT_SEC = 1.0            # 주문 접수 후 첫 체결조회까지 
 ORDER_FILL_RETRIES = 5               # 체결조회 재시도 횟수
 ORDER_FILL_RETRY_INTERVAL_SEC = 1.5  # 재시도 간격 (초)
 PENDING_STALE_SEC = 900              # 이 시간이 지나도 미체결이면 계좌 미체결 목록으로 정리 시도 (초)
+ORDER_MATCH_TS_SLACK_SEC = 5         # 불확실 주문 후보 매칭 시 생성시각 허용 오차 (초, 거래소 초 단위 표기 대비)
+KST = timezone(timedelta(hours=9))
 
 # DRY_RUN 모의 계좌 (실계좌 접근 없이 로직만 검증)
 DRY_RUN_START_KRW = 300_000.0
@@ -223,6 +235,11 @@ def restore_pending_orders(saved_pending: dict):
             "status": status,
             "intent_id": str(info.get("intent_id", "") or ""),
             "error": info.get("error", ""),
+            # 손절 집계 상태(구버전 상태 파일은 reason으로 손절 여부를 추론)
+            "is_stop_loss": bool(info.get("is_stop_loss", is_stop_loss_reason(info.get("reason", "")))),
+            "stop_loss_counted": bool(info.get("stop_loss_counted", False)),
+            "history_checked_ts": float(info.get("history_checked_ts", 0) or 0),
+            "manual_reconcile_warned": bool(info.get("manual_reconcile_warned", False)),
         }
         restored += 1
         if status in LOCKED_STATUSES:
@@ -346,6 +363,289 @@ def query_upbit_order(order_no: str, side: str, ordered_qty: float, est_price: f
             "state": state, "source": "주문조회"}
 
 
+# =========================================================================
+# 손절 집계(주문 1건당 1회) / 불확실 주문 대사 도우미
+# =========================================================================
+def is_stop_loss_reason(reason: str) -> bool:
+    """주문 사유로 손절 여부를 판단(사유 문자열에 '손절' 포함 여부)"""
+    return "손절" in str(reason or "")
+
+
+def count_stop_loss_once(info: dict, ticker: str, applied_qty: float = 0.0) -> bool:
+    """손절 주문의 '첫 확인 체결'에서만 daily_stop_losses를 1회 증가시킨다.
+
+    즉시 체결(execute_sell→confirm)·reconcile 지연 체결·부분 체결 어느 경로든
+    stop_loss_counted 플래그로 중복 집계를 막는다(재시작 후에도 상태 파일에서 복원).
+    """
+    global daily_stop_losses
+    if not isinstance(info, dict) or not info.get("is_stop_loss"):
+        return False
+    if info.get("stop_loss_counted"):
+        print(f"[손절카운트-중복방지] {ticker} 이미 집계된 손절 주문 → 오늘 손절 {daily_stop_losses}회 유지")
+        return False
+    info["stop_loss_counted"] = True
+    daily_stop_losses += 1
+    daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [손절집계] {ticker} "
+                       f"{float(applied_qty):.8f} 체결 → 오늘 손절 {daily_stop_losses}회")
+    print(f"[손절카운트] {ticker} 손절 첫 체결 확인 → 오늘 손절 {daily_stop_losses}회 "
+          f"(당일 한도 {MAX_DAILY_STOP_LOSSES}회)")
+    if daily_stop_losses >= MAX_DAILY_STOP_LOSSES:
+        print(f"[서킷브레이커] 오늘 손절 {daily_stop_losses}회 도달 → 당일 신규 매수 중단")
+    return True
+
+
+def order_created_epoch(row: dict) -> float:
+    """주문 응답의 생성시각(epoch sec). created_at(ISO8601, 표기 없으면 KST) 우선, 없으면 0(미상)
+
+    Upbit 응답은 `created_at`(예: 2024-12-04T09:00:00+09:00), 구버전/모의 객체는 `ts`(ms)를 준다.
+    """
+    if not isinstance(row, dict):
+        return 0.0
+    val = row.get("created_at")
+    if isinstance(val, str) and val.strip():
+        try:
+            dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=KST)
+            return dt.timestamp()
+        except Exception:
+            pass
+    try:
+        ts = float(row.get("ts") or 0)
+    except Exception:
+        ts = 0.0
+    if ts <= 0:
+        return 0.0
+    return ts / 1000.0 if ts > 1e11 else ts   # ms → sec
+
+
+def order_row_side(row: dict) -> str:
+    side = str(row.get("side", "") or "").strip().lower()
+    return "buy" if side == "bid" else ("sell" if side == "ask" else "")
+
+
+def order_row_volume(row: dict) -> tuple:
+    """(주문수량, 잔량, 체결량). 해석 불가한 값은 0.0"""
+    def _f(key):
+        try:
+            return float(row.get(key) or 0)
+        except Exception:
+            return 0.0
+    return _f("volume"), _f("remaining_volume"), _f("executed_volume")
+
+
+def query_order_by_intent(intent_id: str):
+    """고유 intent_id(identifier)로 주문 1건 조회. 라이브러리가 identifier를 지원하지 않으면 None.
+
+    Upbit 개별 주문 조회(GET /v1/order)는 uuid 또는 identifier 둘 다 받으므로,
+    identifier를 실제로 보낸 주문이면 전체/미체결 어떤 상태든 식별자로 정확히 찾을 수 있다.
+    """
+    if not account_access_allowed() or not upbit or not intent_id:
+        return None
+    calls = []
+    fn = getattr(upbit, "get_order", None)
+    if fn is not None:
+        try:
+            params = inspect.signature(fn).parameters
+        except Exception:
+            params = {}
+        if "identifier" in params:
+            calls.append(lambda: fn(identifier=intent_id))
+    orders_fn = getattr(upbit, "get_orders", None)
+    if orders_fn is not None:
+        calls.append(lambda: orders_fn(identifiers=[intent_id]))
+    for call in calls:
+        try:
+            res = call()
+        except TypeError:
+            continue
+        except Exception as e:
+            print(f"[identifier조회] {intent_id} 조회 불가: {type(e).__name__}: {e}")
+            continue
+        if isinstance(res, dict) and str(res.get("uuid", "") or ""):
+            if str(res.get("identifier") or "") == intent_id:
+                return res
+        elif isinstance(res, list):
+            for r in res:
+                if isinstance(r, dict) and str(r.get("uuid", "") or "") \
+                        and str(r.get("identifier") or "") == intent_id:
+                    return r
+    return None
+
+
+def fetch_orders_by_state(ticker: str, state: str, limit: int = 20):
+    """완료(done)/취소(cancel) 주문 이력 조회. 조회 자체가 불가하면 None(빈 목록과 구분)."""
+    if not account_access_allowed() or not upbit:
+        return None
+    calls = []
+    orders_fn = getattr(upbit, "get_orders", None)
+    if orders_fn is not None:
+        calls.append(lambda: orders_fn(state=state, market=ticker, limit=limit))
+        calls.append(lambda: orders_fn(state=state, market=ticker))
+    fn = getattr(upbit, "get_order", None)
+    if fn is not None:
+        calls.append(lambda: fn(state=state, market=ticker))
+    for call in calls:
+        try:
+            res = call()
+        except TypeError:
+            continue
+        except Exception as e:
+            print(f"[주문이력조회오류] {ticker} state={state}: {type(e).__name__}: {e}")
+            continue
+        if isinstance(res, list):
+            return [r for r in res if isinstance(r, dict)]
+        if isinstance(res, dict):
+            return [res] if res.get("uuid") else []
+    return None
+
+
+def _matches_uncertain_candidate(row: dict, ticker: str, want_side: str,
+                                 want_qty: float, since_ts: float):
+    """불확실 주문 후보 판정 → (일치 여부, 불일치 사유)
+
+    코인·방향 일치 + 주문 의도 시각 이후 생성 + 수량 허용오차(±5%) 안일 때만 후보로 인정한다.
+    생성시각을 확인할 수 없는 후보는 '내 주문'이라고 단정할 수 없으므로 후보에서 제외한다(안전 우선).
+    """
+    if not isinstance(row, dict):
+        return False, ""
+    if str(row.get("market", "") or "").strip() != ticker:
+        return False, ""
+    if order_row_side(row) != want_side:
+        return False, ""
+    qty, _remain, _filled = order_row_volume(row)
+    if want_qty > 0 and qty > 0 and abs(qty - want_qty) > max(want_qty * 0.05, 1e-12):
+        return False, ""
+    created = order_created_epoch(row)
+    if created <= 0:
+        return False, "created_at 미상"
+    if since_ts > 0 and created < since_ts - ORDER_MATCH_TS_SLACK_SEC:
+        return False, "의도 시각 이전 생성"
+    return True, ""
+
+
+def _apply_adopted_order(ticker: str, info: dict, row: dict, how: str) -> None:
+    """불확실 주문에 확인된 주문정보(uuid/수량/잔량)를 채택해 accepted로 되돌린다."""
+    qty, remain, filled = order_row_volume(row)
+    info["order_no"] = str(row.get("uuid", "") or "")
+    if qty > 0:
+        info["qty"] = qty
+    if remain > 0 or filled > 0:
+        info["remaining_qty"] = remain
+    info["status"] = ORDER_STATUS_ACCEPTED
+    info.pop("error", None)
+    print(f"[불확실주문-해소] {ticker} {info.get('side')} → {how}로 주문번호 {info['order_no']} 채택 "
+          f"(주문수량 {qty:.8f}, 잔량 {float(info.get('remaining_qty', 0) or 0):.8f})")
+
+
+def warn_manual_reconcile(ticker: str, info: dict, age_sec: float, history_checked: bool) -> None:
+    """PENDING_STALE_SEC 넘게 확인되지 않은 uncertain 주문의 [수동대사필요] 경고(매 순회 출력).
+
+    잠금은 임의로 풀지 않는다 — 중복 주문(자금 사고) 방지가 우선이고, 해소는 사람이 대조해 처리한다.
+    """
+    intent_id = str(info.get("intent_id", "") or "(없음)")
+    side = str(info.get("side", "buy"))
+    try:
+        qty = float(info.get("qty", 0) or 0)
+    except Exception:
+        qty = 0.0
+    try:
+        created = datetime.fromtimestamp(float(info.get("ts", 0) or 0)).strftime("%m-%d %H:%M:%S")
+    except Exception:
+        created = "(미상)"
+    hist_txt = "완료/취소 이력까지 확인했지만" if history_checked else "완료/취소 이력 확인 없이"
+    print(f"⚠️ [수동대사필요] {ticker} {side.upper()} {qty:.8f} 주문이 {age_sec / 60:.0f}분째 확인되지 않습니다 "
+          f"(status=uncertain, intent={intent_id}, 의도시각 {created})\n"
+          f"   - 계좌 미체결 목록·{hist_txt} 내 주문으로 특정되지 않았습니다.\n"
+          f"   - 업비트 앱 > 주문내역(전체)에서 {ticker} {side.upper()} 주문(의도시각 전후)을 직접 대조하세요.\n"
+          f"   - 확인 전까지 이 코인은 재주문 금지·보유 한도 슬롯 유지(중복 주문 방지).\n"
+          f"   - 주문이 실제로 없으면 봇을 세우고 bot_state_upbit.json의 "
+          f"pending_orders['{ticker}']를 삭제한 뒤 재시작하세요. 있으면 그 uuid를 order_no에 넣고 재시작하세요.")
+    if not info.get("manual_reconcile_warned"):
+        info["manual_reconcile_warned"] = True
+        daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [수동대사필요] {ticker} {side.upper()} "
+                            f"{qty:.8f} ({age_sec / 60:.0f}분 미확인, intent={intent_id})")
+
+
+def resolve_uncertain_without_order_no(ticker: str, info: dict) -> bool:
+    """주문번호가 없는 uncertain 주문을 identifier·완료/취소 이력으로 한 번 더 확인한다.
+
+    identifier로 정확히 찾으면 uuid를 채택(True). 이력에서 '후보 1건'만 보이면 uuid를 알려만 주고
+    자동 채택하지 않는다(수동 주문과 혼동 시 자금 사고). 확인되지 않으면 False → 잠금 유지.
+    """
+    intent_id = str(info.get("intent_id", "") or "")
+    want_side = str(info.get("side", "buy"))
+    if intent_id:
+        row = query_order_by_intent(intent_id)
+        if row and str(row.get("uuid", "") or ""):
+            row_side = order_row_side(row)
+            if row_side and row_side != want_side:
+                print(f"[불확실주문-식별자불일치] {ticker} intent={intent_id} 방향 불일치({row_side}) → 채택 안 함")
+            else:
+                _apply_adopted_order(ticker, info, row, f"identifier 이력(state={row.get('state')})")
+                return True
+    want_qty = float(info.get("qty", 0) or 0)
+    since_ts = float(info.get("ts", 0) or 0)
+    for state in ("done", "cancel"):
+        rows = fetch_orders_by_state(ticker, state)
+        if not rows:
+            continue
+        matches = [r for r in rows
+                   if _matches_uncertain_candidate(r, ticker, want_side, want_qty, since_ts)[0]]
+        if len(matches) == 1:
+            m = matches[0]
+            m_uuid = str(m.get("uuid", "") or "")
+            m_qty = order_row_volume(m)[0]
+            print(f"[불확실주문-이력후보] {ticker} {want_side}: {state} 이력 후보 1건 "
+                  f"(uuid={m_uuid[:8]}, 수량 {m_qty:.8f}) → 식별자 불일치로 자동 채택하지 않음(수동 대사 필요)")
+        elif len(matches) > 1:
+            print(f"[불확실주문-이력후보] {ticker} {want_side}: {state} 이력 후보 {len(matches)}건 "
+                  f"→ 자동 채택하지 않음(수동 대사 필요)")
+    return False
+
+
+def adopt_open_order_for_uncertain(ticker: str, info: dict) -> bool:
+    """status=uncertain + 주문번호 없음 → 계좌 미체결 주문에서 '내 주문'만 채택한다.
+
+    ① identifier(고유 intent_id) 일치 주문이 있으면 최우선 채택
+    ② 폴백: 주문 의도 시각 이후 생성된 후보가 '정확히 1건'일 때만 채택
+    ③ 0건·2건 이상·생성시각 미상이면 채택하지 않고 uncertain 잠금 유지(사용자 수동 주문 혼동 방지)
+    """
+    want_side = str(info.get("side", "buy"))
+    try:
+        want_qty = float(info.get("qty", 0) or 0)
+    except Exception:
+        want_qty = 0.0
+    since_ts = float(info.get("ts", 0) or 0)
+    intent_id = str(info.get("intent_id", "") or "")
+
+    if intent_id:
+        row = query_order_by_intent(intent_id)
+        if row and str(row.get("uuid", "") or ""):
+            row_side = order_row_side(row)
+            if row_side and row_side != want_side:
+                print(f"[불확실주문-식별자불일치] {ticker} intent={intent_id} 방향 불일치({row_side}) → 채택 안 함")
+            else:
+                _apply_adopted_order(ticker, info, row, "identifier 일치")
+                return True
+
+    rows = fetch_open_orders()
+    if rows is None:
+        return False
+    matches = [r for r in rows
+               if _matches_uncertain_candidate(r, ticker, want_side, want_qty, since_ts)[0]]
+    if len(matches) == 1:
+        _apply_adopted_order(ticker, info, matches[0], "미체결 후보 1건")
+        return True
+    if not matches:
+        print(f"[불확실주문-대사] {ticker} {want_side}: 계좌 미체결 후보 0건 → 잠금 유지(재주문 금지)")
+    else:
+        uuids = ", ".join(str(r.get("uuid", "?") or "?")[:8] for r in matches)
+        print(f"[불확실주문-오매칭방지] {ticker} {want_side}: 후보 {len(matches)}건({uuids}) → "
+              f"어느 것이 내 주문인지 확정 불가 → 채택하지 않고 잠금 유지")
+    return False
+
+
 def balance_based_fill(ticker: str, side: str, before_qty):
     """주문조회가 안 될 때 잔고 변화로 체결수량 대조"""
     try:
@@ -401,39 +701,6 @@ def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float
     return filled_qty
 
 
-def adopt_open_order_for_uncertain(ticker: str, info: dict) -> bool:
-    """status=uncertain인데 주문번호가 없는 경우, 계좌 미체결 주문에서 같은 코인·방향 주문을 찾아
-    주문번호를 채택한다(재시작 후 대사). 찾지 못하면 False - 잠금은 그대로 유지한다."""
-    rows = fetch_open_orders()
-    if not rows:
-        return False
-    want_side = str(info.get("side", "buy"))
-    want_qty = float(info.get("qty", 0) or 0)
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("market", "") or "").strip() != ticker:
-            continue
-        side = str(row.get("side", "") or "").strip().lower()
-        row_side = "buy" if side == "bid" else ("sell" if side == "ask" else "")
-        if row_side != want_side:
-            continue
-        try:
-            ord_qty = float(row.get("volume") or 0)
-        except Exception:
-            ord_qty = 0.0
-        if want_qty > 0 and ord_qty > 0 and abs(ord_qty - want_qty) > max(want_qty * 0.05, 1e-12):
-            continue   # 수량이 크게 다르면 다른 주문일 수 있으므로 채택하지 않는다(시장가 오차 허용)
-        info["order_no"] = str(row.get("uuid", "") or "")
-        if ord_qty > 0:
-            info["qty"] = ord_qty
-            info["remaining_qty"] = float(row.get("remaining_volume") or ord_qty)
-        info["status"] = ORDER_STATUS_ACCEPTED
-        print(f"[불확실주문-해소] {ticker} {want_side} → 계좌 미체결 목록에서 주문번호 {info['order_no']} 채택")
-        return True
-    return False
-
-
 def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dict:
     """접수된 주문의 실제 체결을 확인해 반영. 미체결/부분체결은 pending에 남긴다."""
     info = pending_orders.get(ticker)
@@ -450,7 +717,16 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
     order_no = str(info.get("order_no", "") or "")
     # 응답을 받지 못한 주문(uncertain)은 주문번호가 없을 수 있다 → 계좌 미체결과 대사해 채택 시도
     if status in LOCKED_STATUSES and not order_no:
-        if adopt_open_order_for_uncertain(ticker, info):
+        adopted = adopt_open_order_for_uncertain(ticker, info)
+        if not adopted:
+            # 미체결 목록에서 특정 못 되면 identifier·완료/취소 이력까지 한 번 더 확인
+            # (매 순회 호출을 막기 위해 PENDING_STALE_SEC 간격으로만 조회)
+            age_now = time.time() - float(info.get("ts", 0) or 0)
+            last_hist = float(info.get("history_checked_ts", 0) or 0)
+            if age_now > PENDING_STALE_SEC and (time.time() - last_hist) > PENDING_STALE_SEC:
+                info["history_checked_ts"] = time.time()
+                adopted = resolve_uncertain_without_order_no(ticker, info)
+        if adopted:
             status = str(info.get("status") or ORDER_STATUS_ACCEPTED)
             order_no = str(info.get("order_no", "") or "")
             save_state(today_str_now())
@@ -465,8 +741,13 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
             break
         time.sleep(ORDER_FILL_RETRY_INTERVAL_SEC)
 
-    if q is None:
+    if q is None and not (status in LOCKED_STATUSES and not order_no):
+        # 주문번호 없는 불확실 주문은 잔고 변화만으로 '내 체결'이라 단정하지 않는다
+        # (사용자가 같은 코인을 수동 매수한 경우 오매칭 → 수동 대사 경고 경로로 보낸다)
         q = balance_based_fill(ticker, side, before_qty if before_qty is not None else info.get("before_qty"))
+    elif q is None:
+        print(f"[불확실주문-대사] {ticker} {side}: 주문번호 없음 → 잔고 변화 대조 생략(오매칭 방지), "
+              f"identifier·주문 이력 확인·수동 대사로만 해소")
 
     if q is None:
         stale = (time.time() - float(info.get("ts", 0) or 0)) > PENDING_STALE_SEC
@@ -489,7 +770,13 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
         if status in LOCKED_STATUSES:
             print(f"[불확실주문-잠금유지] {ticker} {side} {ordered_qty:.8f}: 접수 여부 미확인 "
                   f"(status={status}) → 재주문·한도 해제 금지, 계좌 대사로 확인될 때까지 유지")
-        print(f"[미체결추적] {ticker} {side} {ordered_qty:.8f}: 체결 미확인 → pending 유지(보유·손익 갱신 안 함)")
+            age = time.time() - float(info.get("ts", 0) or 0)
+            if age > PENDING_STALE_SEC:
+                # 일정 시간이 지나도록 확인 불가 → 매 순회 명확한 수동 대사 경고(사람이 풀어야 함)
+                warn_manual_reconcile(ticker, info, age, history_checked=bool(info.get("history_checked_ts")))
+            save_state(today_str_now())
+        else:
+            print(f"[미체결추적] {ticker} {side} {ordered_qty:.8f}: 체결 미확인 → pending 유지(보유·손익 갱신 안 함)")
         out["pending_qty"] = float(info.get("remaining_qty", 0) or 0)
         return out
 
@@ -499,6 +786,9 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
     fill_price = float(q.get("fill_price") or 0) or float(info.get("price_ref", 0) or 0)
     applied = record_fill(ticker, side, filled_now, fill_price,
                           avg_price=float(info.get("avg_price", 0) or 0), source=str(q.get("source", "")))
+    # 손절 주문은 '첫 확인 체결'에서만 1회 집계(즉시·지연·부분 체결 모두 이 지점을 지난다)
+    if applied > 0:
+        count_stop_loss_once(info, ticker, applied)
     info["filled_qty"] = already + applied
     remain = q.get("remaining_qty")
     if remain is None:
@@ -677,6 +967,7 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
         "ts": time.time(), "order_no": "", "price_ref": float(est_price or 0),
         "avg_price": 0.0, "before_qty": None, "reason": reason,
         "status": ORDER_STATUS_SUBMITTING, "intent_id": intent_id,
+        "is_stop_loss": False, "stop_loss_counted": False,
     }
     last_order_ts[ticker] = time.time()
     save_state(today_str_now())
@@ -689,6 +980,7 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
             "side": "buy", "qty": est_qty, "remaining_qty": est_qty, "filled_qty": 0.0,
             "ts": time.time(), "order_no": "", "price_ref": float(est_price or 0),
             "avg_price": 0.0, "before_qty": None, "reason": reason, "intent_id": intent_id,
+            "is_stop_loss": False, "stop_loss_counted": False,
         })
         info["status"] = ORDER_STATUS_UNCERTAIN
         info["error"] = f"{type(e).__name__}: {e}"
@@ -711,6 +1003,7 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
             "side": "buy", "qty": est_qty, "remaining_qty": est_qty, "filled_qty": 0.0,
             "ts": time.time(), "order_no": "", "price_ref": float(est_price or 0),
             "avg_price": 0.0, "before_qty": None, "reason": reason, "intent_id": intent_id,
+            "is_stop_loss": False, "stop_loss_counted": False,
         }
         info["status"] = ORDER_STATUS_UNCERTAIN
         info["error"] = f"응답 불명: {res}"
@@ -725,6 +1018,7 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
         "side": "buy", "qty": est_qty, "remaining_qty": est_qty, "filled_qty": 0.0,
         "ts": time.time(), "price_ref": float(est_price or 0),
         "avg_price": 0.0, "before_qty": None, "reason": reason, "intent_id": intent_id,
+        "is_stop_loss": False, "stop_loss_counted": False,
     }
     info.update(status=ORDER_STATUS_ACCEPTED, order_no=order_no)
     info.pop("error", None)
@@ -738,8 +1032,12 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
 
 
 def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0.0,
-                 ref_price: float = 0.0, before_qty=None) -> dict:
-    """시장가 매도 주문 후 실제 체결을 확인해 반환."""
+                 ref_price: float = 0.0, before_qty=None, is_stop_loss: bool = None) -> dict:
+    """시장가 매도 주문 후 실제 체결을 확인해 반환.
+
+    is_stop_loss: 손절 매도면 True. 생략하면 reason에 '손절'이 있는지로 판단한다.
+    판단 결과는 pending_orders에 저장되어 지연·부분 체결에서도 첫 체결 시 1회만 집계된다.
+    """
     out = {"accepted": False, "filled_qty": 0.0, "fill_price": 0.0, "pending_qty": 0.0, "order_no": ""}
     try:
         qty = float(qty)
@@ -747,6 +1045,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         return out
     if qty <= 0:
         return out
+    stop_loss_flag = bool(is_stop_loss) if is_stop_loss is not None else is_stop_loss_reason(reason)
     if is_order_pending(ticker):
         print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
@@ -756,6 +1055,9 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         fill_price = float(ref_price or avg_price or 0)
         print(f"[DRY_RUN] SELL {ticker} {qty:.8f} @{fill_price:,.1f} 가상체결 (실제 주문·계좌조회 없음)")
         applied = record_fill(ticker, "sell", qty, fill_price, avg_price=avg_price, source="DRY_RUN 가상체결")
+        if applied > 0 and stop_loss_flag:
+            count_stop_loss_once({"is_stop_loss": True, "stop_loss_counted": False, "reason": reason},
+                                 ticker, applied)
         out.update(accepted=True, filled_qty=applied, fill_price=fill_price, pending_qty=0.0,
                    order_no=f"DRY-{int(time.time())}")
         daily_trades.append(f"{now_str} [DRY_RUN] SELL {ticker} {qty:.8f} ({reason})".strip())
@@ -769,6 +1071,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         "ts": time.time(), "order_no": "", "price_ref": float(ref_price or 0),
         "avg_price": float(avg_price or 0), "before_qty": before_qty, "reason": reason,
         "status": ORDER_STATUS_SUBMITTING, "intent_id": intent_id,
+        "is_stop_loss": stop_loss_flag, "stop_loss_counted": False,
     }
     last_order_ts[ticker] = time.time()
     save_state(today_str_now())
@@ -781,7 +1084,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
             "side": "sell", "qty": qty, "remaining_qty": qty, "filled_qty": 0.0,
             "ts": time.time(), "order_no": "", "price_ref": float(ref_price or 0),
             "avg_price": float(avg_price or 0), "before_qty": before_qty, "reason": reason,
-            "intent_id": intent_id,
+            "intent_id": intent_id, "is_stop_loss": stop_loss_flag, "stop_loss_counted": False,
         })
         info["status"] = ORDER_STATUS_UNCERTAIN
         info["error"] = f"{type(e).__name__}: {e}"
@@ -804,7 +1107,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
             "side": "sell", "qty": qty, "remaining_qty": qty, "filled_qty": 0.0,
             "ts": time.time(), "order_no": "", "price_ref": float(ref_price or 0),
             "avg_price": float(avg_price or 0), "before_qty": before_qty, "reason": reason,
-            "intent_id": intent_id,
+            "intent_id": intent_id, "is_stop_loss": stop_loss_flag, "stop_loss_counted": False,
         }
         info["status"] = ORDER_STATUS_UNCERTAIN
         info["error"] = f"응답 불명: {res}"
@@ -819,7 +1122,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         "side": "sell", "qty": qty, "remaining_qty": qty, "filled_qty": 0.0,
         "ts": time.time(), "price_ref": float(ref_price or 0),
         "avg_price": float(avg_price or 0), "before_qty": before_qty, "reason": reason,
-        "intent_id": intent_id,
+        "intent_id": intent_id, "is_stop_loss": stop_loss_flag, "stop_loss_counted": False,
     }
     info.update(status=ORDER_STATUS_ACCEPTED, order_no=order_no)
     info.pop("error", None)
@@ -836,7 +1139,6 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
 # 매도 감시 / 신규 매수
 # =========================================================================
 def monitor_positions(managed_positions: dict):
-    global daily_stop_losses
     now_str = datetime.now().strftime("%H:%M:%S")
     for ticker, pos in list(managed_positions.items()):
         if is_order_pending(ticker):
@@ -862,8 +1164,9 @@ def monitor_positions(managed_positions: dict):
         if pnl <= STOP_LOSS_PCT:
             print(f"🛑 {ticker} 손절({STOP_LOSS_PCT}%) 이탈 -> 전량 매도")
             res = _sell(qty, f"손절 {pnl:+.2f}%")
-            if res["filled_qty"] > 0:
-                daily_stop_losses += 1
+            # 손절 집계는 execute_sell/confirm_pending_order가 '첫 확인 체결'에서 1회만 한다
+            if res["filled_qty"] <= 0 and res.get("accepted"):
+                print(f"[손절지연] {ticker} 손절 주문 미체결 → 잔량 추적하며 첫 체결 시 1회 집계")
             continue
 
         if pnl >= FINAL_TAKE_PROFIT_PCT:
