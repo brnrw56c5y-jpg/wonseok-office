@@ -133,15 +133,21 @@ def account_access_allowed() -> bool:
     return (not DRY_RUN) or DRY_RUN_ALLOW_ACCOUNT_READ
 
 
+class StateLoadError(RuntimeError):
+    """상태 파일 손상·읽기 실패 시 fail-closed 정지를 위한 예외"""
+
+
 def load_state() -> dict:
     if not os.path.exists(STATE_FILE):
         return {}
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    except Exception as e:
+        raise StateLoadError(f"{STATE_FILE} 읽기/JSON 파싱 실패: {e}") from e
+    if not isinstance(data, dict):
+        raise StateLoadError(f"{STATE_FILE} 최상위 구조가 객체(dict)가 아닙니다")
+    return data
 
 
 def save_state(last_day_str: str):
@@ -586,6 +592,12 @@ def confirm_pending_order(code: str, before_qty=None, out: dict = None) -> dict:
         code, info.get("side", "buy"), filled_now, fill_price,
         avg_price=float(info.get("avg_price", 0) or 0), source=str(q.get("source", "")),
     )
+    if applied > 0 and info.get("side") == "sell" and info.get("is_stop_loss") and not info.get("stop_loss_counted"):
+        global daily_stop_losses
+        daily_stop_losses += 1
+        daily_stop_loss_codes.add(code)
+        info["stop_loss_counted"] = True
+        print(f"[손절카운트] {code} 손절 체결 확인 → 오늘 손절 {daily_stop_losses}회")
     info["filled_qty"] = already + applied
     remain = q.get("remaining_qty")
     if remain is None:
@@ -907,6 +919,8 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
         "reason": reason,
         "status": ORDER_STATUS_SUBMITTING,
         "intent_id": intent_id,
+        "is_stop_loss": (side == "sell" and "손절" in reason),
+        "stop_loss_counted": False,
     }
     last_order_ts[code] = time.time()
     save_state(today_str_now())
@@ -1028,10 +1042,7 @@ def monitor_positions(managed_holdings: dict):
         # 손절
         if pnl <= STOP_LOSS_PCT:
             print(f"🛑 {code} 손절({STOP_LOSS_PCT}%) 이탈 -> {qty}주 전량 매도")
-            res = _sell(qty, f"손절 {pnl:+.2f}%")
-            if res["filled_qty"] > 0:
-                daily_stop_losses += 1
-                daily_stop_loss_codes.add(code)
+            _sell(qty, f"손절 {pnl:+.2f}%")
             continue
 
         # 최종 목표 익절 (+10%)
@@ -1132,12 +1143,12 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             continue
         print(f"⚡ [스캔포착] {c['name']}({code}) 고점대비 {from_high_pct:.2f}% 눌림 -> {qty}주 매수")
         res = place_order("buy", code, qty, price=cur, reason=f"눌림 {from_high_pct:.2f}%", ref_price=cur)
-        if res["accepted"]:
+        if res["accepted"] or res.get("uncertain"):
             daily_buys += 1
             bought += 1
             spent = res["filled_qty"] * (res["fill_price"] or cur)
             if spent <= 0:
-                spent = qty * cur   # 미체결 예약분도 예수금에서 빼 둔다
+                spent = qty * cur   # 미체결·불확실 예약분도 예수금에서 빼 둔다
             available_cash = max(0, available_cash - int(spent))
             if count_open_positions(managed_holdings) >= MAX_HOLDINGS:
                 print(f"[한도] 매수 접수 후 보유+미체결 예약이 {MAX_HOLDINGS}종목 도달 → 즉시 중단")
