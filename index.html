@@ -128,7 +128,7 @@
       box-shadow:0 8px 22px rgba(16,24,40,.07)}
     .map{border-radius:0}
   }
-  .map{position:relative;width:100%;border-radius:18px;overflow:hidden;background:#F5F7FA}
+  .map{position:relative;width:100%;border-radius:18px;overflow:hidden;background:#fff}
   .map::after{content:"";display:block;padding-top:110.1%} /* 1195x1316 3D 클레이 오피스 */
   .map-inner{position:absolute;inset:0}
   .map-inner svg,.map-inner img{display:block;width:100%;height:100%;object-fit:contain}
@@ -202,15 +202,15 @@
   /* 무대 크게 보기 (전체 화면) */
   .stage-close{
     position:absolute;right:14px;top:14px;z-index:9;display:none;align-items:center;justify-content:center;
-    width:42px;height:42px;border-radius:50%;border:0;background:rgba(255,255,255,.94);color:#22303C;
-    font-size:17px;font-weight:800;line-height:1;cursor:pointer;box-shadow:0 6px 18px rgba(0,0,0,.3);
+    width:42px;height:42px;border-radius:50%;border:0;background:rgba(24,32,42,.9);color:#fff;
+    font-size:17px;font-weight:800;line-height:1;cursor:pointer;box-shadow:0 6px 18px rgba(16,24,40,.28);
   }
   .map-card.is-big{
     position:fixed;inset:0;z-index:80;margin:0;max-width:none;padding:0;border:0;border-radius:0;
     display:flex;align-items:center;justify-content:center;
-    background:radial-gradient(circle at 50% 38%,#1A2A3B,#080D14 74%);
+    background:radial-gradient(circle at 50% 40%,#F7F9FB,#E6EBF1 78%);
   }
-  .map-card.is-big .map{width:min(100vw, calc(100vh / 1.101));border-radius:0;background:#0B1219}
+  .map-card.is-big .map{width:min(100vw, calc(100vh / 1.101));border-radius:0;background:#fff}
   .map-card.is-big .stage-close{display:flex}
   body.is-stagebig{overflow:hidden}
   /* .view 의 fade 애니메이션이 fixed 자식의 기준을 바꾸기 때문에 클 때는 꺼 둡니다 */
@@ -475,7 +475,7 @@
       <div class="office-layout">
         <div>
           <div class="stage-bar">
-            <button class="stage-btn" id="stageBig" type="button" aria-pressed="false">⛶ 무대 크게</button>
+            <button class="stage-btn" id="stageBig" type="button" aria-pressed="false">무대 크게</button>
             <span class="stage-hint">핀 9개 · 자리·공간 핀을 눌러 보세요</span>
           </div>
           <div class="card map-card">
@@ -491,7 +491,7 @@
               <button class="pin pin--mate" type="button" data-part="gemini" aria-pressed="false" style="left:51.9%;top:53.2%" aria-label="제미나이 현황 보기"><span class="mate-ava" aria-hidden="true">✨</span><span class="pin-name">제미나이</span><span class="sub">리뷰</span></button>
               <button class="pin pin--mate" type="button" data-part="bui" aria-pressed="false" style="left:79.5%;top:69.1%" aria-label="부이 현황 보기"><span class="mate-ava" aria-hidden="true">🎈</span><span class="pin-name">부이</span><span class="sub">리서치</span></button>
               <button class="pin" type="button" data-part="trading" aria-pressed="false" style="left:20.5%;top:71.5%" aria-label="트레이딩 룸 현황 보기"><span class="dot" aria-hidden="true"></span><span class="pin-name">트레이딩 룸</span><span class="pin-name-short">트레이딩</span><span class="sub">감시</span></button>
-              <button class="pin" type="button" data-part="gayang" aria-pressed="false" style="left:57.0%;top:73.5%" aria-label="가양 퀵샵실 현황 보기"><span class="dot" aria-hidden="true"></span><span class="pin-name">가양 퀵샵실</span><span class="pin-name-short">가양</span><span class="sub">BPS</span></button>
+              <button class="pin" type="button" data-part="gayang" aria-pressed="false" style="left:55.5%;top:72.8%" aria-label="가양 퀵샵실 현황 보기"><span class="dot" aria-hidden="true"></span><span class="pin-name">가양 퀵샵실</span><span class="pin-name-short">가양</span><span class="sub">BPS</span></button>
               <button class="pin" type="button" data-part="lounge" aria-pressed="false" style="left:80.3%;top:77.5%" aria-label="휴게 라운지 현황 보기"><span class="dot" aria-hidden="true"></span><span class="pin-name">휴게 라운지</span><span class="pin-name-short">라운지</span><span class="sub">루틴</span></button>
             </div>
           </div>
@@ -880,7 +880,7 @@
   "use strict";
 
   /* ── 파트 데이터 ─────────────────────────────────────────── */
-  var PINS_DATA = {"hq": {"kind": "mate", "left": 31.0, "top": 30.5, "label": "피클", "tag": "팀장", "ava": "🥒", "short": "피클"}, "queue": {"kind": "mate", "left": 24.3, "top": 44.1, "label": "큐", "tag": "코드검증", "ava": "🧩", "short": "큐"}, "kiring": {"kind": "mate", "left": 53.6, "top": 25.1, "label": "키링", "tag": "문서", "ava": "🔑", "short": "키링"}, "gemini": {"kind": "mate", "left": 51.9, "top": 53.2, "label": "제미나이", "tag": "리뷰", "ava": "✨", "short": "제미나이"}, "bui": {"kind": "mate", "left": 79.5, "top": 69.1, "label": "부이", "tag": "리서치", "ava": "🎈", "short": "부이"}, "kmong": {"kind": "room", "left": 73.6, "top": 40.5, "label": "코끼리시트실", "tag": "부업", "short": "코끼리"}, "gayang": {"kind": "room", "left": 57.0, "top": 73.5, "label": "가양 퀵샵실", "tag": "BPS", "short": "가양"}, "trading": {"kind": "room", "left": 20.5, "top": 71.5, "label": "트레이딩 룸", "tag": "감시", "short": "트레이딩"}, "lounge": {"kind": "room", "left": 80.3, "top": 77.5, "label": "휴게 라운지", "tag": "루틴", "short": "라운지"}};
+  var PINS_DATA = {"hq": {"kind": "mate", "left": 31.0, "top": 30.5, "label": "피클", "tag": "팀장", "ava": "🥒", "short": "피클"}, "queue": {"kind": "mate", "left": 24.3, "top": 44.1, "label": "큐", "tag": "코드검증", "ava": "🧩", "short": "큐"}, "kiring": {"kind": "mate", "left": 53.6, "top": 25.1, "label": "키링", "tag": "문서", "ava": "🔑", "short": "키링"}, "gemini": {"kind": "mate", "left": 51.9, "top": 53.2, "label": "제미나이", "tag": "리뷰", "ava": "✨", "short": "제미나이"}, "bui": {"kind": "mate", "left": 79.5, "top": 69.1, "label": "부이", "tag": "리서치", "ava": "🎈", "short": "부이"}, "kmong": {"kind": "room", "left": 73.6, "top": 40.5, "label": "코끼리시트실", "tag": "부업", "short": "코끼리"}, "gayang": {"kind": "room", "left": 55.5, "top": 72.8, "label": "가양 퀵샵실", "tag": "BPS", "short": "가양"}, "trading": {"kind": "room", "left": 20.5, "top": 71.5, "label": "트레이딩 룸", "tag": "감시", "short": "트레이딩"}, "lounge": {"kind": "room", "left": 80.3, "top": 77.5, "label": "휴게 라운지", "tag": "루틴", "short": "라운지"}};
 
   var PARTS = {
     hq: {
@@ -1157,7 +1157,7 @@
     document.body.classList.toggle("is-stagebig", on);
     bigBtn.classList.toggle("is-on", on);
     bigBtn.setAttribute("aria-pressed", on ? "true" : "false");
-    bigBtn.textContent = on ? "⛶ 무대 닫기" : "⛶ 무대 크게";
+    bigBtn.textContent = on ? "무대 닫기" : "무대 크게";
   }
   bigBtn.addEventListener("click", function(){ setBig(!mapCard.classList.contains("is-big")); });
   bigClose.addEventListener("click", function(){ setBig(false); });
