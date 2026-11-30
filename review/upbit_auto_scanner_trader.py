@@ -1565,16 +1565,29 @@ def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
         return True, 0.0
 
 
-def is_uptrend_1h(ticker: str) -> bool:
-    """1시간봉 종가가 20EMA 위에 있는지 확인."""
+def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
+    """1시간봉을 1회 조회해 (20EMA 위 상승추세 여부, 변동성 기반 주문비율 1.0/0.5/0.0) 반환."""
     try:
         df_1h = pyupbit.get_ohlcv(ticker, interval="minute60", count=30)
-        if df_1h is not None and len(df_1h) >= 20:
-            ema20 = float(df_1h["close"].ewm(span=20, adjust=False).mean().iloc[-1])
-            return float(df_1h["close"].iloc[-1]) > ema20
-        return False
+        if df_1h is None or len(df_1h) < 20:
+            return False, 1.0
+        ema20 = float(df_1h["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+        uptrend = float(df_1h["close"].iloc[-1]) > ema20
+
+        # 최근 1시간 변동폭 vs 직전 24시간 평균 변동폭
+        ranges = (df_1h["high"] - df_1h["low"]) / df_1h["open"].replace(0, float("nan"))
+        cur_range = float(ranges.iloc[-1])
+        avg_range = float(ranges.iloc[-25:-1].mean()) if len(ranges) >= 25 else float(ranges.iloc[:-1].mean())
+        vol_scale = 1.0
+        if avg_range > 0 and cur_range == cur_range:
+            ratio = cur_range / avg_range
+            if ratio > 3.0:
+                vol_scale = 0.0
+            elif ratio > 2.0:
+                vol_scale = 0.5
+        return uptrend, vol_scale
     except Exception:
-        return False
+        return False, 1.0
 
 
 def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
@@ -1663,17 +1676,20 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         rsi = calc_wilder_rsi(df["close"].iloc[:-1], 14)
         if rsi > RSI_BUY_THRESHOLD:
             continue
-        uptrend_1h = is_uptrend_1h(ticker)
+        uptrend_1h, vol_scale = analyze_1h_regime(ticker)
+        if vol_scale <= 0.0:
+            continue
         if uptrend_1h:
             order_budget = BUDGET_PER_COIN
         else:
             if not is_downtrend_bounce_ready(df, rsi):
                 continue
-            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * 0.5))
+            order_budget = int(BUDGET_PER_COIN * 0.5)
+        order_budget = max(MIN_UPBIT_ORDER_KRW, int(order_budget * vol_scale))
         if krw_cash < order_budget:
             continue
         print(f"⚡ [{datetime.now().strftime('%H:%M:%S')}] [스캔포착] {ticker} 15분 RSI {rsi:.1f} "
-              f"({'상승추세' if uptrend_1h else '하락반등·비중50%'}) -> {order_budget:,}원 매수")
+              f"({'상승추세' if uptrend_1h else '하락반등·비중50%'}, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
         est_price = float(df["close"].iloc[-1])
         res = execute_buy(ticker, order_budget, reason=f"RSI {rsi:.1f}", est_price=est_price)
         if res["accepted"]:
