@@ -47,8 +47,8 @@ load_dotenv()
 # ========================
 # 1. 안전장치 및 기본 설정
 # ========================
-DRY_RUN = False         # True: 테스트 로그만 / False: 실제 주문 전송
-USE_MOCK = False        # True: 모의투자(moapi) / False: 실계좌(api)
+DRY_RUN = os.getenv("DRY_RUN", "false").strip().lower() == "true"   # env로 전환 가능 (기본 False: 실거래)
+USE_MOCK = os.getenv("USE_MOCK", "false").strip().lower() == "true" # env로 전환 가능 (기본 False: 실계좌)
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
@@ -676,7 +676,7 @@ def is_market_open() -> bool:
     if now.weekday() >= 5:
         return False
     hhmm = now.hour * 100 + now.minute
-    return 905 <= hhmm <= 1518
+    return 905 <= hhmm <= 1530
 
 
 def is_buy_window() -> bool:
@@ -1061,16 +1061,21 @@ def monitor_positions(managed_holdings: dict):
             _sell(qty, f"트레일링 {pnl:+.2f}%")
 
 
-_prev_scan_prices: dict[str, int] = {}
+_prev_scan_prices: dict[str, tuple[int, float]] = {}
+BOUNCE_MAX_AGE_SEC = 180
 
 
 def is_bounce_confirmed(code: str, cur: int) -> bool:
-    """직전 스캔 가격 대비 하락이 멈추고 반등/횡보 전환했는지 확인한다."""
+    """직전 신선한 관측(180초 이내) 대비 하락이 멈추고 반등/횡보 전환했는지 확인한다."""
+    now_ts = time.time()
     prev = _prev_scan_prices.get(code)
-    _prev_scan_prices[code] = cur
+    _prev_scan_prices[code] = (cur, now_ts)
     if prev is None:
-        return True
-    return cur >= prev
+        return False
+    prev_p, prev_ts = prev
+    if (now_ts - prev_ts) > BOUNCE_MAX_AGE_SEC:
+        return False
+    return cur >= prev_p
 
 
 def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int, candidates=None) -> int:
@@ -1116,7 +1121,7 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             continue  # 당일 시가 아래로 밀린 종목(음봉 전환) 제외
         from_high_pct = ((cur - high) / high) * 100
         if not (PULLBACK_MIN_PCT <= from_high_pct <= PULLBACK_MAX_PCT):
-            _prev_scan_prices[code] = cur
+            _prev_scan_prices[code] = (cur, time.time())
             continue
         if not is_bounce_confirmed(code, cur):
             continue
