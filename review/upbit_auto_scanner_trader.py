@@ -66,7 +66,7 @@ load_dotenv()
 # ========================
 # 1. 안전장치 및 기본 설정
 # ========================
-DRY_RUN = False         # True: 테스트만 / False: 즉시 실제 업비트 주문 (업비트 모의투자 없음!)
+DRY_RUN = os.getenv("DRY_RUN", "false").strip().lower() == "true"   # env로 전환 가능 (기본 False: 실거래)
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 실계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCESS_KEY = os.getenv("UPBIT_ACCESS_KEY", "").strip()
 SECRET_KEY = os.getenv("UPBIT_SECRET_KEY", "").strip()
@@ -254,11 +254,18 @@ def today_str_now() -> str:
 # =========================================================================
 # 미체결(pending) 추적
 # =========================================================================
-def is_order_pending(ticker: str) -> bool:
+def has_active_pending_order(ticker: str) -> bool:
+    """실제 미체결/잠금 주문 존재 여부 (손절 감시 시 3분 쿨다운 때문에 손절이 지연되지 않도록 분리)."""
     info = pending_orders.get(ticker)
     if info and float(info.get("remaining_qty", 0) or 0) > 0:
         return True
     if info and str(info.get("status") or "") in LOCKED_STATUSES:
+        return True
+    return False
+
+
+def is_order_pending(ticker: str) -> bool:
+    if has_active_pending_order(ticker):
         return True
     ts = float(last_order_ts.get(ticker, 0) or 0)
     if ts and (time.time() - ts) < ORDER_COOLDOWN_SEC:
@@ -1095,7 +1102,7 @@ DEFINITE_REJECTION_CODES = {
     "validation_error", "invalid_parameter",
     "invalid_volume_bid", "invalid_volume_ask",
     "invalid_price_bid", "invalid_price_ask",
-    "market_does_not_exist", "create_bid_error", "create_ask_error",
+    "market_does_not_exist",
     "jwt_verification", "expired_access_key", "no_authorization_i_p", "out_of_scope",
 }
 
@@ -1459,7 +1466,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
 def monitor_positions(managed_positions: dict):
     now_str = datetime.now().strftime("%H:%M:%S")
     for ticker, pos in list(managed_positions.items()):
-        if is_order_pending(ticker):
+        if has_active_pending_order(ticker):
             continue
         cur = pyupbit.get_current_price(ticker)
         if not cur:
