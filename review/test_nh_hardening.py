@@ -19,7 +19,10 @@ if "nhplug" not in sys.modules:
     sys.modules["nhplug"] = nm
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import trading_bot.nh_auto_scanner_trader as nh
+try:
+    import trading_bot.nh_auto_scanner_trader as nh
+except ImportError:
+    import nh_auto_scanner_trader as nh
 
 
 class NhHardeningTest(unittest.TestCase):
@@ -91,6 +94,34 @@ class NhHardeningTest(unittest.TestCase):
             nh.query_order_fill = orig_query
             nh.time.sleep = orig_sleep
             nh.save_state = orig_save
+
+    def test_default_fail_closed_flags_true(self):
+        # 환경변수 미설정 시 기본값은 True (안전모드)여야 함
+        import importlib
+        orig_dry = os.environ.pop("DRY_RUN", None)
+        orig_mock = os.environ.pop("USE_MOCK", None)
+        try:
+            importlib.reload(nh)
+            self.assertTrue(nh.DRY_RUN)
+            self.assertTrue(nh.USE_MOCK)
+        finally:
+            if orig_dry is not None:
+                os.environ["DRY_RUN"] = orig_dry
+            if orig_mock is not None:
+                os.environ["USE_MOCK"] = orig_mock
+
+    def test_adopt_open_order_rejects_ambiguous_two_candidates(self):
+        orig_fetch = nh.fetch_unfilled_rows
+        nh.fetch_unfilled_rows = lambda: [
+            {"iem_cd": "005930", "sby_dit_cd_nm": "매수", "orr_qty": "5", "itg_orr_no": "O1"},
+            {"iem_cd": "005930", "sby_dit_cd_nm": "매수", "orr_qty": "5", "itg_orr_no": "O2"},
+        ]
+        try:
+            info = {"side": "buy", "qty": 5, "status": nh.ORDER_STATUS_UNCERTAIN}
+            self.assertFalse(nh.adopt_open_order_for_uncertain("005930", info))
+            self.assertEqual(info.get("status"), nh.ORDER_STATUS_UNCERTAIN)
+        finally:
+            nh.fetch_unfilled_rows = orig_fetch
 
 
 if __name__ == "__main__":
