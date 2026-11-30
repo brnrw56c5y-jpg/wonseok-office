@@ -591,6 +591,7 @@ def test_run_bot_live_loop_warns_stale_uncertain():
     _pyupbit.get_current_price = lambda t: 1_000.0
     _pyupbit.get_ohlcv = lambda ticker, interval="minute15", count=60: FakeDF(1_000.0)
     up.calc_wilder_rsi = lambda series, period=14: 80.0     # 신규 매수 안 되게
+    old_top = up.get_top_krw_tickers
     up.get_top_krw_tickers = lambda top_n=10: []
     buf = io.StringIO()
     old_save = up.save_state
@@ -608,6 +609,7 @@ def test_run_bot_live_loop_warns_stale_uncertain():
         pass
     finally:
         up.save_state = old_save
+        up.get_top_krw_tickers = old_top
     out = buf.getvalue()
     assert "[수동대사필요]" in out, "봇 순회에서 수동 대사 경고가 출력되지 않음"
     info = up.pending_orders.get("KRW-W")
@@ -1084,3 +1086,25 @@ if __name__ == "__main__":
             print(f"  FAIL {name}: {reason}")
         sys.exit(1)
     print("RESULT: PASS (전체 통과)")
+
+
+# =====================================================================
+# unittest 러너 지원: python3 -m unittest test_upbit_hardening -v
+# =====================================================================
+import unittest  # noqa: E402
+
+
+def _as_case(fn):
+    def _run(self):
+        fn()
+    return _run
+
+
+class HardeningTest(unittest.TestCase):
+    """위 test_* 함수를 unittest 케이스로 노출한다(전수 실행 확인용)."""
+
+
+for _n, _f in sorted((n, f) for n, f in list(globals().items())
+                     if n.startswith("test_") and callable(f)
+                     and getattr(f, "__module__", None) == __name__):
+    setattr(HardeningTest, _n, _as_case(_f))
