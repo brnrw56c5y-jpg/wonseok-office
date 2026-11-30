@@ -7,6 +7,17 @@ import unittest
 
 if "requests" not in sys.modules:
     sys.modules["requests"] = types.ModuleType("requests")
+if "dotenv" not in sys.modules:
+    dm = types.ModuleType("dotenv")
+    dm.load_dotenv = lambda *a, **k: None
+    sys.modules["dotenv"] = dm
+if "nhplug" not in sys.modules:
+    nm = types.ModuleType("nhplug")
+    nm.NhplugError = RuntimeError
+    nm.call = lambda *a, **k: {}
+    nm.status_of = lambda *a, **k: "0"
+    sys.modules["nhplug"] = nm
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import trading_bot.nh_auto_scanner_trader as nh
 
