@@ -18,7 +18,7 @@
 
 [3~4] 유동성·오신호 차단
    - 최근 체결 건수(`MIN_RECENT_TRADES`) + 누적·장외 거래대금(`MIN_SESSION_TURNOVER_KRW`) 조건.
-   - 주문 금액이 매수 1~3호가 잔량 대비 과도하면 제한(`MAX_ORDER_TO_DEPTH_RATIO`).
+   - 주문 금액이 매수·매도 1~3호가 잔량 대비 과도하면 제한(`MAX_ORDER_TO_DEPTH_RATIO`).
    - 정규장 종가(`regular_close`)·장외 세션 시작가(`session_open`) 대비 변동률 밴드.
    - 호가 스프레드(매도1-매수1)/매도1 ≤ 0.20%, 0·NaN·Inf·역전 호가는 거부.
    - 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × 2.5 → 매도벽 회피. 급등 과열 추격 금지 + 눌림 확인.
@@ -512,6 +512,14 @@ def bid_depth_1_3(quote: Quote) -> tuple[float, float] | None:
     return qty, qty * float(quote.bid1)
 
 
+def ask_depth_1_3(quote: Quote) -> tuple[float, float] | None:
+    """매도 1~3호가 잔량 합 (수량, 금액 원·매도1호가 기준 보수 추정). 모르면 None."""
+    if quote is None or len(quote.ask_qty) < 3 or not is_valid_price(quote.ask1):
+        return None
+    qty = float(sum(quote.ask_qty[:3]))
+    return qty, qty * float(quote.ask1)
+
+
 def depth_sums_1_5(quote: Quote) -> tuple[float, float] | None:
     """매도·매수 1~5호가 잔량 합. 둘 다 0이면 '모름'으로 None."""
     if quote is None or len(quote.bid_qty) < 5 or len(quote.ask_qty) < 5:
@@ -889,9 +897,16 @@ def evaluate_entry(quote: Quote | None, now: datetime | None = None, *,
         return reject(REJECT_BUDGET, f"예산 {budget:,}원으로 {limit_price:,}원 1주 미만")
 
     notional = limit_price * qty
+    ask_depth = ask_depth_1_3(quote)
+    ask_value = ask_depth[1] if ask_depth else 0.0
     if notional > depth_value * MAX_ORDER_TO_DEPTH_RATIO:
         return reject(REJECT_ORDER_DEPTH,
                       f"주문 {notional:,}원 > 매수 1~3호가 잔량 {depth_value:,.0f}원 × {MAX_ORDER_TO_DEPTH_RATIO}")
+    if ask_value <= 0:
+        return reject(REJECT_ORDER_DEPTH, "매도 1~3호가 잔량 미확인(fail-closed)")
+    if notional > ask_value * MAX_ORDER_TO_DEPTH_RATIO:
+        return reject(REJECT_ORDER_DEPTH,
+                      f"주문 {notional:,}원 > 매도 1~3호가 잔량 {ask_value:,.0f}원 × {MAX_ORDER_TO_DEPTH_RATIO}")
 
     return EntryDecision(True, code, REJECT_OK,
                          f"진입 가능: {limit_price:,}원 × {qty}주 ({notional:,}원)",
@@ -1714,6 +1729,7 @@ def quote_snapshot(quote: Quote | None) -> dict:
         return {"quote": None}
     depth = bid_depth_1_3(quote)
     sums = depth_sums_1_5(quote)
+    ask_depth = ask_depth_1_3(quote)
     return {
         "code": quote.code,
         "last": quote.last,
@@ -1729,6 +1745,8 @@ def quote_snapshot(quote: Quote | None) -> dict:
         "recent_trade_count": quote.recent_trade_count,
         "bid_depth_1_3_qty": (depth[0] if depth else None),
         "bid_depth_1_3_value_krw": (depth[1] if depth else None),
+        "ask_depth_1_3_qty": (ask_depth[0] if ask_depth else None),
+        "ask_depth_1_3_value_krw": (ask_depth[1] if ask_depth else None),
         "ask_depth_1_5_qty": (sums[0] if sums else None),
         "bid_depth_1_5_qty": (sums[1] if sums else None),
     }

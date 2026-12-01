@@ -273,6 +273,16 @@ class LiquidityTest(unittest.TestCase):
         d = nxt.evaluate_entry(q, NOW, budget=250_000)
         self.assertEqual(d.reason, nxt.REJECT_ORDER_DEPTH)
 
+    def test_order_to_ask_depth_ratio(self):
+        # 매수잔량은 깊지만 매도 1~3호가 잔량이 얇을 때(주문이 호가창을 긁는 크기)
+        q = make_quote(last=10_100.0, high=10_300.0, bid1=10_000.0, ask1=10_020.0,
+                       regular_close=9_950.0, session_open=10_050.0, change_pct=1.5,
+                       bid_qty=(500.0, 300.0, 300.0, 200.0, 200.0),
+                       ask_qty=(10.0, 10.0, 10.0, 10.0, 10.0))
+        d = nxt.evaluate_entry(q, NOW)
+        self.assertEqual(d.reason, nxt.REJECT_ORDER_DEPTH)
+        self.assertIn("매도 1~3호가", d.detail)
+
     def test_sell_wall_rejected(self):
         # 매도 1~5 = 2,000주 > 매수 350주 × 2.5
         d = nxt.evaluate_entry(make_quote(ask_qty=(800.0, 500.0, 400.0, 200.0, 100.0)), NOW)
@@ -816,6 +826,11 @@ class StructuredLogTest(unittest.TestCase):
         self.assertAlmostEqual(snap["spread_pct"], 0.1664, places=3)
         self.assertAlmostEqual(snap["pullback_pct"], -2.08, places=2)
         self.assertEqual(snap["ask_depth_1_5_qty"], 800.0)
+
+    def test_ask_depth_helper(self):
+        qty, value = nxt.ask_depth_1_3(make_quote())
+        self.assertEqual(qty, 650.0)                 # 300+200+150
+        self.assertAlmostEqual(value, 650.0 * 60_100)
 
     def test_signal_record_reason_and_quote(self):
         decision = nxt.evaluate_entry(make_quote(change_pct=9.0), NOW)
