@@ -53,7 +53,7 @@ DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용�
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
 MAX_BUDGET_PER_STOCK = 350_000   # 종목당 매수 금액 (원) - 수익성·안정성 균형 (손절 -2.5% 시 약 8,750원)
-MAX_HOLDINGS = 4                 # 동시 최대 보유 종목 수 (이관 종목 포함)
+MAX_HOLDINGS = 3                 # 동시 최대 보유 종목 수 (이관 종목 포함)
 MAX_DAILY_BUYS = 10              # 하루 최대 신규 매수 횟수 (익절 후 회전 포함, 손절2회/-5만원 시 중단)
 MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 매수 자동 중단
 MAX_DAILY_LOSS_KRW = -50_000     # 하루 누적 손절액 한도 (초과 시 당일 신규 매수 중단)
@@ -776,8 +776,8 @@ def scan_leading_stocks(limit: int = 50) -> list[dict]:
                 name = str(s.get("stockName") or "").strip()
                 if not code or not code.isdigit() or len(code) != 6 or code in seen_codes:
                     continue
-                # ETN·스팩·인버스·선물·채권만 제외 (5천원 이상 중소형주 및 레버리지 ETF 허용)
-                if any(kw in name.upper() for kw in ("ETN", "인버스", "스팩", "선물", "채권")):
+                # ETN·스팩·인버스·레버리지·선물·채권 제외 (파생ETF 미등록 계좌 거절 방지)
+                if any(kw in name.upper() for kw in ("ETN", "인버스", "레버리지", "스팩", "선물", "채권")):
                     continue
                 price = int(str(s.get("closePrice", "0")).replace(",", "") or 0)
                 chg = float(s.get("fluctuationsRatio", 0) or 0)
