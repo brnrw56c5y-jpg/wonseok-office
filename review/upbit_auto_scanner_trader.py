@@ -1063,7 +1063,7 @@ def get_top_krw_tickers(top_n: int = 10) -> list[str]:
         all_tickers = [
             d for d in all_tickers
             if float(d.get("acc_trade_price_24h", 0) or 0) >= MIN_24H_TRADING_VALUE_KRW
-            and MIN_24H_CHANGE_PCT <= float(d.get("signed_change_rate", 0) or 0) * 100.0 <= MAX_24H_CHANGE_PCT
+            and -8.0 <= float(d.get("signed_change_rate", 0) or 0) * 100.0 <= MAX_24H_CHANGE_PCT
         ]
         all_tickers.sort(key=lambda x: x.get("acc_trade_price_24h", 0), reverse=True)
         return [d["market"] for d in all_tickers[:top_n]]
@@ -1627,6 +1627,18 @@ def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
         return False, 0.0
 
 
+def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
+    """하락장 보조 트랙: 15분봉 RSI 35 이하→상승 전환 + 직전 15분봉 고가 회복(양봉 반등) 시만 50% 소액 진입."""
+    if len(df_15m) < 27:
+        return False
+    rsi_prev = calc_wilder_rsi(df_15m["close"].iloc[:-2], 14)
+    if not (rsi_prev <= 35.0 and rsi_now > rsi_prev):
+        return False
+    prev_high = float(df_15m["high"].iloc[-2])
+    cur_price = float(df_15m["close"].iloc[-1])
+    return prev_high > 0 and cur_price >= prev_high
+
+
 def is_uptrend_pullback_ready(df_15m, rsi_now: float) -> tuple[bool, float]:
     """상승 주도 코인의 건강한 눌림 반등 확인: 2시간 고점 대비 -0.8%~-3.5% 눌림 + 직전 15분봉 대비 하락 멈춤 + RSI 62 이하."""
     if len(df_15m) < 10 or rsi_now > RSI_PULLBACK_MAX:
@@ -1720,18 +1732,25 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             continue
         rsi = calc_wilder_rsi(df["close"].iloc[:-1], 14)
         uptrend_1h, vol_scale = analyze_1h_regime(ticker)
-        if not uptrend_1h or vol_scale <= 0.0:
+        if vol_scale <= 0.0:
             continue
-        pullback_ok, pullback_pct = is_uptrend_pullback_ready(df, rsi)
-        if not pullback_ok:
+        pullback_ok, pullback_pct = (is_uptrend_pullback_ready(df, rsi) if uptrend_1h else (False, 0.0))
+        if uptrend_1h and pullback_ok:
+            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * vol_scale))
+            track_label = f"주도눌림 {pullback_pct:.2f}%"
+            reason_tag = f"주도눌림 {pullback_pct:.2f}%"
+        elif is_downtrend_bounce_ready(df, rsi):
+            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * 0.5 * vol_scale))
+            track_label = f"하락반등·50% RSI {rsi:.1f}"
+            reason_tag = f"하락반등 RSI {rsi:.1f}"
+        else:
             continue
-        order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * vol_scale))
         if krw_cash < order_budget:
             continue
-        print(f"⚡ [{datetime.now().strftime('%H:%M:%S')}] [주도코인눌림] {ticker} 고점대비 {pullback_pct:.2f}% "
-              f"RSI {rsi:.1f} (1h 20EMA↑, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
+        print(f"⚡ [{datetime.now().strftime('%H:%M:%S')}] [{track_label}] {ticker} "
+              f"(1h 20EMA{'↑' if uptrend_1h else '↓'}, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
         est_price = float(df["close"].iloc[-1])
-        res = execute_buy(ticker, order_budget, reason=f"주도눌림 {pullback_pct:.2f}%", est_price=est_price)
+        res = execute_buy(ticker, order_budget, reason=reason_tag, est_price=est_price)
         if res["accepted"]:
             # daily_buys는 execute_buy가 주문 접수 시 count_daily_buy_once로 정확히 1회 집계한다
             bought += 1
