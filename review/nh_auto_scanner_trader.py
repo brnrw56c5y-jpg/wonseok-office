@@ -788,7 +788,55 @@ def scan_leading_stocks(limit: int = 30) -> list[dict]:
                 candidates.append({"code": code, "name": name, "price": price, "chg": chg, "tval": tval})
         except Exception:
             continue
+    # 거래대금이 많이 실린 주도주 순으로 1차 정렬
+    candidates.sort(key=lambda x: x.get("tval", 0), reverse=True)
     return candidates
+
+
+def check_5d_trend_and_surge(code: str, cur_price: int, today_vol: int = 0) -> tuple[bool, float]:
+    """네이버 금융 최근 6일 일봉으로 5일선 위 상승추세 여부와 전일 대비 거래량 급증비율 확인."""
+    try:
+        r = requests.get(
+            f"https://m.stock.naver.com/api/stock/{code}/price?pageSize=6&page=1",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=5,
+        )
+        if r.status_code != 200:
+            return True, 1.0
+        rows = r.json()
+        if not isinstance(rows, list) or len(rows) < 5:
+            return True, 1.0
+        closes = [int(str(x.get("closePrice") or "0").replace(",", "") or 0) for x in rows[:5]]
+        closes = [c for c in closes if c > 0]
+        if len(closes) < 5:
+            return True, 1.0
+        ma5 = sum(closes) / 5.0
+        if cur_price < ma5 * 0.995:
+            return False, 0.0
+        prev_vols = [int(str(x.get("accumulatedTradingVolume") or "0").replace(",", "") or 0) for x in rows[1:6]]
+        prev_vols = [v for v in prev_vols if v > 0]
+        avg_vol = (sum(prev_vols) / len(prev_vols)) if prev_vols else 0
+        surge = (today_vol / avg_vol) if (today_vol > 0 and avg_vol > 0) else 1.0
+        return True, surge
+    except Exception:
+        return True, 1.0
+
+
+def get_nh_quote_full(code: str) -> tuple[int, int, int, int, int]:
+    """NH API로 현재가, 고가, 저가, 시가, 누적거래량 조회."""
+    if USE_MOCK:
+        cur, high = get_nh_quote(code)
+        return cur, high, 0, 0, 0
+    res = call("/krstock/quote/v1/currentPrice", {"iem_cd": code, "market_cd": "KRX"})
+    o0 = res.get("Output_0") if isinstance(res, dict) else None
+    if not isinstance(o0, dict):
+        return 0, 0, 0, 0, 0
+    cur = int(float(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0))
+    high = int(float(o0.get("stck_hgpr") or o0.get("hgpr") or cur))
+    low = int(float(o0.get("stck_lwpr") or o0.get("lwpr") or 0))
+    open_p = int(float(o0.get("stck_oprc") or o0.get("oprc") or 0))
+    vol = int(float(o0.get("acml_vol") or o0.get("acc_trdvol") or 0))
+    return cur, high, low, open_p, vol
 
 
 def get_nh_quote(code: str) -> tuple[int, int]:
@@ -1167,13 +1215,18 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
         if code in all_holdings or code in ignored_codes or code in bot_managed_qty or code in daily_stop_loss_codes or is_order_pending(code):
             continue
         t0 = time.monotonic()
-        cur, high, open_p = get_nh_quote_with_open(code)
+        cur, high, low_p, open_p, acml_vol = get_nh_quote_full(code)
         if time.monotonic() - t0 > MAX_DATA_DELAY_SEC:
             continue
         if cur <= 0 or high <= 0 or cur > high:
             continue
         if open_p > 0 and cur <= open_p:
             continue  # 당일 시가 아래로 밀린 종목(음봉 전환) 제외
+        if open_p > 0 and low_p > 0 and low_p < open_p * 0.985:
+            continue  # 장중 시가 대비 -1.5% 넘게 깊게 깨진 종목 제외
+        ok_trend, surge_ratio = check_5d_trend_and_surge(code, cur, acml_vol)
+        if not ok_trend:
+            continue  # 5일선 아래 하락 추세 제외
         from_high_pct = ((cur - high) / high) * 100
         if not (PULLBACK_MIN_PCT <= from_high_pct <= PULLBACK_MAX_PCT):
             _prev_scan_prices[code] = (cur, time.time())
