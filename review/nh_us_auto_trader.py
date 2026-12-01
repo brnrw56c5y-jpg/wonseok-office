@@ -1771,10 +1771,16 @@ class ApiFailSafe:
         self._hooks.append((str(name), hook))
 
     def recover(self) -> dict:
-        """등록된 복원 훅을 모두 실행하고 성공했을 때만 차단을 해제한다."""
+        """등록된 복원 훅을 모두 실행하고 성공했을 때만 차단을 해제한다.
+
+        훅이 어댑터의 잔고·미체결 재조회를 다시 호출할 수 있도록 복원 중에는
+        차단 플래그를 잠시 내린다(실패하면 다시 차단한다).
+        """
         if not self._hooks:
             return {"ok": False, "blocked": self.blocked,
                     "reason": "복원 훅 없음 — 주문·잔고 재조회 훅을 먼저 등록"}
+        with self._lock:
+            self.blocked = False      # 복원 훅의 재조회를 허용
         results = []
         try:
             for name, hook in self._hooks:
@@ -1783,10 +1789,14 @@ class ApiFailSafe:
                 results.append({"hook": name, "ok": ok,
                                 "detail": res if not ok else "ok"})
                 if not ok:
+                    with self._lock:
+                        self.blocked = True
                     return {"ok": False, "blocked": True, "results": results,
                             "reason": f"복원 훅 실패: {name}"}
         except Exception as e:      # 복원 중 오류 = 여전히 불신 상태
             self.record_failure(e)
+            with self._lock:
+                self.blocked = True
             results.append({"hook": "exception", "ok": False, "detail": str(e)})
             return {"ok": False, "blocked": True, "results": results,
                     "reason": f"복원 훅 예외({type(e).__name__}: {e})"}
@@ -2209,6 +2219,32 @@ class NHNamuhPlugAdapter(NHOverseasAdapter):
         if self.failsafe is None:
             return {"ok": False, "blocked": False, "reason": "ApiFailSafe 미설정"}
         return self.failsafe.recover()
+
+
+def register_recovery_hooks(failsafe: ApiFailSafe, adapter: NHOverseasAdapter, *,
+                            book: OrderBook | None = None) -> None:
+    """재연결 후 REST 주문(미체결)·잔고 재조회 복원 훅을 등록한다.
+
+    - 주문: 미체결 조회가 정상 응답(Output_0 배열)이어야 통과한다.
+    - 잔고: 잔고 스냅샷 검증(`parse_balance_response`)을 통과해야 한다.
+    - 응답 필드가 아직 미검증이라 종목별 대사까지는 하지 않는다. 필드가 확인되면
+      `book.active_tickers()`와 미체결 행을 비교하는 검사를 여기에 추가한다.
+    """
+    def reconcile_orders():
+        res = adapter.unfilled()
+        rows = res.get("Output_0") if isinstance(res, dict) else None
+        if not isinstance(rows, list):
+            return {"ok": False, "detail": "미체결 응답이 배열이 아님"}
+        active = book.active_tickers() if book is not None else set()
+        return {"ok": True, "unfilled_rows": len(rows), "active_orders": len(active)}
+
+    def reconcile_balance():
+        snap = adapter.balance()
+        return {"ok": True, "usd_cash": snap.usd_cash, "krw_cash": snap.krw_cash,
+                "holdings": len(snap.holdings)}
+
+    failsafe.add_recovery_hook("unfilled_orders", reconcile_orders)
+    failsafe.add_recovery_hook("balance", reconcile_balance)
 
 
 # =========================================================================

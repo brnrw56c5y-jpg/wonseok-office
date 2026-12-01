@@ -1563,6 +1563,36 @@ class TestAdapter(unittest.TestCase):
             with self.assertRaises(ValueError):
                 us.assert_nh_endpoint(path)
 
+    def test_recovery_hooks_requery_orders_and_balance(self):
+        calls = []
+        guard = us.ApiFailSafe(1)
+        guard.record_failure("api down")
+        self.assertTrue(guard.blocked)
+        adapter = us.NHNamuhPlugAdapter(fake_nh_api(calls), account_no="TEST-ACCOUNT",
+                                        failsafe=guard)
+        us.register_recovery_hooks(guard, adapter)
+        r = guard.recover()
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(guard.blocked)
+        self.assertTrue(guard.can_enter())
+        paths = [p for p, _ in calls]
+        self.assertIn(us.US_UNFILLED_ENDPOINT, paths)
+        self.assertIn(us.US_BALANCE_ENDPOINT, paths)
+
+    def test_recovery_hook_failure_keeps_block(self):
+        def api(path, params):
+            if path == us.US_UNFILLED_ENDPOINT:
+                return {"Output_0": []}
+            return {"Output_0": {"usd_cash": "NaN"}, "Output_1": []}
+
+        guard = us.ApiFailSafe(1)
+        guard.record_failure("api down")
+        adapter = us.NHNamuhPlugAdapter(api, account_no="TEST-ACCOUNT", failsafe=guard)
+        us.register_recovery_hooks(guard, adapter)
+        r = guard.recover()
+        self.assertFalse(r["ok"])
+        self.assertTrue(guard.blocked)
+
     def test_api_change_date_documented(self):
         self.assertEqual(us.NH_OVERSEAS_API_CHANGE_DATE, "2026-12-06")
 
