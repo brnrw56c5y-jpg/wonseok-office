@@ -1,4 +1,5 @@
 import json
+import inspect
 import math
 import os
 import pathlib
@@ -787,6 +788,123 @@ class NhReviewPatchTest(unittest.TestCase):
         self.assertIsInstance(nh.LOG_DIR, pathlib.Path)
         nh.record_learning_outcome("005930", 1, "테스트")
         self.assertTrue((pathlib.Path(self.tmpdir) / "nh_learning_log.jsonl").exists())
+
+    # ---------------- ⑬ 큐(#235) 경계조건 3건 ----------------
+    def test_sell_blocked_when_unfilled_gone_but_fill_unverified(self):
+        """미체결 목록에서 사라져도 체결내역·잔고 어느 쪽으로도 못 밝히면 pending을 지우지 않는다"""
+        nh.DRY_RUN = False
+        self._seed_buy_pending(order_no="B3")
+        orig = (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state)
+        nh.fetch_unfilled_rows = lambda: []
+        nh.query_order_fill = lambda code, order_no, qty: None
+
+        def _boom():
+            raise RuntimeError("잔고 조회 실패(테스트)")
+        nh.get_holdings = _boom
+        nh.save_state = lambda *a, **k: None
+        try:
+            ok = nh.reconcile_buy_before_sell("005930")
+        finally:
+            (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state) = orig
+        self.assertFalse(ok, "체결량을 모르는데 매도를 진행함")
+        self.assertEqual(nh.pending_orders["005930"]["side"], "buy", "체결 미확인인데 pending 삭제")
+
+    def test_sell_proceeds_after_balance_reconcile(self):
+        """체결내역 조회가 실패해도 잔고 변화로 체결이 확정되면 반영 후 추적 정리"""
+        nh.DRY_RUN = False
+        self._seed_buy_pending(order_no="B4")
+        nh.pending_orders["005930"]["before_qty"] = 0
+        orig = (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state)
+        nh.fetch_unfilled_rows = lambda: []
+        nh.query_order_fill = lambda code, order_no, qty: None
+        nh.get_holdings = lambda: {"005930": {"qty": 5, "avg_price": 10_000.0}}
+        nh.save_state = lambda *a, **k: None
+        try:
+            ok = nh.reconcile_buy_before_sell("005930")
+        finally:
+            (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state) = orig
+        self.assertTrue(ok, "잔고로 체결이 확정됐는데 매도를 막음")
+        self.assertEqual(nh.bot_managed_qty.get("005930"), 5, "체결 5주 미반영")
+        self.assertNotIn("005930", nh.pending_orders)
+
+    def test_stale_pending_kept_without_fill_evidence(self):
+        """stale + 미체결 목록에 없어도 체결량을 모르면 pending 삭제 대신 불확실 잠금 유지"""
+        nh.DRY_RUN = False
+        nh.pending_orders["005930"] = {
+            "side": "buy", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+            "ts": time.time() - nh.PENDING_STALE_SEC * 3, "order_no": "GONE",
+            "price_ref": 10_000.0, "avg_price": 0.0, "before_qty": None,
+            "reason": "테스트", "status": nh.ORDER_STATUS_ACCEPTED,
+        }
+        orig = (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state)
+        nh.fetch_unfilled_rows = lambda: []
+        nh.query_order_fill = lambda code, order_no, qty: None
+
+        def _boom():
+            raise RuntimeError("잔고 조회 실패(테스트)")
+        nh.get_holdings = _boom
+        nh.save_state = lambda *a, **k: None
+        try:
+            nh.confirm_pending_order("005930")
+        finally:
+            (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state) = orig
+        info = nh.pending_orders.get("005930")
+        self.assertIsNotNone(info, "체결량 확인 없이 pending을 삭제함")
+        self.assertEqual(info.get("status"), nh.ORDER_STATUS_UNCERTAIN, f"불확실 잠금 미적용: {info}")
+
+    def test_sync_unfilled_preserves_stop_loss_metadata(self):
+        """거래소 미체결 복원에서 기존 손절 메타데이터(is_stop_loss·reason·집계 여부)를 보존"""
+        nh.pending_orders["005930"] = {
+            "side": "sell", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+            "ts": time.time(), "order_no": "S0", "price_ref": 70_000.0, "avg_price": 72_000.0,
+            "before_qty": 5, "reason": "손절 -2.80%", "status": nh.ORDER_STATUS_ACCEPTED,
+            "intent_id": "SUB-SELL-005930-1", "is_stop_loss": True, "stop_loss_counted": True,
+        }
+        orig = nh.fetch_unfilled_rows
+        nh.fetch_unfilled_rows = lambda: [{"iem_cd": "005930", "sby_dit_cd_nm": "매도 주문",
+                                           "orr_qty": "5", "tot_cns_qty": "0", "ny_cns_qty": "5",
+                                           "itg_orr_no": "S9", "orr_pr": "70,000"}]
+        try:
+            n = nh.sync_unfilled_orders_from_account()
+        finally:
+            nh.fetch_unfilled_rows = orig
+        self.assertEqual(n, 1)
+        info = nh.pending_orders["005930"]
+        self.assertTrue(info["is_stop_loss"], f"손절 메타 유실: {info}")
+        self.assertTrue(info["stop_loss_counted"], f"손절 집계 상태 유실: {info}")
+        self.assertEqual(info["reason"], "손절 -2.80%")
+        self.assertEqual(info["before_qty"], 5)
+        self.assertEqual(info["avg_price"], 72_000.0)
+
+    def test_scan_stops_when_quote_failure_limit_reached(self):
+        """스캔 중 시세 실패가 MAX_QUOTE_FAILURES에 달하면 남은 후보 순회를 즉시 중단"""
+        orig = (nh.get_nh_quote_full, nh.is_buy_window, nh.is_market_panic)
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        calls = []
+
+        def _fail(code):
+            calls.append(code)
+            return (0, 0, 0, 0, 0)
+        nh.get_nh_quote_full = _fail
+        nh.consecutive_price_failures = 0
+        try:
+            nh.scan_and_buy({}, {}, 10_000_000,
+                            candidates=[{"code": c, "name": c} for c in
+                                        ("005930", "000660", "035420", "051910", "005380")])
+        finally:
+            nh.get_nh_quote_full, nh.is_buy_window, nh.is_market_panic = orig
+        self.assertEqual(len(calls), nh.MAX_QUOTE_FAILURES,
+                         f"실패 한도 후에도 후보를 계속 순회: {calls}")
+
+    def test_fee_text_matches_fee_constants(self):
+        """수수료 안내 문구와 계산 상수 일치(왕복 0.02% + 매도세 0.20% = 0.22%)"""
+        self.assertAlmostEqual(nh.NH_FEE_RATE_PER_SIDE * 2 * 100.0, 0.02, places=6)
+        self.assertAlmostEqual(nh.NH_COST_PCT, 0.22, places=6)
+        src = inspect.getsource(nh)
+        self.assertNotIn("왕복 수수료 0.03%", src, "0.03% 혼재 문구 미정리")
+        self.assertNotIn("비용 0.23%", src, "0.23% 혼재 문구 미정리")
+        self.assertNotIn("2.73%", src, "2.73% 혼재 문구 미정리")
 
 
 if __name__ == "__main__":

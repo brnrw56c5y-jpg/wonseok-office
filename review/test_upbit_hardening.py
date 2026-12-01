@@ -279,7 +279,10 @@ def reset():
     up.daily_buys = 0
     up.daily_stop_losses = 0
     up.daily_realized_pnl_krw = 0.0
+    up.consecutive_price_failures = 0
     up.ignored_tickers.clear()
+    up.stop_loss_cooldown.clear()   # 앞선 테스트의 24시간 쿨다운이 다음 테스트 후보를 건너뛰지 않게
+    up.dust_tickers.clear()
 
 
 def quotes(prices):
@@ -1546,9 +1549,169 @@ def test_stop_loss_uses_identifier_when_order_query_fails():
     assert up.pending_orders["KRW-Z"]["side"] == "sell"
 
 
+def test_cancel_wait_is_not_zero_remaining():
+    """cancel_wait(취소 진행중)은 아직 종료가 아니다 → 잔량 0으로 보지 않는다(큐 지적 1)"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    o = fake.add_order("KRW-Z", "bid", 10.0, state="cancel_wait", filled=0.0)
+    q = up.query_upbit_order(o["uuid"], "buy", 10.0, 900.0)
+    assert q is not None, "주문조회 결과 없음"
+    assert q.get("cancel_pending") is True, f"cancel_wait을 취소완료로 판단: {q}"
+    assert q["remaining_qty"] > 0, f"cancel_wait 잔량을 0으로 정리: {q}"
+    o["state"] = "cancel"                      # 취소가 실제로 끝나면 잔량 0이 맞다
+    q2 = up.query_upbit_order(o["uuid"], "buy", 10.0, 900.0)
+    assert q2["remaining_qty"] == 0.0 and not q2.get("cancel_pending"), f"취소완료 처리 오류: {q2}"
+
+
+def test_sell_blocked_while_buy_cancel_wait():
+    """매수 주문이 cancel_wait에 머물면 매도를 보류하고 매수 추적을 보존한다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake)
+
+    def _cancel_wait(uuid):
+        o = fake.orders[uuid]
+        o["state"] = "cancel_wait"
+        o["remaining_volume"] = str(o["volume"])
+        return {"uuid": uuid, "state": "cancel_wait"}
+    fake.cancel_order = _cancel_wait
+    ok = up.cancel_live_buy_before_sell("KRW-Z")
+    assert ok is False, "취소 진행중인데 매도 진행 가능으로 반환"
+    assert up.pending_orders["KRW-Z"]["side"] == "buy", "매수 추적이 사라짐"
+    assert up.pending_orders["KRW-Z"]["order_no"] == order["uuid"]
+
+
+def test_buy_cancel_unconfirmed_keeps_pending():
+    """주문 상세 조회 실패 + 미체결 목록에 없음 + 잔고 기준 없음 → pending 삭제 금지"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake)
+    # 거래소에서 주문 상세가 사라지고(조회 {}), 미체결 목록에도 안 보이는 상황
+    fake.orders.pop(order["uuid"], None)
+    fake.order_by_identifier.clear()
+    ok = up.cancel_live_buy_before_sell("KRW-Z")
+    assert ok is False, "체결량을 모르는데 매도를 진행함"
+    assert up.pending_orders["KRW-Z"]["side"] == "buy", "체결량 미확인인데 pending을 삭제함"
+
+
+def test_buy_cancel_confirmed_by_balance_then_sell():
+    """상세 조회가 안 돼도 잔고 변화로 체결이 확정되면 체결 반영 후 추적 정리·매도 진행"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake)
+    up.pending_orders["KRW-Z"]["before_qty"] = 100.0     # 주문 전 잔고
+    fake.balances["Z"] = [110.0, 900.0]                  # 10주 체결됨
+    fake.orders.pop(order["uuid"], None)
+    fake.order_by_identifier.clear()
+    ok = up.cancel_live_buy_before_sell("KRW-Z")
+    assert ok is True, "잔고로 체결이 확정됐는데 매도를 막음"
+    assert up.bot_managed_qty.get("KRW-Z") == 10.0, f"체결 10주 미반영: {up.bot_managed_qty.get('KRW-Z')}"
+    assert "KRW-Z" not in up.pending_orders, "종료가 확정됐는데 pending이 남음"
+
+
+def test_stale_pending_kept_without_fill_evidence():
+    """stale + 계좌 목록에 없음이라도 체결량을 모르면 pending을 지우지 않고 잠금으로 승격"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    up.pending_orders["KRW-Q"] = {
+        "side": "buy", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+        "ts": time.time() - up.PENDING_STALE_SEC * 3, "order_no": "gone-1", "price_ref": 900.0,
+        "avg_price": 0.0, "before_qty": None, "reason": "테스트", "status": up.ORDER_STATUS_ACCEPTED,
+        "intent_id": "SUB-B-Q-1",
+    }
+    capture_stdout(lambda: up.confirm_pending_order("KRW-Q"))
+    info = up.pending_orders.get("KRW-Q")
+    assert info is not None, "체결량 확인 없이 pending을 삭제함"
+    assert info.get("status") == up.ORDER_STATUS_UNCERTAIN, f"불확실 잠금으로 승격되지 않음: {info}"
+    assert any("[수동대사필요]" in str(t) for t in up.daily_trades), up.daily_trades
+
+
+def test_sync_open_orders_preserves_stop_loss_metadata():
+    """거래소 미체결 복원에서 봇 손절 매도의 is_stop_loss·intent_id를 보존한다"""
+    reset()
+    fake = FakeUpbit()
+    up.upbit = fake
+    sl_id = "SUB-SL-Z-1796000000000-abcd"
+    fake.add_order("KRW-Z", "ask", 10.0, state="wait", filled=0.0, identifier=sl_id)
+    n = up.sync_open_orders_from_account()
+    assert n == 1, f"복원 건수 {n}"
+    info = up.pending_orders["KRW-Z"]
+    assert info["is_stop_loss"] is True, f"손절 표식 유실: {info}"
+    assert info["intent_id"] == sl_id, f"intent_id 유실: {info}"
+
+    # 기존 상태 파일 메타데이터(사유 손절·집계 완료)가 있으면 덮어쓰지 않는다
+    reset()
+    fake2 = FakeUpbit()
+    up.upbit = fake2
+    fake2.add_order("KRW-Y", "ask", 5.0, state="wait", identifier="SUB-S-Y-1796000000001-beef")
+    up.pending_orders["KRW-Y"] = {
+        "side": "sell", "qty": 5.0, "remaining_qty": 5.0, "filled_qty": 0.0, "ts": time.time(),
+        "order_no": "old", "price_ref": 900.0, "avg_price": 1000.0, "before_qty": 5.0,
+        "reason": "손절 -3.00%", "status": up.ORDER_STATUS_ACCEPTED, "intent_id": "SUB-S-Y-OLD",
+        "is_stop_loss": True, "stop_loss_counted": True,
+    }
+    up.sync_open_orders_from_account()
+    info2 = up.pending_orders["KRW-Y"]
+    assert info2["is_stop_loss"] is True and info2["stop_loss_counted"] is True, f"기존 메타 유실: {info2}"
+    assert info2["reason"] == "손절 -3.00%", f"사유 유실: {info2}"
+    assert info2["before_qty"] == 5.0, f"before_qty 유실: {info2}"
+
+
+def test_stop_loss_sell_identifier_carries_sl_tag():
+    """손절 매도 주문 identifier에 -SL- 표식이 실려 재시작 복원에서도 손절을 알아본다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    fake.sell_behavior = "none"       # 미체결로 남겨 identifier를 관찰
+    up.upbit = fake
+    up.bot_managed_qty["KRW-Z"] = 100.0
+    out = up.execute_sell("KRW-Z", 100.0, reason="손절 -3.00%", avg_price=1000.0, ref_price=900.0)
+    assert out["accepted"], out
+    assert fake.sent_identifiers and "-SL-" in fake.sent_identifiers[-1], \
+        f"손절 identifier에 표식 없음: {fake.sent_identifiers}"
+    assert up.pending_orders["KRW-Z"]["is_stop_loss"] is True
+
+
+def test_scan_stops_when_quote_failure_limit_reached():
+    """스캔 중 시세 실패가 MAX_QUOTE_FAILURES에 달하면 남은 후보를 돌지 않고 즉시 중단"""
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    up.upbit = fake
+    calls = []
+    orig_ohlcv = _pyupbit.get_ohlcv
+    orig_btc = up.is_btc_panic
+
+    def _fail(ticker, interval="minute15", count=60):
+        calls.append(ticker)
+        return None
+    _pyupbit.get_ohlcv = _fail
+    up.is_btc_panic = lambda *a, **k: (False, 0.0)
+    up.consecutive_price_failures = 0
+    try:
+        up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-A", "KRW-B", "KRW-C", "KRW-D", "KRW-E"])
+    finally:
+        _pyupbit.get_ohlcv = orig_ohlcv
+        up.is_btc_panic = orig_btc
+    assert len(calls) == up.MAX_QUOTE_FAILURES, \
+        f"실패 한도({up.MAX_QUOTE_FAILURES}) 후에도 후보를 계속 순회: {calls}"
+    assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls)
+
+
 if __name__ == "__main__":
     tests = [
         ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
+        ("⑬ cancel_wait을 잔량 0으로 보지 않음", test_cancel_wait_is_not_zero_remaining),
+        ("⑬ 취소 진행중(cancel_wait)이면 매도 보류", test_sell_blocked_while_buy_cancel_wait),
+        ("⑬ 주문상세·목록 모두 미확인 → 추적 보존", test_buy_cancel_unconfirmed_keeps_pending),
+        ("⑬ 잔고 대사로 체결 확정 후 매도 진행", test_buy_cancel_confirmed_by_balance_then_sell),
+        ("⑬ stale pending: 체결량 모르면 삭제 금지", test_stale_pending_kept_without_fill_evidence),
+        ("⑬ 미체결 복원 시 손절 식별자·메타 보존", test_sync_open_orders_preserves_stop_loss_metadata),
+        ("⑬ 손절 매도 identifier에 -SL- 표식", test_stop_loss_sell_identifier_carries_sl_tag),
+        ("⑬ 스캔 중 시세 실패 한도 도달 → 즉시 중단", test_scan_stops_when_quote_failure_limit_reached),
         ("① 손절 지연 체결 → 1회 집계·중복 없음", test_stop_loss_delayed_fill_counted_once),
         ("① 손절 부분 체결 → 첫 체결 1회만", test_stop_loss_partial_then_rest_counted_once),
         ("① 재시작 복원 손절 주문 집계/중복 방지", test_stop_loss_state_restored_after_restart),

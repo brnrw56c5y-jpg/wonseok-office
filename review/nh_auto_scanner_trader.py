@@ -41,11 +41,11 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
   16) 공식 분봉 우선: NH Open API 당일시간대별체결(/krstock/quote/v1/currentExecution)을 1분봉으로 집계해
      먼저 쓰고, 미지원·실패·모의서버에서는 네이버 분봉으로 안전 폴백한다(조회 출처를 로그로 명시).
      반등 확인은 양봉(종가>시가) + 직전 1분봉 고가 회복 + 직전 1분봉 대비 거래량 1.2배를 모두 만족해야 한다.
-  17) 세금·수수료 포함 실질손익: 증권거래세 0.20%(매도) + 왕복 수수료 0.03%를 반영한 net_pnl_krw/net_pnl_pct를
+  17) 세금·수수료 포함 실질손익: 증권거래세 0.20%(매도) + 왕복 수수료 0.02%(편도 0.01%×2)를 반영한 net_pnl_krw/net_pnl_pct를
      실현손익·일일 손실한도·logs/nh_slippage_log.jsonl 에 기록한다.
   18) 수동 매도 동기화: HTS/MTS에서 봇 관리 보유주를 직접 전량 매도해 잔고가 0이면 bot_managed_qty·trailing_state
      를 즉시 정리하고 [수동청산동기화] 로그를 남긴다(재매도 주문 없음).
-  19) 리스크 기반 매수금액: 거래당 허용 손실(계좌 시드의 0.8%) ÷ (손절폭 2.5% + 비용 0.23%)로 산출한 한도와
+  19) 리스크 기반 매수금액: 거래당 허용 손실(계좌 시드의 0.8%) ÷ (손절폭 2.5% + 비용 0.22%)로 산출한 한도와
      기존 종목당 한도 중 작은 값을 쓰고, 산출 예산으로 2주가 안 되는 고가주는 스킵한다(절반익절 불가 방지).
   20) 트레일링 청산 기준을 실제 원화 가격(trailing_stop_price)으로 저장 → KRX 호가 단위 내림 + max(이전,신규).
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
@@ -81,7 +81,7 @@ ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
 MAX_BUDGET_PER_STOCK = 350_000   # 종목당 매수 금액 (원) - 수익성·안정성 균형 (손절 -2.5% 시 약 8,750원)
 # 리스크 기반 매수금액(최종본 지시서 3-4/4-1): 계좌 시드의 0.8%를 거래당 허용 손실로 두고,
-# (손절폭 2.5% + 비용 0.23%)로 나눈 금액을 상한으로 쓴다. 120만 × 0.8% = 9,600원 → 9,600 ÷ 2.73% ≈ 351,648원
+# (손절폭 2.5% + 비용 0.22%)로 나눈 금액을 상한으로 쓴다. 120만 × 0.8% = 9,600원 → 9,600 ÷ 2.72% ≈ 352,941원
 # 이므로 기존 35만원 한도가 그대로 적용된다(정상 종목이 과도하게 막히지 않음).
 NH_SEED_KRW = int(os.getenv("NH_SEED_KRW", "1200000") or 1_200_000)   # 실계좌 운용 시드(원)
 RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.8") or 0.8)  # 거래당 허용 손실(% of 시드)
@@ -105,11 +105,12 @@ FINAL_TAKE_PROFIT_PCT = 15.0     # 최종 목표 익절 기준 (%)
 TRAILING_DROP_PCT = 1.5          # 트레일링 활성화 후 고점 대비 하락 시 매도 (% · +3~5% 구간)
 TRAILING_DROP_WIDE_PCT = 2.5     # +6% 이상 강한 주도주 트레일링 여유폭 (%)
 STOP_LOSS_PCT = -2.5             # 손절 기준 (%)
-# 지시서 3-2: 실질 손익 = 평가손익 - 증권거래세(매도 0.20%) - 왕복 수수료(0.03%)
+# 지시서 3-2: 실질 손익 = 평가손익 - 증권거래세(매도 0.20%) - 왕복 수수료(0.02% = 편도 0.01% × 2)
 NH_FEE_RATE_PER_SIDE = 0.0001              # 편도 수수료 0.01% → 왕복 0.02%
 KRX_SELL_TAX_RATE = 0.0020                 # 증권거래세 0.20% (매도 금액 기준)
 SECURITIES_TRANSACTION_TAX_RATE = KRX_SELL_TAX_RATE   # (별칭·하위호환)
 NH_ROUND_TRIP_FEE_RATE = NH_FEE_RATE_PER_SIDE * 2
+# 매도세 0.20% + 왕복 수수료 0.02% = 0.22% (편도 0.01% × 2 + 0.20%)
 NH_COST_PCT = (KRX_SELL_TAX_RATE + NH_ROUND_TRIP_FEE_RATE) * 100.0  # 0.22%
 
 # 스캐너 필터 (잡주/고점 추격 방지)
@@ -354,7 +355,7 @@ def risk_based_budget(price: float) -> int:
 
     기존 종목당 한도와 비교해 작은 쪽을 쓴다(이중 축소 방지: 둘 중 하나만 적용).
     """
-    loss_pct = abs(float(STOP_LOSS_PCT)) + NH_COST_PCT   # 2.5 + 0.23 = 2.73%
+    loss_pct = abs(float(STOP_LOSS_PCT)) + NH_COST_PCT   # 2.5 + 0.22 = 2.72%
     if loss_pct <= 0:
         return int(MAX_BUDGET_PER_STOCK)
     risk_amount = float(NH_SEED_KRW) * (RISK_PER_TRADE_PCT / 100.0)
@@ -497,7 +498,14 @@ def reconcile_buy_before_sell(code: str) -> bool:
             fill_px = q.get("fill_price") if is_valid_price(q.get("fill_price")) else float(info.get("price_ref", 0) or 0)
             record_fill(code, "buy", int(filled_now), float(fill_px), source="매도전 매수미체결 대사")
     else:
-        print(f"[매수대사] {code} 계좌 미체결은 없지만 주문체결 조회 불가 → pending만 정리(체결 수량은 잔고 대사 필요)")
+        # 미체결 목록에서 사라졌어도 주문체결 조회가 실패하면 체결량을 모른다.
+        # 잔고 변화로 종료를 확정할 때만 추적을 정리하고, 모르면 보류해 재시도한다(큐 지적 1).
+        ok, applied_bal = reconcile_closed_order_with_balance(code, info)
+        if not ok:
+            print(f"[매도보류] {code} 매수 미체결이 목록에 없지만 체결량 확인 불가 "
+                  f"(주문체결 조회 실패·잔고 기준 없음) → 추적 보존, 다음 순회 재대사")
+            return False
+        print(f"[매수대사] {code} 계좌 미체결 없음 + 주문체결 조회 실패 → 잔고 대사로 종료 확인(추가 체결 {applied_bal}주)")
     pending_orders.pop(code, None)
     save_state(today_str_now())
     print(f"[매수대사] {code} 계좌에 매수 미체결 없음 확인 → 체결분 반영 후 추적 정리, 매도 진행")
@@ -552,7 +560,8 @@ def restore_pending_orders(saved_pending: dict):
             "status": status,
             "intent_id": str(info.get("intent_id", "") or ""),
             "error": info.get("error", ""),
-            "is_stop_loss": bool(info.get("is_stop_loss", False)),
+            "is_stop_loss": bool(info.get("is_stop_loss", False))
+                            or (info.get("side") == "sell" and "손절" in str(info.get("reason", ""))),
             "stop_loss_counted": bool(info.get("stop_loss_counted", False)),
         }
         restored += 1
@@ -594,7 +603,12 @@ def fetch_unfilled_rows():
 
 
 def sync_unfilled_orders_from_account() -> int:
-    """재시작 직후 계좌 미체결 주문을 pending_orders에 반영 (한도 초과 방지)"""
+    """재시작 직후 계좌 미체결 주문을 pending_orders에 반영 (한도 초과 방지)
+
+    거래소에서 복원한 주문이라도 기존 상태 파일에 있던 메타데이터(is_stop_loss·reason·intent_id·
+    before_qty·avg_price)는 덮어쓰지 않고 보존한다. 복원된 손절 주문이 손절 한도 집계에서
+    빠지지 않게 하기 위함이다(큐 지적 2).
+    """
     rows = fetch_unfilled_rows()
     if rows is None:
         return 0
@@ -603,7 +617,7 @@ def sync_unfilled_orders_from_account() -> int:
         if not isinstance(row, dict):
             continue
         code = str(row.get("iem_cd", "") or "").strip()
-        if not code or code in pending_orders:
+        if not code:
             continue
         sby_nm = str(row.get("sby_dit_cd_nm", "") or "")
         if "매수" in sby_nm:
@@ -611,6 +625,10 @@ def sync_unfilled_orders_from_account() -> int:
         elif "매도" in sby_nm:
             side = "sell"
         else:
+            continue
+        existing = pending_orders.get(code)
+        if isinstance(existing, dict) and str(existing.get("side") or side) != side:
+            print(f"[미체결동기화] {code} 기존 {existing.get('side')} 추적을 {side} 미체결로 덮어쓰지 않음")
             continue
         try:
             ord_qty = int(float(row.get("orr_qty") or 0))
@@ -622,21 +640,28 @@ def sync_unfilled_orders_from_account() -> int:
             remain = max(0, ord_qty - cns_qty)
         if remain <= 0:
             continue
+        prev = existing if isinstance(existing, dict) else {}
+        reason = str(prev.get("reason") or "계좌 미체결 동기화")
+        is_stop_loss = bool(prev.get("is_stop_loss")) or (side == "sell" and "손절" in reason)
         pending_orders[code] = {
             "side": side,
             "qty": ord_qty or remain,
             "remaining_qty": remain,
             "filled_qty": cns_qty,
-            "ts": time.time(),
-            "order_no": str(row.get("itg_orr_no", "") or "").strip(),
-            "price_ref": float(row.get("orr_pr") or 0),
-            "avg_price": 0.0,
-            "before_qty": None,
-            "reason": "계좌 미체결 동기화",
+            "ts": float(prev.get("ts") or time.time()),
+            "order_no": str(row.get("itg_orr_no", "") or "").strip() or str(prev.get("order_no") or ""),
+            "price_ref": float(prev.get("price_ref") or row.get("orr_pr") or 0),
+            "avg_price": float(prev.get("avg_price") or 0),
+            "before_qty": prev.get("before_qty"),
+            "reason": reason,
             "status": ORDER_STATUS_ACCEPTED,
+            "intent_id": str(prev.get("intent_id") or ""),
+            "is_stop_loss": is_stop_loss,
+            "stop_loss_counted": bool(prev.get("stop_loss_counted", False)),
         }
         added += 1
-        print(f"[미체결동기화] {code} {side} {remain}주 미체결 주문 → 보유 한도 계산에 반영")
+        extra = " · 손절메타 보존" if is_stop_loss else ""
+        print(f"[미체결동기화] {code} {side} {remain}주 미체결 주문 → 보유 한도 계산에 반영{extra}")
     return added
 
 
@@ -713,6 +738,67 @@ def balance_based_fill(code: str, side: str, before_qty):
     return None
 
 
+def exchange_holding_qty(code: str):
+    """거래소 잔고의 해당 종목 수량(당일 미결제 포함 rsdl_qty). 조회 불가면 None(0과 구분)."""
+    if not account_access_allowed():
+        return None
+    try:
+        h = get_holdings()
+    except Exception as e:
+        print(f"[잔고대조오류] {code}: {type(e).__name__}: {e}")
+        return None
+    if not isinstance(h, dict):
+        return None
+    if code in h:
+        try:
+            return float(h[code].get("qty", 0))
+        except Exception:
+            return None
+    return 0.0
+
+
+def reconcile_closed_order_with_balance(code: str, info: dict) -> tuple:
+    """주문체결 조회가 실패할 때 '잔고 변화'로 체결 여부를 확정한다.
+
+    반환: (확정 여부, 이번에 새로 반영한 체결량). 확정 여부가 False면 호출부는 pending을 지우지 않는다.
+    이미 반영한 체결량(info["filled_qty"])을 빼고 '새로 확인된 체결'만 반영해 부분체결에서도
+    중복 집계하지 않는다(큐 지적 1: 체결량 확인 없이 pending 삭제 금지).
+    """
+    if not isinstance(info, dict):
+        return False, 0
+    before = info.get("before_qty")
+    if before is None:
+        return False, 0
+    now_q = exchange_holding_qty(code)
+    if now_q is None:
+        return False, 0
+    try:
+        delta = now_q - float(before)
+    except Exception:
+        return False, 0
+    if not is_finite_number(delta):
+        return False, 0
+    side = str(info.get("side") or "buy")
+    filled_total = delta if side == "buy" else -delta
+    try:
+        already = int(float(info.get("filled_qty", 0) or 0))
+    except Exception:
+        already = 0
+    new_fill = int(filled_total) - already
+    if new_fill <= 0:
+        if new_fill < 0:
+            print(f"[잔고대사-이상] {code} {side} 잔고 기준 체결 {int(filled_total)}주 < 이미 반영 {already}주 "
+                  f"→ 자동 반영하지 않음(수동 대사 필요)")
+        return True, 0
+    fill_px = float(info.get("price_ref", 0) or 0)
+    applied = record_fill(code, side, new_fill, fill_px,
+                          avg_price=float(info.get("avg_price", 0) or 0), source="잔고대사")
+    if applied > 0:
+        info["filled_qty"] = already + applied
+        print(f"[잔고대사] {code} {side} 주문체결 조회 불가 → 잔고 변화로 체결 {applied}주 확인·반영")
+    return True, applied
+
+
 def record_learning_outcome(code: str, outcome: int, reason: str = "") -> None:
     """최근 매매 승패(+1/-1)를 누적하고 학습 로그(logs/nh_learning_log.jsonl)에 기록한다."""
     recent_outcomes.append(1 if outcome > 0 else -1)
@@ -782,7 +868,7 @@ def record_fill(code: str, side: str, filled_qty, fill_price, avg_price: float =
     else:
         bot_managed_qty[code] = max(0, prev - filled_qty)
         if avg_price > 0 and fill_price > 0:
-            # 지시서 3-2: 증권거래세(0.20%) + 왕복 수수료(0.03%)를 반영한 실질 손익으로 집계
+            # 지시서 3-2: 증권거래세(0.20%) + 왕복 수수료(0.02%)를 반영한 실질 손익으로 집계
             pnl_info = compute_net_pnl(avg_price, fill_price, filled_qty)
             realized = float(pnl_info["net_pnl_krw"])
             print(f"[실질손익] {code} {filled_qty}주 | gross {pnl_info['gross_krw']:+,.0f}원 "
@@ -962,12 +1048,31 @@ def confirm_pending_order(code: str, before_qty=None, out: dict = None) -> dict:
                     for r in rows if isinstance(r, dict)
                 )
             if still_open is False:
-                pending_orders.pop(code, None)
-                print(f"[미체결정리] {code} {info.get('side')} {ordered_qty}주: 체결 미확인 + 계좌 미체결 목록에도 없음 "
-                      f"→ 추적만 종료(보유·손익 갱신 안 함)")
-                out["pending_qty"] = 0
-                save_state(today_str_now())
-                return out
+                # 미체결 목록에서 사라졌어도 체결량을 모른 채 추적을 지우지 않는다.
+                # 잔고 변화로 종료를 확정할 때만 정리하고, 모르면 재대사 유지/불확실 잠금(큐 지적 1).
+                ok, applied_bal = reconcile_closed_order_with_balance(code, info)
+                if ok:
+                    pending_orders.pop(code, None)
+                    print(f"[미체결정리] {code} {info.get('side')} {ordered_qty}주: 체결 미확인 + 계좌 미체결 목록에도 없음 "
+                          f"→ 잔고 대사로 종료 확인(추가 체결 {applied_bal}주)")
+                    out["filled_qty"] = applied_bal
+                    out["fill_price"] = float(info.get("price_ref", 0) or 0)
+                    out["pending_qty"] = 0
+                    save_state(today_str_now())
+                    return out
+                age = time.time() - float(info.get("ts", 0) or 0)
+                if age > PENDING_STALE_SEC * 2:
+                    info["status"] = ORDER_STATUS_UNCERTAIN
+                    info["error"] = "체결량 확인 불가(주문체결 조회 실패·잔고 대사 기준 없음)"
+                    info["uncertain_ts"] = time.time()
+                    save_state(today_str_now())
+                    print(f"⚠️ [수동대사필요] {code} {info.get('side')} {ordered_qty}주: 오래 반복해도 체결량을 확정할 수 없음 "
+                          f"→ 추적을 지우지 않고 불확실 잠금 유지(거래소 주문내역 대사 필요)")
+                else:
+                    print(f"[미체결보류] {code} {info.get('side')} {ordered_qty}주: 계좌 목록에는 없지만 체결량 미확인 "
+                          f"→ 추적을 지우지 않고 다음 순회에서 재대사")
+                    out["pending_qty"] = int(float(info.get("remaining_qty", 0) or 0))
+                    return out
         if status in LOCKED_STATUSES:
             print(f"[불확실주문-잠금유지] {code} {info.get('side')} {ordered_qty}주: 접수 여부 미확인 "
                   f"(status={status}) → 재주문·한도 해제 금지, 계좌 대사로 확인될 때까지 유지")
@@ -1367,6 +1472,8 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
 
     # ---------- ① 주문 의도 선기록 + 즉시 저장 (API 호출 직전) ----------
     # 여기서 저장이 실패하면 StateSaveError가 전파되어 주문은 전송되지 않는다(fail-closed).
+    if side == "buy" and before_qty is None:
+        before_qty = exchange_holding_qty(code)   # 체결량 대사 기준 잔고(조회 불가면 None)
     if side == "sell" and has_live_buy_pending(code):
         # 매도가 매수 pending 자리를 덮어쓰면 나중에 체결된 매수가 손절·트레일링 없이 방치된다
         # → 계좌 미체결 조회로 매수 주문 종료를 확인한 뒤에만 진행한다.
@@ -1499,6 +1606,18 @@ def note_quote_success() -> None:
     """정상 시세를 받으면 연속 실패 카운터를 초기화한다."""
     global consecutive_price_failures
     consecutive_price_failures = 0
+
+
+def quote_failure_should_stop(code: str, why: str = "") -> bool:
+    """시세 실패를 기록하고, 연속 실패가 한도에 닿았으면 True(남은 후보 순회 즉시 중단).
+
+    실패 한도에 닿았는데도 다음 후보로 계속 넘어가면 쓸 수 없는 시세로 후보를 계속 훑기만 한다.
+    네트워크·API 장애 상황에서는 스캔 자체를 멈추는 편이 안전하다(큐 지적 3).
+    """
+    if note_quote_failure(code, why) >= MAX_QUOTE_FAILURES:
+        print(f"[매수중단] 시세 조회 연속 {consecutive_price_failures}회 실패 → 남은 후보 순회 즉시 중단")
+        return True
+    return False
 
 
 def _resolve_trail_floor(st: dict) -> float:
@@ -1871,7 +1990,7 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
     매수 주문을 넣은 직후마다 '보유 + 미체결 매수 예약'을 다시 계산해 MAX_HOLDINGS를 넘지 않는다.
     """
     global daily_buys
-    if consecutive_price_failures >= 3:
+    if consecutive_price_failures >= MAX_QUOTE_FAILURES:
         print(f"[매수중단] 시세 조회 연속 {consecutive_price_failures}회 실패 상태 → 신규 매수 스킵")
         return 0
     if not (
@@ -1905,11 +2024,13 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
         t0 = time.monotonic()
         cur, high, low_p, open_p, acml_vol = get_nh_quote_full(code)
         if time.monotonic() - t0 > MAX_DATA_DELAY_SEC:
-            note_quote_failure(code, "시세 응답 지연")
+            if quote_failure_should_stop(code, "시세 응답 지연"):
+                break
             continue
         if not (is_valid_price(cur) and is_valid_price(high)) or cur > high:
             # 시세가 NaN·0이거나 고가가 현재가보다 낮은 비정상 응답으로는 진입 판단을 하지 않는다
-            note_quote_failure(code, f"시세 비정상(cur={cur!r}, high={high!r})")
+            if quote_failure_should_stop(code, f"시세 비정상(cur={cur!r}, high={high!r})"):
+                break
             continue
         note_quote_success()   # 보유 0개여도 스캔 루프에서 실패 카운터가 초기화/누적된다
         track = c.get("track", "leader")
@@ -1956,7 +2077,8 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
                   f"< {MIN_SHARES_PER_TRADE}주 → 스킵(절반 익절 불가·고가주)")
             continue
         print(f"⚡ [스캔포착] {c['name']}({code}) {tag_desc} -> {qty}주 매수")
-        res = place_order("buy", code, qty, price=cur, reason=reason_tag, ref_price=cur)
+        res = place_order("buy", code, qty, price=cur, reason=reason_tag, ref_price=cur,
+                          before_qty=int((all_holdings.get(code) or {}).get("qty", 0) or 0))
         if res["accepted"] or res.get("uncertain"):
             daily_buys += 1
             bought += 1
