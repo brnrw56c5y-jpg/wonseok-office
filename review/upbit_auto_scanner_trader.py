@@ -80,7 +80,12 @@ FINAL_TAKE_PROFIT_PCT = 15.0# 최종 목표 익절 (%)
 TRAILING_DROP_PCT = 1.5     # 1차 익절 후 고점 대비 하락 매도 (% · +3~5% 구간)
 TRAILING_DROP_WIDE_PCT = 2.5# +6% 이상 급등 코인 트레일링 여유폭 (%)
 STOP_LOSS_PCT = -2.5        # 손절률 (%)
-RSI_BUY_THRESHOLD = 42.0    # 15분봉 Wilder RSI 매수 기준
+MIN_24H_CHANGE_PCT = 2.0    # 24시간 등락률 하한 (%) — 상승 중인 주도 코인만
+MAX_24H_CHANGE_PCT = 10.0   # 24시간 등락률 상한 (%) — 과열 급등 추격 금지
+RSI_PULLBACK_MAX = 62.0     # 눌림 진입 시 15분봉 RSI 상한 (과열 구간 제외)
+PULLBACK_MIN_PCT = -3.5     # 15분봉 최근 2시간 고점 대비 최소 눌림 (%)
+PULLBACK_MAX_PCT = -0.8     # 15분봉 최근 2시간 고점 대비 최대 눌림 (%)
+RSI_BUY_THRESHOLD = 42.0    # (레거시 참조용 유지)
 TOP_N_VOLUME = 25           # 거래대금 상위 25개 감시 (유의종목·100억 미만 잡코인 제외)
 MIN_24H_TRADING_VALUE_KRW = 10_000_000_000  # 24시간 최소 거래대금 100억원 이상
 STABLECOINS = {"KRW-USDT", "KRW-USDC"}  # 단타 제외 스테이블코인
@@ -1058,6 +1063,7 @@ def get_top_krw_tickers(top_n: int = 10) -> list[str]:
         all_tickers = [
             d for d in all_tickers
             if float(d.get("acc_trade_price_24h", 0) or 0) >= MIN_24H_TRADING_VALUE_KRW
+            and MIN_24H_CHANGE_PCT <= float(d.get("signed_change_rate", 0) or 0) * 100.0 <= MAX_24H_CHANGE_PCT
         ]
         all_tickers.sort(key=lambda x: x.get("acc_trade_price_24h", 0), reverse=True)
         return [d["market"] for d in all_tickers[:top_n]]
@@ -1621,16 +1627,21 @@ def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
         return False, 0.0
 
 
-def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
-    """하락 추세(1시간봉 20EMA 아래)에서는 RSI 40 이하→상승 전환 + 직전 15분봉 고가 회복 시만 진입."""
-    if len(df_15m) < 27:
-        return False
-    rsi_prev = calc_wilder_rsi(df_15m["close"].iloc[:-2], 14)
-    if not (rsi_prev <= 40.0 and rsi_now > rsi_prev):
-        return False
-    prev_high = float(df_15m["high"].iloc[-2])
+def is_uptrend_pullback_ready(df_15m, rsi_now: float) -> tuple[bool, float]:
+    """상승 주도 코인의 건강한 눌림 반등 확인: 2시간 고점 대비 -0.8%~-3.5% 눌림 + 직전 15분봉 대비 하락 멈춤 + RSI 62 이하."""
+    if len(df_15m) < 10 or rsi_now > RSI_PULLBACK_MAX:
+        return False, 0.0
+    recent_high = float(df_15m["high"].iloc[-8:].max())
     cur_price = float(df_15m["close"].iloc[-1])
-    return prev_high > 0 and cur_price >= prev_high
+    prev_close = float(df_15m["close"].iloc[-2])
+    if recent_high <= 0 or cur_price <= 0:
+        return False, 0.0
+    pullback_pct = ((cur_price - recent_high) / recent_high) * 100.0
+    if not (PULLBACK_MIN_PCT <= pullback_pct <= PULLBACK_MAX_PCT):
+        return False, pullback_pct
+    if cur_price < prev_close:
+        return False, pullback_pct
+    return True, pullback_pct
 
 
 def get_orderbook_spread_pct(ticker: str) -> float | None:
@@ -1708,24 +1719,19 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         if spread is None or spread > spread_limit:
             continue
         rsi = calc_wilder_rsi(df["close"].iloc[:-1], 14)
-        if rsi > RSI_BUY_THRESHOLD:
-            continue
         uptrend_1h, vol_scale = analyze_1h_regime(ticker)
-        if vol_scale <= 0.0:
+        if not uptrend_1h or vol_scale <= 0.0:
             continue
-        if uptrend_1h:
-            order_budget = BUDGET_PER_COIN
-        else:
-            if not is_downtrend_bounce_ready(df, rsi):
-                continue
-            order_budget = int(BUDGET_PER_COIN * 0.5)
-        order_budget = max(MIN_UPBIT_ORDER_KRW, int(order_budget * vol_scale))
+        pullback_ok, pullback_pct = is_uptrend_pullback_ready(df, rsi)
+        if not pullback_ok:
+            continue
+        order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * vol_scale))
         if krw_cash < order_budget:
             continue
-        print(f"⚡ [{datetime.now().strftime('%H:%M:%S')}] [스캔포착] {ticker} 15분 RSI {rsi:.1f} "
-              f"({'상승추세' if uptrend_1h else '하락반등·비중50%'}, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
+        print(f"⚡ [{datetime.now().strftime('%H:%M:%S')}] [주도코인눌림] {ticker} 고점대비 {pullback_pct:.2f}% "
+              f"RSI {rsi:.1f} (1h 20EMA↑, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
         est_price = float(df["close"].iloc[-1])
-        res = execute_buy(ticker, order_budget, reason=f"RSI {rsi:.1f}", est_price=est_price)
+        res = execute_buy(ticker, order_budget, reason=f"주도눌림 {pullback_pct:.2f}%", est_price=est_price)
         if res["accepted"]:
             # daily_buys는 execute_buy가 주문 접수 시 count_daily_buy_once로 정확히 1회 집계한다
             bought += 1
