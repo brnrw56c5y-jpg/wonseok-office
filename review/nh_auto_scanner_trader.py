@@ -68,6 +68,24 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
   27) 잔고 대사 수량 상한(주문 qty)을 알 수 없으면 잔고 변화를 반영하지 않는다(fail-closed).
   28) 같은 종목에 활성 pending_orders가 있으면 신규 주문을 차단하고 기존 추적을 덮어쓰지 않는다.
   29) 추세·거래량·잔고·시세 조회 오류는 매수 보류/경고·실패 집계로 처리한다(fail-closed).
+- 25만 원 × 최대 4종목 자금관리(2026-12-01 1순위·사용자 선택):
+  30) 종목당 한도 `MAX_BUDGET_PER_STOCK=250,000` · 동시 보유 `MAX_HOLDINGS=4` · 거래당 허용손실 0.6%.
+     리스크 산식은 (손절 2.5% + 비용 0.22% + 예상슬리피지 0.18%) = 2.90% → 120만×0.6%÷2.9% ≈ 248,275원.
+     즉 25만 원 × 4종목 = 100만 원으로 시드 120만 원(예비현금 20만 원)과 정렬된다.
+  31) 동시위험 한도: 보유 + 미체결 매수 예약의 총예상손실이 시드의 2.5%(30,000원)를 넘으면 신규 매수를 막는다(`[동시위험한도]`).
+- 오버나이트 3중 선별·익일 갭 손절(2026-12-01 2순위):
+  32) `select_swing_overnight_codes`는 세후 손실 종목을 무조건 정리하고(기존 규칙 유지), 수익 종목은
+     4조건 중 3개 이상 충족해야 유지한다. ①세후 +0.5% 이상 ②당일 고점 대비 -1.0% 이내
+     ③당일 등락률 +10% 이하 ④코스피·코스닥 모두 -0.8% 초과(약세장 아님). 데이터가 없는 조건은 미충족으로 본다.
+  33) 익일 시초가 갭 하락 손절: 전일부터 보유한 종목이 09:00~09:15에 -2.5% 이하면 `[익일갭손절]`로 즉시 전량 매도하고,
+     09:05~09:10에 -1.5~-2.5%이면서 당일 시초가 아래 음봉이 계속되면(반등 미확인) `[익일갭조기정리]`로 정리한다.
+     보유 종목 물타기·추가매수는 여전히 금지(봇 관리 종목은 신규 매수 후보에서 제외).
+- 트랙 A·B 성과 분리(2026-12-01 3순위):
+  34) `recent_outcomes_a`(주도주 눌림) / `recent_outcomes_b`(하락 반등)로 승패를 따로 쌓고(전체 `recent_outcomes`는 호환 유지),
+     `get_adaptive_scale(track)`이 트랙별 2연패·승률 40% 미만만 보고 50% 방어를 적용한다(A 연패가 B 비중을 깎지 않음).
+  35) `trailing_state[code]["track"]`(A/B)·`entry_day`·`entered_at`·`name`을 기록하고, 전량 청산 시
+     `[청산요약] {code} {name} [Track=A] 진입 … → 청산 … | 보유 …분 | 사유=… | 순손익 …원 (…%)` 1줄과
+     logs/nh_exit_log.jsonl 1행을 남긴다.
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
@@ -99,15 +117,29 @@ USE_MOCK = os.getenv("USE_MOCK", "true").strip().lower() not in ("false", "0", "
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
-MAX_BUDGET_PER_STOCK = 350_000   # 종목당 매수 금액 (원) - 수익성·안정성 균형 (손절 -2.5% 시 약 8,750원)
-# 리스크 기반 매수금액(최종본 지시서 3-4/4-1): 계좌 시드의 0.8%를 거래당 허용 손실로 두고,
-# (손절폭 2.5% + 비용 0.22%)로 나눈 금액을 상한으로 쓴다. 120만 × 0.8% = 9,600원 → 9,600 ÷ 2.72% ≈ 352,941원
-# 이므로 기존 35만원 한도가 그대로 적용된다(정상 종목이 과도하게 막히지 않음).
+MAX_BUDGET_PER_STOCK = 250_000   # 종목당 매수 금액 (원) — '25만 원 × 최대 4종목 = 총 100만 원'(1순위 확정)
+# 리스크 기반 매수금액(최종본 지시서 3-4/4-1 → 2026-12-01 1순위 개정): 계좌 시드의 0.6%를 거래당 허용 손실로 두고,
+# (손절폭 2.5% + 비용 0.22% + 예상슬리피지 0.18% = 2.90%)로 나눈 금액을 상한으로 쓴다.
+# 120만 × 0.6% = 7,200원 → 7,200 ÷ 2.90% ≈ 248,275원 → 25만 원 × 4종목 = 100만 원(시드 120만 중 예비현금 20만)과 정렬.
 NH_SEED_KRW = int(os.getenv("NH_SEED_KRW", "1200000") or 1_200_000)   # 실계좌 운용 시드(원)
-RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.8") or 0.8)  # 거래당 허용 손실(% of 시드)
+RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.6") or 0.6)  # 거래당 허용 손실(% of 시드)
+EXPECTED_SLIPPAGE_PCT = 0.18      # 리스크 산식에 넣는 예상 슬리피지(%p) — 시장가 손절 체결 여유
+MAX_TOTAL_RISK_PCT = 2.5          # 동시 포지션(보유+미체결 매수) 총예상손실 한도(% of 시드) = 30,000원
 MIN_SHARES_PER_TRADE = 2          # 산출 예산으로 2주 미만이면 절반 익절이 불가해 스킵
-MAX_HOLDINGS = 5                 # 동시 최대 보유 종목 수 — '수동 장기 보유주(ignored_codes) 제외 순수 봇 단타 관리 종목' 기준
+MAX_HOLDINGS = 4                 # 동시 최대 보유 종목 수 — '수동 장기 보유주(ignored_codes) 제외 순수 봇 단타 관리 종목' 기준(1순위: 5→4)
 MAX_SWING_OVERNIGHT = 2          # 장 마감(15:14~15:18)에 오버나잇 스윙으로 유지하는 최대 종목 수(나머지는 정리)
+# 오버나이트 3중 선별(2026-12-01 2순위): 아래 4개 조건 중 3개 이상 충족해야 오버나잇 유지(세후 손실 종목은 무조건 정리)
+SWING_NET_MIN_PCT = 0.5          # 조건1: 세후 순수익률 +0.5% 이상
+SWING_HIGH_GAP_MAX_PCT = -1.0    # 조건2: 현재가가 당일 고점 대비 이 값(%) 이내 — 고점 밀림 종목 제외
+SWING_DAY_CHANGE_MAX_PCT = 10.0  # 조건3: 당일 등락률 +10% 이하 — 과열 급등주 익일 갭락 회피
+SWING_INDEX_WEAK_PCT = -0.8      # 조건4: 코스피·코스닥 중 -0.8% 이하 약세가 없어야 함(시장 약세장 오버나이트 회피)
+SWING_MIN_CONDITIONS = 3         # 위 4조건 중 최소 충족 개수
+SWING_DAY_CHANGE_CACHE_SEC = 60  # 당일 등락률 캐시(초) — 15:14~15:18 매 순회 반복 조회 방지
+SWING_INDEX_CACHE_SEC = 60       # 지수 등락률 캐시(초)
+# 익일 시초가 갭 하락 전용 손절(2순위)
+OPENING_GAP_WINDOW = (900, 915)      # 시초 갭 하락 손절 창(09:00~09:15) — 이 창에서 -2.5% 이하면 즉시 전량
+OPENING_EARLY_WINDOW = (905, 910)    # 조기 정리 창(09:05~09:10) — -1.5~-2.5% & 시초가 아래 음봉 지속이면 정리
+OPENING_EARLY_PNL_PCT = -1.5         # 조기 정리 하한(%) — 이보다 더 빠지면 위 -2.5% 손절 규칙이 처리
 MAX_DAILY_BUYS = 10              # 하루 최대 신규 매수 횟수 (익절 후 회전 포함, 손절2회/-5만원 시 중단)
 MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 매수 자동 중단
 # 일일 손실 한도 검토(2026-12-01 지시서 3-3): -50,000원은 종목당 35만원·손절 -2.5%(약 8,750원) 기준
@@ -195,6 +227,8 @@ trailing_state = {}      # {code: {"half_sold": bool, "trailing_active": bool, "
 bot_managed_qty = {}     # {code: int} 봇이 직접 매수한(=실제 체결된) 수량만 관리
 pending_orders = {}      # {code: {"side","qty","remaining_qty","filled_qty","ts","order_no","price_ref","avg_price","before_qty","reason"}}
 parked_buy_orders = {}   # {code: info} 매도(손절·청산)를 막지 않으려고 pending 자리에서 옮겨 보존한 '매수' 추적(부이 #310)
+unresolved_side_orders = {}   # {code: info} side가 빈 값/미분류라 매수·매도를 단정할 수 없는 보존 추적(부이 #337-5)
+#  — 자동으로 버리지 않고 슬롯 점유·동일 종목 재매수 차단을 유지하며 사람이 거래소 주문내역을 확인한다.
 last_order_ts = {}       # {code: float} 중복 주문 쿨다운용 마지막 주문 시각
 dry_run_positions = {}   # {code: {"qty": int, "avg_price": float}} DRY_RUN 모의 보유
 dry_run_cash = float(DRY_RUN_START_CASH)  # DRY_RUN 모의 예수금
@@ -206,7 +240,12 @@ daily_realized_pnl_krw = 0.0
 daily_manual_realized_pnl_krw = 0.0   # 수동 이관 종목 실현 손익(일일 손실 한도 판정에서 분리)
 manual_carry_codes = set()             # 봇이 사지 않은 기존 보유주(수동 이관) 코드 — 상태·로그에 구분 기록
 summary_sent_today = False
-recent_outcomes = []  # 최근 매매 결과 (+1: 익절, -1: 손절, 최대 10건) -> 자동 적응용
+recent_outcomes = []  # 최근 매매 결과 (+1: 익절, -1: 손절, 최대 10건) -> 자동 적응용(전체 기록·호환 유지)
+recent_outcomes_a = []  # 트랙 A(주도주 눌림) 전용 승패 기록(3순위)
+recent_outcomes_b = []  # 트랙 B(하락 반등) 전용 승패 기록(3순위)
+TRACK_A = "A"           # 주도주 눌림(leader)
+TRACK_B = "B"           # 하락 반등(rebound)
+TRACK_LABEL = {TRACK_A: "주도주눌림", TRACK_B: "하락반등"}
 ignored_codes = set()    # 기존 장기 보유 종목 보호 목록
 
 NAVER_EMAIL = os.getenv("NAVER_EMAIL", "")
@@ -255,12 +294,15 @@ def save_state(last_day_str: str):
         "manual_carry_codes": sorted(manual_carry_codes),
         "summary_sent_today": summary_sent_today,
         "recent_outcomes": recent_outcomes[-10:],
+        "recent_outcomes_a": recent_outcomes_a[-10:],
+        "recent_outcomes_b": recent_outcomes_b[-10:],
         "ignored_codes": sorted(ignored_codes),
         "bot_managed_qty": bot_managed_qty,
         "trailing_state": trailing_state,
         "daily_trades": daily_trades,
         "pending_orders": pending_orders,
         "parked_buy_orders": parked_buy_orders,
+        "unresolved_side_orders": unresolved_side_orders,
         "last_order_ts": last_order_ts,
         "dry_run_positions": dry_run_positions,
         "dry_run_cash": dry_run_cash,
@@ -642,15 +684,61 @@ def to_amount(x, default: int = 0) -> int:
 
 
 def risk_based_budget(price: float) -> int:
-    """리스크 기반 매수금액(지시서 3-4/4-1): 시드×허용손실% ÷ (손절폭+비용%).
+    """리스크 기반 매수금액(지시서 3-4/4-1 → 2026-12-01 1순위 개정).
 
+    시드×허용손실%(0.6%) ÷ (손절 2.5% + 비용 0.22% + 예상슬리피지 0.18% = 2.90%).
+    120만×0.6%=7,200원 ÷ 2.9% ≈ 248,275원으로, 종목당 한도 25만 원 × 4종목 = 100만 원과 정렬된다.
     기존 종목당 한도와 비교해 작은 쪽을 쓴다(이중 축소 방지: 둘 중 하나만 적용).
     """
-    loss_pct = abs(float(STOP_LOSS_PCT)) + NH_COST_PCT   # 2.5 + 0.22 = 2.72%
+    loss_pct = abs(float(STOP_LOSS_PCT)) + NH_COST_PCT + float(EXPECTED_SLIPPAGE_PCT)   # 2.5 + 0.22 + 0.18 = 2.90%
     if loss_pct <= 0:
         return int(MAX_BUDGET_PER_STOCK)
     risk_amount = float(NH_SEED_KRW) * (RISK_PER_TRADE_PCT / 100.0)
     return int(risk_amount / (loss_pct / 100.0))
+
+
+def risk_per_position_pct() -> float:
+    """포지션 1개의 총예상손실률(%) = 손절 2.5% + 비용 0.22% + 예상슬리피지 0.18% = 2.90%."""
+    return abs(float(STOP_LOSS_PCT)) + NH_COST_PCT + float(EXPECTED_SLIPPAGE_PCT)
+
+
+def total_risk_limit_krw() -> float:
+    """동시 포지션 총예상손실 한도(원) = 시드 × 2.5% = 30,000원(1순위)."""
+    return float(NH_SEED_KRW) * (float(MAX_TOTAL_RISK_PCT) / 100.0)
+
+
+def concurrent_risk_krw(managed_holdings: dict, include_pending: bool = True) -> float:
+    """보유 + 미체결 매수 예약의 총예상손실(원)을 계산한다(1순위·동시위험한도).
+
+    - 보유: 수량 × 평단가(평단 미상이면 0으로 보고 위험을 부풀리지 않는다)
+    - 미체결 매수: 잔여수량(없으면 수량) × 주문 기준가(price_ref)
+    위험률은 risk_per_position_pct()(2.90%)를 곱해 원화로 환산한다.
+    """
+    pct = risk_per_position_pct() / 100.0
+    total = 0.0
+    for _code, pos in (managed_holdings or {}).items():
+        try:
+            qty = int(pos.get("qty", 0) or 0)
+            avg = float(pos.get("avg_price") or 0)
+        except Exception:
+            continue
+        if qty <= 0 or not is_valid_price(avg):
+            continue
+        total += qty * avg * pct
+    if include_pending:
+        for _code, info in (pending_orders or {}).items():
+            if not isinstance(info, dict) or normalize_order_side(info.get("side")) != "buy":
+                continue
+            try:
+                rem = info.get("remaining_qty")
+                qty = int(float(rem if rem is not None else info.get("qty", 0) or 0))
+                ref = float(info.get("price_ref") or info.get("order_price") or 0)
+            except Exception:
+                continue
+            if qty <= 0 or not is_valid_price(ref):
+                continue
+            total += qty * ref * pct
+    return total
 
 
 def is_response_ok(res: dict, data_key: str = "Output_0") -> tuple[bool, str]:
@@ -822,15 +910,94 @@ def guard_pending_overwrite(code: str, side: str, intent_id: str) -> bool:
                   f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
                   f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) → 중복 매도 주문을 보내지 않음")
             return False
-        # 부이 #324: side가 bid/빈 값/알 수 없는 값이면 '매도'로 단정하지 않는다 → 매도 차단 대상 아님
+        # 3순위·1순위: side가 bid/빈 값/알 수 없는 값이면 '매도'로 단정하지 않는다 → 매도 차단 대상 아님
+        #  부이 #337-5: 단, 기존 추적을 그냥 덮어쓰면 그 주문의 체결 추적이 사라진다 → 방향 미분류 보존 목록으로 옮긴다.
         print(f"[매도진행-방향미분류] {code} 기존 주문의 side={info.get('side')!r}를 매도로 단정하지 않음 "
-              f"(order_no={info.get('order_no') or '미확인'}, 잔량={info.get('remaining_qty')}) → 매도 진행·기존 추적은 수동 대사")
+              f"(order_no={info.get('order_no') or '미확인'}, 잔량={info.get('remaining_qty')}) → 매도 진행·기존 추적은 보존")
+        if not park_unresolved_side_pending(code, info):
+            print(f"[방향미분류보존-실패] {code} 기존 추적을 옮기지 못했습니다 — 수동 대사 필요(추가 확인)")
         return True
     print(f"[주문차단-덮어쓰기방지] {code} 이미 활성 {info.get('side')} 주문 추적이 있습니다"
           f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
           f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) "
           f"→ 신규 {side} 주문을 보내지 않고 기존 추적을 보존")
     return False
+
+
+def park_unresolved_side_pending(code: str, info=None) -> bool:
+    """side가 빈 값/알 수 없는 값인 기존 추적을 버리지 않고 보존 목록으로 옮긴다(부이 #337-5).
+
+    매도가 pending 자리를 차지하면서 미분류 추적을 덮어쓰면 그 주문의 체결 추적이 사라진다.
+    매수·매도를 단정할 수 없으므로 parked_buy_orders(매수 전용)가 아닌 unresolved_side_orders에 넣고,
+    슬롯 점유·동일 종목 재매수 차단만 유지한다(자동 체결 반영은 하지 않는다).
+    """
+    if info is None:
+        info = pending_orders.get(code)
+    if not isinstance(info, dict):
+        return False
+    rec = dict(info)
+    rec["preserved_ts"] = time.time()
+    rec["preserved_reason"] = "side 미분류(빈 값) — 매도로 인한 자리 이동"
+    unresolved_side_orders[code] = rec
+    pending_orders.pop(code, None)
+    print(f"⚠️ [방향미분류보존] {code} side={info.get('side')!r} 추적을 버리지 않고 보존 목록으로 이동"
+          f"(order_no={info.get('order_no') or '미확인'}, 잔량={info.get('remaining_qty')}, "
+          f"status={info.get('status')}) → 슬롯 점유·재매수 차단 유지·거래소 주문내역 수동 확인 필요")
+    return True
+
+
+def parked_release_allowed(info: dict, rows, still_open, balance_ok: bool) -> tuple[bool, str]:
+    """보존 매수 추적을 자동으로 해제해도 되는지 판정한다(부이 #337-1·키링 #336-2).
+
+    자동 해제(추적 삭제)는 아래가 '모두' 확인될 때만 허용한다:
+      ① 잔고 대사 성공(balance_ok) ② 주문번호 확인 ③ 거래소 미체결 목록에 없음(rows 조회 성공·still_open 아님)
+    하나라도 확정되지 않으면 해제하지 않는다(fail-closed) — 2시간이 지났다는 이유만으로 지우지 않는다.
+    """
+    if rows is None:
+        return False, "거래소 미체결 목록 조회 실패"
+    if still_open:
+        return False, "같은 종목의 활성 매수가 거래소 미체결 목록에 있음"
+    if not balance_ok:
+        return False, "바로 앞 잔고 대사 실패"
+    if not str((info or {}).get("order_no") or "").strip():
+        return False, "주문번호(order_no) 미확인"
+    return True, "잔고 대사 성공·미체결 없음·주문번호 확인"
+
+
+def reconcile_unresolved_side_orders() -> int:
+    """side가 미분류인 보존 추적을 자동으로 버리지 않고 확인·경고한다(부이 #337-5).
+
+    - 주문번호가 있으면 체결·취소 결과만 조회해 **체결 0주 + 거부/취소 완료**인 건만 정리한다(영향 없음이 확인된 경우)
+    - 체결이 있었다면 매수·매도를 단정할 수 없으므로 슬롯 점유·재매수 차단을 유지하고 10분에 1회 경고
+    반환: 이번에 정리한 건수
+    """
+    done = 0
+    for code in list(unresolved_side_orders.keys()):
+        info = unresolved_side_orders.get(code)
+        if not isinstance(info, dict):
+            unresolved_side_orders.pop(code, None)
+            continue
+        order_no = str(info.get("order_no") or "").strip()
+        q = query_order_fill(code, order_no, to_amount(info.get("qty"))) if order_no else None
+        if q is not None:
+            filled = to_amount(q.get("filled_qty"))
+            remain = q.get("remaining_qty")
+            reject = str(q.get("rejected") or "").strip()
+            remain_zero = remain is not None and is_finite_number(remain) and float(remain) <= 0
+            if remain_zero and filled == 0:
+                unresolved_side_orders.pop(code, None)
+                done += 1
+                save_state(today_str_now())
+                print(f"[방향분류정리] {code} 주문이 체결 0주로 종료({reject or '취소/잔량0'}) → 보존 추적 정리(영향 없음)")
+                continue
+        age = time.time() - float(info.get("preserved_ts") or info.get("ts") or 0)
+        last_warn = float(info.get("warned_uncertain_ts", 0) or 0)
+        if time.time() - last_warn >= RECONCILE_WARN_INTERVAL_SEC:
+            info["warned_uncertain_ts"] = time.time()
+            print(f"⚠️ [수동대사필요-방향미분류] {code} side를 알 수 없는 보존 주문이 남아 있음"
+                  f"(주문번호={order_no or '미확인'}, {int(age / 60)}분 경과) → 슬롯 점유·재매수 차단 유지, "
+                  f"거래소 주문내역에서 매수/매도와 체결을 직접 확인해야 합니다")
+    return done
 
 
 def reconcile_parked_buy_orders() -> int:
@@ -876,6 +1043,7 @@ def reconcile_parked_buy_orders() -> int:
                 continue
         rows = fetch_unfilled_rows()
         still_open = None
+        balance_ok = False   # 바로 앞 잔고 대사 성공 여부(자동 해제 판정 입력·부이 #337-1)
         if rows is not None:
             still_open = any(
                 str(r.get("iem_cd", "") or "").strip() == code
@@ -886,6 +1054,7 @@ def reconcile_parked_buy_orders() -> int:
                 print(f"[보존매수대사] {code} 계좌 미체결에 매수 주문이 남아 있음 → 보존 유지(다음 순회 재확인)")
                 continue
             ok, applied = reconcile_closed_order_with_balance(code, info)
+            balance_ok = bool(ok)
             if ok:
                 parked_buy_orders.pop(code, None)
                 done += 1
@@ -895,15 +1064,31 @@ def reconcile_parked_buy_orders() -> int:
                       f"→ 보존 추적 정리")
                 continue
         age = time.time() - float(info.get("ts", 0) or 0)
-        # 부이 #327: uncertain 보존 추적이 2시간 넘도록 계좌 미체결에도 없으면 슬롯을 자동 반환한다.
+        # 부이 #337-1·키링 #336-2: 2시간이 지나도 자동으로 추적을 pop하지 않는다.
+        #  잔고 대사 실패·주문번호 미확인·활성 미체결이 남은 경우에는 해제하면 손절 감시에서 빠진다.
         if (str(info.get("status") or "") == ORDER_STATUS_UNCERTAIN and age > PARKED_UNCERTAIN_MAX_SEC
                 and rows is not None and still_open is False):
-            parked_buy_orders.pop(code, None)
-            done += 1
-            save_state(today_str_now())
-            print(f"⚠️ [보존만료해제] {code} 보존 매수 추적이 status=uncertain {age / 3600.0:.1f}시간 경과·"
-                  f"계좌 미체결 없음 → 슬롯 자동 반환(무한 점유 방지, 주문번호={order_no or '미확인'}, "
-                  f"잔량={info.get('remaining_qty')}) → 거래소 주문내역 수동 확인 필요")
+            allowed, why = parked_release_allowed(info, rows, still_open, balance_ok=balance_ok)
+            if not allowed and not info.get("manual_reconcile_required"):
+                info["manual_reconcile_required"] = True
+                info["manual_reconcile_since"] = time.time()
+                save_state(today_str_now())
+                print(f"⚠️ [수동대사이관] {code} status=uncertain {age / 3600.0:.1f}시간 경과했지만 자동 해제하지 않음"
+                      f"({why}) → 보존 추적 유지(슬롯 점유·동일 종목 재매수 차단) · 거래소 주문내역 수동 확인 필요"
+                      f"(주문번호={order_no or '미확인'}, 잔량={info.get('remaining_qty')})")
+            if allowed:
+                parked_buy_orders.pop(code, None)
+                done += 1
+                save_state(today_str_now())
+                print(f"[보존매수대사] {code} 2시간 경과·{why} → 보존 추적 정리(추가 체결 0주 확인)")
+            else:
+                # 10분에 1회만 반복 경고(매 순회 스팸 방지)
+                last_warn = float(info.get("warned_uncertain_ts", 0) or 0)
+                if time.time() - last_warn >= RECONCILE_WARN_INTERVAL_SEC:
+                    info["warned_uncertain_ts"] = time.time()
+                    print(f"⚠️ [수동대사필요] {code} 보존 매수 추적이 {age / 3600.0:.1f}시간째 미확정"
+                          f"({why}) → 슬롯 점유·재매수 차단 유지 · 거래소 주문내역 확인 필요"
+                          f"(주문번호={order_no or '미확인'})")
             continue
         if age > PENDING_STALE_SEC * 2:
             # 부이 #324: 30분 경과 경고가 순회마다 반복되지 않게 10분에 1회만 출력
@@ -992,14 +1177,17 @@ def reconcile_buy_before_sell(code: str) -> bool:
 def count_open_positions(managed_holdings: dict) -> int:
     """현재 보유(봇 관리) 종목 + 미체결 매수 예약 종목 수 = 한도 계산에 쓰는 실제 점유 칸.
 
-    기준은 '수동 장기 보유주(ignored_codes) 제외 순수 봇 단타 관리 종목'이다(MAX_HOLDINGS=5).
+    기준은 '수동 장기 보유주(ignored_codes) 제외 순수 봇 단타 관리 종목'이다(MAX_HOLDINGS=4).
+    키링 #336-1·부이 #337-2: side를 normalize_order_side로 정규화해 'bid'·소문자 등으로 기록된
+    매수 미체결도 빠지지 않게 한다(빈 값 미분류는 unresolved_side_orders로 따로 점유).
     """
     codes = set(managed_holdings.keys())
     codes |= {c for c, q in bot_managed_qty.items() if int(q) > 0}
     codes |= set(parked_buy_orders.keys())   # 보존한 매수 추적도 칸을 점유한 것으로 본다(부이 #310)
+    codes |= set(unresolved_side_orders.keys())   # 방향 미분류 보존 추적도 칸을 점유(부이 #337-5)
     codes |= {
         c for c, o in pending_orders.items()
-        if o.get("side") == "buy" and (
+        if normalize_order_side(o.get("side")) == "buy" and (
             float(o.get("remaining_qty", 0) or 0) > 0
             or str(o.get("status") or "") in LOCKED_STATUSES
         )
@@ -1396,7 +1584,7 @@ def count_stop_loss_once(code: str, info: dict, applied_qty=0) -> bool:
     info["stop_loss_counted"] = True
     daily_stop_losses += 1
     daily_stop_loss_codes.add(code)
-    record_learning_outcome(code, -1, str(info.get("reason", "손절")))
+    record_learning_outcome(code, -1, str(info.get("reason", "손절")), track=track_of_code(code))
     print(f"[손절카운트] {code} 손절 체결 {int(applied_qty)}주 확인 → 오늘 손절 {daily_stop_losses}회 "
           f"(당일 한도 {MAX_DAILY_STOP_LOSSES}회)")
     if daily_stop_losses >= MAX_DAILY_STOP_LOSSES:
@@ -1404,20 +1592,76 @@ def count_stop_loss_once(code: str, info: dict, applied_qty=0) -> bool:
     return True
 
 
-def record_learning_outcome(code: str, outcome: int, reason: str = "") -> None:
-    """최근 매매 승패(+1/-1)를 누적하고 학습 로그(logs/nh_learning_log.jsonl)에 기록한다."""
-    recent_outcomes.append(1 if outcome > 0 else -1)
+def normalize_track(track) -> str:
+    """트랙 표기를 'A'(주도주 눌림)/'B'(하락 반등)/''(미상)로 정규화한다(3순위)."""
+    t = str(track or "").strip().lower()
+    if t in ("a", "leader", "주도", "주도주", "눌림"):
+        return TRACK_A
+    if t in ("b", "rebound", "반등", "하락반등"):
+        return TRACK_B
+    return ""
+
+
+def track_of_code(code: str, track=None) -> str:
+    """종목의 트랙을 돌려준다 — 명시 인자 우선, 없으면 trailing_state[code]["track"]."""
+    t = normalize_track(track)
+    if t:
+        return t
+    st = trailing_state.get(code)
+    if isinstance(st, dict):
+        return normalize_track(st.get("track"))
+    return ""
+
+
+def _track_outcomes(track: str) -> list:
+    """트랙별 승패 목록(모르는 트랙이면 전체 기록 = 하위호환)."""
+    t = normalize_track(track)
+    if t == TRACK_A:
+        return recent_outcomes_a
+    if t == TRACK_B:
+        return recent_outcomes_b
+    return recent_outcomes
+
+
+def _restore_outcome_list(saved) -> list:
+    """저장된 승패 목록을 +1/-1 정수 리스트(최대 10건)로 복원한다."""
+    out = []
+    for x in list(saved or [])[-10:]:
+        try:
+            out.append(1 if int(x) > 0 else -1)
+        except Exception:
+            continue
+    return out
+
+
+def record_learning_outcome(code: str, outcome: int, reason: str = "", track=None) -> None:
+    """최근 매매 승패(+1/-1)를 전체·트랙별로 누적하고 학습 로그(logs/nh_learning_log.jsonl)에 기록한다.
+
+    3순위: 트랙 A·B 기록을 따로 쌓아 A의 연패가 B의 진입 비중을 깎지 않게 한다
+    (전체 recent_outcomes는 하위호환·통계용으로 계속 유지).
+    """
+    val = 1 if outcome > 0 else -1
+    resolved = track_of_code(code, track)
+    recent_outcomes.append(val)
     if len(recent_outcomes) > 10:
         del recent_outcomes[:-10]
+    if resolved in (TRACK_A, TRACK_B):
+        seq = _track_outcomes(resolved)
+        seq.append(val)
+        if len(seq) > 10:
+            del seq[:-10]
     try:
         log_dir = LOG_DIR
         log_dir.mkdir(parents=True, exist_ok=True)
         entry = {
             "ts": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
             "code": code,
-            "outcome": 1 if outcome > 0 else -1,
+            "track": resolved or "?",
+            "outcome": val,
             "reason": reason,
             "recent_outcomes": recent_outcomes[-10:],
+            "recent_outcomes_a": recent_outcomes_a[-10:],
+            "recent_outcomes_b": recent_outcomes_b[-10:],
         }
         with open(log_dir / "nh_learning_log.jsonl", "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -1425,18 +1669,104 @@ def record_learning_outcome(code: str, outcome: int, reason: str = "") -> None:
         pass
 
 
-def get_adaptive_scale() -> tuple[float, str]:
-    """최근 성적 기반 자동 적응 비중(2연패 또는 최근 5건 승률 40% 미만 시 50% 방어)."""
-    if len(recent_outcomes) >= 2 and recent_outcomes[-1] == -1 and recent_outcomes[-2] == -1:
-        return 0.5, "방어50%(2연속손절)"
-    if len(recent_outcomes) >= 5:
-        win_rate = sum(1 for x in recent_outcomes[-5:] if x > 0) / 5.0
+def get_adaptive_scale(track=None) -> tuple[float, str]:
+    """최근 성적 기반 자동 적응 비중(2연패 또는 최근 5건 승률 40% 미만 시 50% 방어).
+
+    track을 주면 그 트랙 기록만 본다(3순위) — A의 2연패가 B의 진입 비중을 깎지 않는다.
+    해당 트랙 기록이 아직 없으면 정상 100%로 시작한다(다른 트랙 기록을 빌려오지 않는다).
+    """
+    t = normalize_track(track)
+    seq = _track_outcomes(t)
+    prefix = f"{t}트랙 " if t else ""
+    if not seq:
+        return 1.0, f"{prefix}정상100%(기록없음)" if t else "정상100%"
+    if len(seq) >= 2 and seq[-1] == -1 and seq[-2] == -1:
+        return 0.5, f"{prefix}방어50%(2연속손절)"
+    if len(seq) >= 5:
+        win_rate = sum(1 for x in seq[-5:] if x > 0) / 5.0
         if win_rate < 0.40:
-            return 0.5, f"방어50%(승률{win_rate*100:.0f}%)"
-    return 1.0, "정상100%"
+            return 0.5, f"{prefix}방어50%(승률{win_rate*100:.0f}%)"
+    return 1.0, f"{prefix}정상100%"
 
 
-def record_fill(code: str, side: str, filled_qty, fill_price, avg_price: float = 0.0, source: str = "") -> int:
+def _write_exit_log(entry: dict) -> None:
+    """청산 요약을 logs/nh_exit_log.jsonl 에 1줄 추가(부이·키링 분석용). 실패는 거래를 막지 않는다."""
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_DIR / "nh_exit_log.jsonl", "a", encoding="utf-8") as lf:
+            lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def log_exit_summary(code: str, reason: str, exit_price, qty, avg_price) -> str:
+    """전량 청산 1줄 상세 로그([청산요약])를 만들고 출력·일일기록·jsonl에 남긴다(3순위).
+
+    형식: [청산요약] 005930 삼성전자 [Track=A] 진입 10,000 → 청산 10,300 | 보유 42분 |
+          사유=1차익절 +3.00% | 순손익 +1,470원 (+2.90%)
+    순손익은 증권거래세(0.20%)·왕복 수수료(0.02%)를 반영한 compute_net_pnl 값이다.
+    """
+    st = trailing_state.get(code) if isinstance(trailing_state.get(code), dict) else {}
+    track = track_of_code(code)
+    track_tag = track or "?"
+    name = str(st.get("name") or "").strip()
+    try:
+        entry_px = float(avg_price or 0)
+    except Exception:
+        entry_px = 0.0
+    try:
+        exit_px = float(exit_price or 0)
+    except Exception:
+        exit_px = 0.0
+    try:
+        sold = int(qty or 0)
+    except Exception:
+        sold = 0
+    try:
+        entered_at = float(st.get("entered_at") or 0)
+    except Exception:
+        entered_at = 0.0
+    hold_min = max(0.0, (time.time() - entered_at) / 60.0) if entered_at > 0 else 0.0
+    net_krw = 0.0
+    net_pct = 0.0
+    if entry_px > 0 and exit_px > 0 and sold > 0:
+        info = compute_net_pnl(entry_px, exit_px, sold)
+        net_krw = float(info.get("net_pnl_krw") or 0.0)
+        net_pct = float(info.get("net_pnl_pct") or 0.0)
+        if not is_finite_number(net_krw):
+            net_krw = 0.0
+        if not is_finite_number(net_pct):
+            net_pct = 0.0
+    note = " (평단미상)" if entry_px <= 0 else ""
+    label = f"{code} {name}" if name else code
+    line = (f"[청산요약] {label} [Track={track_tag}] 진입 {entry_px:,.0f} → 청산 {exit_px:,.0f} | "
+            f"보유 {hold_min:.0f}분 | 사유={reason or '미상'} | "
+            f"순손익 {net_krw:+,.0f}원 ({net_pct:+.2f}%){note}")
+    print(line)
+    try:
+        daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} {line}")
+    except Exception:
+        pass
+    _write_exit_log({
+        "ts": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
+        "code": code,
+        "name": name,
+        "track": track_tag,
+        "entry": entry_px,
+        "exit": exit_px,
+        "qty": sold,
+        "hold_min": round(hold_min, 1),
+        "reason": reason or "",
+        "net_krw": round(net_krw, 2),
+        "net_pct": round(net_pct, 4),
+        "half_sold": bool(st.get("half_sold")),
+        "peak_pnl": st.get("peak_pnl"),
+    })
+    return line
+
+
+def record_fill(code: str, side: str, filled_qty, fill_price, avg_price: float = 0.0, source: str = "",
+                reason: str = "") -> int:
     """'실제 체결'된 수량만 보유 수량·실현손익에 반영한다. 체결 0주면 아무것도 바꾸지 않는다."""
     global daily_realized_pnl_krw, daily_manual_realized_pnl_krw, dry_run_cash
     try:
@@ -1501,6 +1831,17 @@ def record_fill(code: str, side: str, filled_qty, fill_price, avg_price: float =
                 dry_run_cash = float(dry_run_cash) + fill_price * filled_qty
     print(f"[체결반영] {code} {side.upper()} {filled_qty}주 @{fill_price:,.0f}원 (근거={source or '확인'}) "
           f"→ 봇관리 {bot_managed_qty.get(code, 0)}주")
+    if side == "sell" and prev > 0 and int(bot_managed_qty.get(code, 0) or 0) <= 0:
+        # 전량 청산 확정: 트랙·진입/청산가·보유분·순손익을 1줄로 남긴다(3순위·부이/키링 분석용)
+        resolved_reason = reason
+        if not resolved_reason:
+            info = pending_orders.get(code)
+            if isinstance(info, dict):
+                resolved_reason = str(info.get("reason") or "")
+        try:
+            log_exit_summary(code, resolved_reason, fill_price, filled_qty, avg_price)
+        except Exception as e:   # 요약 작성 실패가 청산 기록을 막지 않는다
+            print(f"[청산요약-오류] {code}: {type(e).__name__}: {e}")
     return filled_qty
 
 
@@ -1850,6 +2191,58 @@ def is_eod_close_window() -> bool:
         return False
     hhmm = now.hour * 100 + now.minute
     return 1514 <= hhmm <= 1518
+
+
+def _is_hhmm_between(window: tuple) -> bool:
+    """현재 KST 시각이 (시작HHMM, 끝HHMM] 창 안인지(평일 장중)."""
+    now = now_kst()
+    if now.weekday() >= 5:
+        return False
+    hhmm = now.hour * 100 + now.minute
+    return int(window[0]) <= hhmm <= int(window[1])
+
+
+def is_opening_gap_window() -> bool:
+    """익일 시초가 갭 하락 손절 창(09:00~09:15)."""
+    return _is_hhmm_between(OPENING_GAP_WINDOW)
+
+
+def is_opening_early_window() -> bool:
+    """익일 갭 조기 정리 창(09:05~09:10)."""
+    return _is_hhmm_between(OPENING_EARLY_WINDOW)
+
+
+def is_overnight_held(st) -> bool:
+    """전일(또는 그 이전)부터 보유 중인 종목인지 — trailing_state[code]["entry_day"] 기준.
+
+    entry_day 기록이 없으면 판단할 수 없으므로 False(조기 정리 대상 아님·안전).
+    """
+    if not isinstance(st, dict):
+        return False
+    entry_day = str(st.get("entry_day") or "").strip()
+    if not entry_day:
+        return False
+    return entry_day != today_str_now()
+
+
+def opening_gap_early_exit(code: str, cur: int, open_p: int) -> tuple[bool, str]:
+    """09:05~09:10 조기 정리 판단: 당일 시초가 아래 음봉이 계속되고 반등 확인이 없으면 True.
+
+    - 시초가를 모르면 즉시 정리는 하지 않는다(모르는 채로 팔지 않음·안전)
+    - 반등이 확인되면(1분봉 상승) 팔지 않고 정상 손절·트레일링 감시로 넘긴다
+    """
+    if not is_valid_price(open_p) or open_p <= 0:
+        return False, "시초가 미확인"
+    if not is_valid_price(cur):
+        return False, "현재가 미확인"
+    if cur >= open_p:
+        return False, "시초가 위(음봉 아님)"
+    try:
+        if is_bounce_confirmed(code, cur):
+            return False, "반등 확인"
+    except Exception as e:
+        return False, f"분봉 확인 불가({type(e).__name__})"
+    return True, f"음봉 지속(시초 {open_p:,} > 현재 {cur:,})·반등 미확인"
 
 
 def is_market_panic() -> tuple[bool, str]:
@@ -2379,19 +2772,112 @@ def _tp1_pct_of(st: dict) -> float:
     return max(float(TP1_MIN_PCT), min(float(TP1_MAX_PCT), val))
 
 
-def select_swing_overnight_codes(managed_holdings: dict, max_swing: int = None) -> dict:
-    """장 마감(15:14~15:18)에 오버나잇 스윙으로 남길 종목을 고른다(단타+스윙 겸용).
+def fetch_index_change_pct() -> dict:
+    """코스피·코스닥 지수 등락률(%)을 돌려준다(2순위 조건4). 조회 실패한 지수는 결과에서 뺀다.
 
-    - **세금·수수료 차감 후 순수익률(net >= 0%)** 종목만 후보로 두고 순수익률 내림차순으로
-      최대 MAX_SWING_OVERNIGHT(2)종목 유지한다(부이 #310: 평가수익률 +0.0~0.2%는 실제로는 손실)
-    - 나머지(손실 종목 + 수익이어도 상위 2개에 못 든 종목)는 정리 매도해 다음 날 단타 자리(최소 3칸)를 비운다
-    - 시세를 확인할 수 없는 종목은 후보에서 제외한다(모르는 채로 고르지 않음)
+    네이버 지수 시세(fluctuationsRatio)를 쓰며 60초 캐시로 15:14~15:18 반복 호출을 줄인다.
+    """
+    now_ts = time.time()
+    cached = _INDEX_CHANGE_CACHE.get("data")
+    if cached is not None and (now_ts - float(_INDEX_CHANGE_CACHE.get("ts") or 0)) < SWING_INDEX_CACHE_SEC:
+        return dict(cached)
+    out = {}
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for idx in ("KOSPI", "KOSDAQ"):
+        try:
+            r = requests.get(f"https://m.stock.naver.com/api/index/{idx}/basic", headers=headers, timeout=5)
+            d = r.json()
+            ratio = float(str(d.get("fluctuationsRatio") or "").replace(",", ""))
+            if is_finite_number(ratio):
+                out[idx] = ratio
+        except Exception:
+            continue
+    if out:
+        _INDEX_CHANGE_CACHE["ts"] = now_ts
+        _INDEX_CHANGE_CACHE["data"] = dict(out)
+    return out
+
+
+def fetch_day_change_pct(code: str):
+    """당일 등락률(%)— 네이버 종목 기본 시세의 fluctuationsRatio(60초 캐시). 모르는 값이면 None."""
+    now_ts = time.time()
+    cached = _DAY_CHANGE_CACHE.get(code)
+    if cached is not None and (now_ts - float(cached[0] or 0)) < SWING_DAY_CHANGE_CACHE_SEC:
+        return cached[1]
+    val = None
+    try:
+        r = requests.get(
+            f"https://m.stock.naver.com/api/stock/{code}/basic",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=5,
+        )
+        d = r.json()
+        ratio = float(str(d.get("fluctuationsRatio") or "").replace(",", ""))
+        if is_finite_number(ratio):
+            val = ratio
+    except Exception:
+        val = None
+    _DAY_CHANGE_CACHE[code] = (now_ts, val)
+    return val
+
+
+def _swing_overnight_conditions(code: str, net_pnl: float, cur: int, high: int,
+                               day_chg, index_chg: dict) -> tuple[int, list, list]:
+    """오버나이트 유지 4조건 충족 개수·충족/미충족 내역을 계산한다(2순위·3중 선별).
+
+    1) 세후 순수익률 +0.5% 이상
+    2) 현재가가 당일 고점 대비 -1.0% 이내(고점 데이터 없으면 미충족·안전 판정)
+    3) 당일 등락률 +10% 이하(모르는 값이면 미충족)
+    4) 코스피·코스닥 둘 다 -0.8% 초과(모르는 지수가 있으면 미충족)
+    """
+    ok, fail = [], []
+    if is_finite_number(net_pnl) and net_pnl >= SWING_NET_MIN_PCT:
+        ok.append(f"조건①세후{net_pnl:+.2f}%≥{SWING_NET_MIN_PCT}%")
+    else:
+        fail.append(f"조건①세후{net_pnl:+.2f}%<{SWING_NET_MIN_PCT}%" if is_finite_number(net_pnl) else "조건①세후불명")
+    if is_valid_price(high) and is_valid_price(cur) and high > 0:
+        from_high = ((float(cur) - float(high)) / float(high)) * 100.0
+        if from_high >= SWING_HIGH_GAP_MAX_PCT:
+            ok.append(f"조건②고점대부{from_high:+.2f}%")
+        else:
+            fail.append(f"조건②고점밀림{from_high:+.2f}%")
+    else:
+        fail.append("조건②고점미확인")
+    if day_chg is not None and is_finite_number(day_chg) and day_chg <= SWING_DAY_CHANGE_MAX_PCT:
+        ok.append(f"조건③당일{day_chg:+.2f}%≤{SWING_DAY_CHANGE_MAX_PCT}%")
+    elif day_chg is None:
+        fail.append("조건③등략미확인")
+    else:
+        fail.append(f"조건③과력급등{day_chg:+.2f}%")
+    idx_ok = isinstance(index_chg, dict) and all(k in index_chg for k in ("KOSPI", "KOSDAQ"))
+    if idx_ok and all(float(index_chg[k]) > SWING_INDEX_WEAK_PCT for k in ("KOSPI", "KOSDAQ")):
+        ok.append(f"조건④지수양호(KOSPI{float(index_chg['KOSPI']):+.2f}/KOSDAQ{float(index_chg['KOSDAQ']):+.2f})")
+    elif idx_ok:
+        fail.append(f"조건④지수약세(KOSPI{float(index_chg['KOSPI']):+.2f}/KOSDAQ{float(index_chg['KOSDAQ']):+.2f})")
+    else:
+        fail.append("조건④지수미확인")
+    return len(ok), ok, fail
+
+
+def select_swing_overnight_codes(managed_holdings: dict, max_swing: int = None) -> dict:
+    """장 마감(15:14~15:18)에 오버나잇 스윙으로 남길 종목을 고른다(2순위·오버나이트 3중 선별).
+
+    - 세후 손실(net < 0%) 종목은 조건과 무관하게 정리한다(기존 안전규칙 유지).
+    - 살아있는 수익 종목은 아래 4조건 중 3개 이상을 충족해야 오버나잇 유지:
+      ①세후 +0.5% 이상 ②당일 고점 대비 -1.0% 이내 ③당일 등락률 +10% 이하
+      ④코스피·코스닥 모두 -0.8% 초과(약세장 아님)
+      → 과열 급등·고점 밀림·약세장 오버나이트를 걸러낸 뒤 세후 순수익률 상위 최대 2종목만 남긴다.
+    - 로그에 종목별 충족 조건 수·미충족 사유를 남긴다.
+    - 시세를 확인할 수 없는 종목은 후보에서 제외한다(모르는 채로 고르지 않음).
 
     반환: {code: net_pnl_pct} — 오버나잇으로 유지할 종목
     """
     limit = MAX_SWING_OVERNIGHT if max_swing is None else int(max_swing)
     limit = max(0, limit)
     scored = []
+    index_chg = fetch_index_change_pct() if (managed_holdings or {}) else {}
+    if not index_chg:
+        print("[스윙선별] 지수 등락 미확인 → 조건④(시장 약세장 여부)는 미충족으로 본다")
     for code, pos in (managed_holdings or {}).items():
         try:
             avg = float(pos.get("avg_price") or 0)
@@ -2401,7 +2887,7 @@ def select_swing_overnight_codes(managed_holdings: dict, max_swing: int = None) 
             print(f"[스윙선별] {code} 평단가 비정상({pos.get('avg_price')!r}) → 오버나잇 후보 제외")
             continue
         try:
-            cur, _ = get_nh_quote(code)
+            cur, high = get_nh_quote(code)
         except Exception as e:
             print(f"[스윙선별] {code} 시세 조회 실패({type(e).__name__}: {e}) → 오버나잇 후보 제외")
             continue
@@ -2417,12 +2903,22 @@ def select_swing_overnight_codes(managed_holdings: dict, max_swing: int = None) 
         if not is_finite_number(net_pnl):
             net_pnl = pnl - NH_COST_PCT
         print(f"[스윙선별] {code} 평가 {pnl:+.2f}% · 세후 {net_pnl:+.2f}% (세금·수수료 -{NH_COST_PCT:.2f}%p)")
-        if net_pnl >= 0.0:
+        if net_pnl < 0.0:
+            print(f"[스윙선별] {code} 세후 손실 {net_pnl:+.2f}% → 조건과 무관하게 정리(오버나이트 비보유)")
+            continue
+        day_chg = fetch_day_change_pct(code)
+        n_ok, ok_list, fail_list = _swing_overnight_conditions(code, net_pnl, cur, high, day_chg, index_chg)
+        if n_ok >= SWING_MIN_CONDITIONS:
+            print(f"[스윙선별] {code} 조건 {n_ok}/4 충족 → 후보 등록 | {' · '.join(ok_list)}"
+                  f"{' | 미충족: ' + ' · '.join(fail_list) if fail_list else ''}")
             scored.append((net_pnl, pnl, code))
+        else:
+            print(f"[스윙선별] {code} 조건 {n_ok}/4 충족(기준 {SWING_MIN_CONDITIONS}개) → 탈락 | "
+                  f"미충족: {' · '.join(fail_list)}")
     scored.sort(key=lambda x: (-x[0], x[2]))
     keep = {code: net_pnl for net_pnl, _gross, code in scored[:limit]}
     total = len(managed_holdings or {})
-    print(f"[스윙선별] 세후 수익 후보 {len(scored)}종목 → 순수익률 상위 {len(keep)}종목만 오버나잇 유지"
+    print(f"[스윙선별] 조건 통과 후보 {len(scored)}종목 → 순수익률 상위 {len(keep)}종목만 오버나잇 유지"
           f"(최대 {limit}종목), 나머지 {max(0, total - len(keep))}종목은 장 마감 정리 → 다음 날 단타 자리 확보")
     return keep
 
@@ -2431,6 +2927,8 @@ def monitor_positions(managed_holdings: dict):
     """봇이 실제로 산 수량만 분할 익절 / 트레일링 스탑 / 손절 감시"""
     global daily_stop_losses
     eod_window = is_eod_close_window()
+    gap_window = is_opening_gap_window()
+    early_window = is_opening_early_window()
     swing_keep = select_swing_overnight_codes(managed_holdings) if eod_window else {}
     for code, pos in list(managed_holdings.items()):
         if is_sell_order_pending(code):
@@ -2493,6 +2991,29 @@ def monitor_positions(managed_holdings: dict):
                 _sell(qty, f"장마감정리 {pnl:+.2f}%")
                 continue
 
+        # 익일 시초가 갭 하락 전용 손절(2순위): 전일부터 보유한 종목이 09:00~09:15에 -2.5% 이하면 즉시 전량
+        #  (같은 -2.5% 손절이지만 사유·로그를 [익일갭손절]로 구분해 원인 분석이 가능하게 한다)
+        if gap_window and is_overnight_held(st) and pnl <= STOP_LOSS_PCT:
+            print(f"🛑 [익일갭손절] {code} 시초 갭 하락 {pnl:+.2f}% (전일 보유·09:00~09:15) → {qty}주 즉시 전량 매도"
+                  f"(물타기·추가매수 없음)")
+            _sell(qty, f"익일갭손절 {pnl:+.2f}%")
+            continue
+
+        # 익일 갭 조기 정리(2순위): 09:05~09:10에 -1.5~-2.5%이면서 당일 시초가 아래 음봉 지속·반등 미확인이면 정리
+        if early_window and is_overnight_held(st) and STOP_LOSS_PCT < pnl <= OPENING_EARLY_PNL_PCT:
+            try:
+                _cur2, _h2, open_p = get_nh_quote_with_open(code)
+            except Exception as e:
+                _cur2, _h2, open_p = 0, 0, 0
+                print(f"[익일갭조기정리-보류] {code} 시초가 조회 실패({type(e).__name__}) → 손절 감시만 유지")
+            if is_valid_price(open_p) and open_p > 0:
+                trigger, why = opening_gap_early_exit(code, cur, int(open_p))
+                if trigger:
+                    print(f"⚠️ [익일갭조기정리] {code} {pnl:+.2f}% (시초 {int(open_p):,}원) · {why} → {qty}주 전량 정리")
+                    _sell(qty, f"익일갭조기정리 {pnl:+.2f}%")
+                    continue
+                print(f"[익일갭조기정리-보류] {code} {pnl:+.2f}% · {why} → 정상 손절·트레일링 감시 유지")
+
         # 손절
         if pnl <= STOP_LOSS_PCT:
             print(f"🛑 {code} 손절({STOP_LOSS_PCT}%) 이탈 -> {qty}주 전량 매도")
@@ -2519,7 +3040,7 @@ def monitor_positions(managed_holdings: dict):
                 if res["filled_qty"] > 0:
                     st["half_sold"] = True
                     lock_breakeven_floor(st)      # 본절 잠금(최소 +0.3%)
-                    record_learning_outcome(code, 1, "1차익절확정")
+                    record_learning_outcome(code, 1, "1차익절확정", track=track_of_code(code))
                     st["trailing_active"] = True
             else:
                 print(f"🎯 {code} 1차 익절 기준 {tp1_pct:.2f}% 도달 (1주 보유라 절반매도 생략, 트레일링 추적 시작)")
@@ -2539,6 +3060,8 @@ def monitor_positions(managed_holdings: dict):
 _prev_scan_prices: dict[str, tuple[int, float]] = {}
 BOUNCE_MAX_AGE_SEC = 180
 _MINUTE_BAR_CACHE: dict[str, tuple[float, bool]] = {}
+_INDEX_CHANGE_CACHE: dict = {"ts": 0.0, "data": None}   # 코스피·코스닥 등락률 캐시(2순위)
+_DAY_CHANGE_CACHE: dict = {}                              # 종목별 당일 등락률 캐시(2순위)
 MINUTE_BAR_CACHE_SEC = 55   # 1분봉 조회 캐시(종목당) — 스캔 순회에서 반복 호출 비용 제한
 MINUTE_VOLUME_RATIO = 1.2   # 직전 1분봉 대비 거래량 배수 조건(지시서 3-1)
 _MINUTE_BAR_SOURCE: dict[str, str] = {}   # 종목별 최근 분봉 조회 출처(NH 공식 / 네이버 폴백) — 로그 명시용
@@ -2771,8 +3294,10 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             print(f"[한도] 하루 최대 매수 {MAX_DAILY_BUYS}회 도달 → 후보 순회 중단")
             break
         code = c["code"]
-        if code in all_holdings or code in ignored_codes or code in bot_managed_qty or code in daily_stop_loss_codes or is_order_pending(code) or code in parked_buy_orders:
-            continue
+        if (code in all_holdings or code in ignored_codes or code in bot_managed_qty
+                or code in daily_stop_loss_codes or is_order_pending(code) or code in parked_buy_orders
+                or code in unresolved_side_orders):
+            continue   # 보유·미체결·보존·방향미분류 추적 종목은 추가매수(물타기) 금지
         t0 = time.monotonic()
         cur, high, low_p, open_p, acml_vol = get_nh_quote_full(code)
         if time.monotonic() - t0 > MAX_DATA_DELAY_SEC:
@@ -2786,6 +3311,7 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             continue
         note_quote_success()   # 보유 0개여도 스캔 루프에서 실패 카운터가 초기화/누적된다
         track = c.get("track", "leader")
+        track_id = TRACK_B if normalize_track(track) == TRACK_B else TRACK_A   # 3순위: A=주도눌림, B=하락반등
         if track == "rebound":
             if low_p <= 0 or ((cur - low_p) / low_p) * 100.0 < 1.0:
                 _prev_scan_prices[code] = (cur, time.time())
@@ -2816,13 +3342,21 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             budget = min(MAX_BUDGET_PER_STOCK, max(0, available_cash - MIN_CASH_RESERVE_KRW))
             tag_desc = f"고점대비 {from_high_pct:.2f}% 눌림"
             reason_tag = f"눌림 {from_high_pct:.2f}%"
-        adaptive_scale, adaptive_label = get_adaptive_scale()
-        # 지시서 5: base_cap(종목당 한도)과 risk_budget_cap(시드×허용손실÷손절폭+비용) 중 작은 값에
-        # 적응 배수를 '한 번만' 곱한다(이중 축소 방지).
+        adaptive_scale, adaptive_label = get_adaptive_scale(track_id)
+        # 지시서 5: base_cap(종목당 한도)과 risk_budget_cap(시드×허용손실÷손절폭+비용+슬리피지) 중 작은 값에
+        # 적응 배수를 '한 번만' 곱한다(이중 축소 방지). 트랙별 기록만 본다(3순위).
         base_cap = int(budget)
         effective_cap = int(min(base_cap, int(risk_based_budget(cur))) * adaptive_scale)
         budget = effective_cap
-        tag_desc = f"{tag_desc} · {adaptive_label} (한도 {effective_cap:,}원)"
+        tag_desc = f"{tag_desc} · Track={track_id} {adaptive_label} (한도 {effective_cap:,}원)"
+        # 1순위 동시위험 한도: 보유+미체결 매수 총예상손실이 시드의 2.5%(30,000원)를 넘으면 신규 매수 차단
+        existing_risk = concurrent_risk_krw(managed_holdings)
+        new_risk = effective_cap * (risk_per_position_pct() / 100.0)
+        risk_cap = total_risk_limit_krw()
+        if existing_risk + new_risk > risk_cap + 1e-6:
+            print(f"[동시위험한도] 보유+미체결 총예상손실 {existing_risk:,.0f}원 + 신규 {new_risk:,.0f}원 > "
+                  f"시드 {MAX_TOTAL_RISK_PCT:.1f}% 한도 {risk_cap:,.0f}원 → {code} 신규 매수 스킵")
+            continue
         qty = int(budget // cur)
         if qty < MIN_SHARES_PER_TRADE:
             print(f"[최소수량] {c.get('name', code)}({code}) 예산 {budget:,}원 ÷ {cur:,}원 = {qty}주 "
@@ -2834,6 +3368,11 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             continue
         st = trailing_state.setdefault(code, {"half_sold": False, "trailing_active": False, "peak_pnl": -999.0})
         st["tp1_pct"] = float(tp1_pct)
+        # 3순위·2순위: 트랙 기록·진입일(익일 갭 손절 판단)·진입시각(청산요약 보유시간)·종목명(청산요약)
+        st["track"] = track_id
+        st["entry_day"] = today_str_now()
+        st["entered_at"] = time.time()
+        st["name"] = str(c.get("name") or "")
         tag_desc = f"{tag_desc} · 1차익절 {tp1_pct:.2f}%(ATR)"
         print(f"⚡ [스캔포착] {c['name']}({code}) {tag_desc} [ZLMACD {macd_note}] -> {qty}주 매수")
         res = place_order("buy", code, qty, price=cur, reason=reason_tag, ref_price=cur,
@@ -2989,6 +3528,11 @@ def _run_bot_inner():
                 recent_outcomes.append(1 if int(x) > 0 else -1)
             except Exception:
                 pass
+        # 3순위: 트랙 A·B 승패 기록 복원
+        recent_outcomes_a.clear()
+        recent_outcomes_a.extend(_restore_outcome_list(saved.get("recent_outcomes_a")))
+        recent_outcomes_b.clear()
+        recent_outcomes_b.extend(_restore_outcome_list(saved.get("recent_outcomes_b")))
     else:
         daily_buys = 0
         daily_stop_losses = 0
@@ -2997,6 +3541,8 @@ def _run_bot_inner():
         daily_manual_realized_pnl_krw = 0.0
         summary_sent_today = False
         daily_trades = []
+        recent_outcomes_a.clear()
+        recent_outcomes_b.clear()
 
     ignored_codes = set(saved.get("ignored_codes", []))
     manual_carry_codes = set(saved.get("manual_carry_codes", [])) if mode_matches else set()
@@ -3017,10 +3563,18 @@ def _run_bot_inner():
         if parked_buy_orders:
             print(f"[보존매수복원] 재시작 전 보존한 매수 추적 {len(parked_buy_orders)}건 복원: "
                   f"{', '.join(sorted(parked_buy_orders))}")
+        unresolved_side_orders.clear()
+        for k, v in dict(saved.get("unresolved_side_orders", {}) or {}).items():
+            if isinstance(v, dict):
+                unresolved_side_orders[k] = dict(v)
+        if unresolved_side_orders:
+            print(f"[방향미분류복원] 재시작 전 보존한 방향 미분류 추적 {len(unresolved_side_orders)}건 복원"
+                  f"(슬롯 점유·재매수 차단 유지): {', '.join(sorted(unresolved_side_orders))}")
     else:
         bot_managed_qty = {}
         trailing_state = {}
         pending_orders.clear()
+        unresolved_side_orders.clear()
         last_order_ts.clear()
     if DRY_RUN:
         dry_run_positions = {
@@ -3094,6 +3648,7 @@ def _run_bot_inner():
             holdings, available_cash = get_holdings_and_cash()
             reconcile_pending_orders(holdings)
             reconcile_parked_buy_orders()   # 부이 #310: 매도 때문에 보존한 매수 추적도 계속 대사
+            reconcile_unresolved_side_orders()   # 부이 #337-5: side 미분류 보존 추적은 사람이 확인(10분 1회 경고)
             sync_manual_liquidations(holdings)   # 지시서 3-3: 계좌 잔고 0 확인된 봇 보유주 내부 정리
 
             managed_holdings = {}

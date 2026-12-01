@@ -2584,7 +2584,7 @@ def test_empty_or_partial_balance_resets_missing_streak_upbit():
 
 
 def test_parked_uncertain_expires_after_2h_upbit():
-    """부이 #331: uncertain 보존 매수 추적이 2시간 넘고 계좌 미체결에도 없으면 슬롯을 자동 반환한다."""
+    """부이 #337-1·키링 #336-2: 2시간이 지나도 자동 pop하지 않고 수동 대사 이관으로 남긴다."""
     reset()
     fake = FakeUpbit(cash=0.0, balances={}, price=1000.0)
     up.upbit = fake
@@ -2595,12 +2595,84 @@ def test_parked_uncertain_expires_after_2h_upbit():
     up.parked_buy_orders["KRW-U1"] = dict(base, ts=time.time() - 7300)
     up.parked_buy_orders["KRW-U2"] = dict(base, ts=time.time() - 60)     # 아직 2시간 미만
     up.save_state(up.today_kst_str())
-    out = capture_stdout(up.reconcile_parked_buy_orders)
-    assert "[보존만료해제] KRW-U1" in out, out[-600:]
-    assert "KRW-U1" not in up.parked_buy_orders, "만료된 보존 추적이 슬롯을 계속 점유"
-    assert "KRW-U2" in up.parked_buy_orders, "2시간 미만 추적을 해제함"
+    orig = up.reconcile_closed_order_with_balance
+    up.reconcile_closed_order_with_balance = lambda t, info: (False, 0.0)   # 잔고 대사 실패
+    try:
+        out = capture_stdout(up.reconcile_parked_buy_orders)
+    finally:
+        up.reconcile_closed_order_with_balance = orig
+    assert "[수동대사이관] KRW-U1" in out, out[-600:]
+    assert "[보존만료해제] KRW-U1" not in out, "2시간 경과 자동 해제가 다시 살아남(추적 소실 위험)"
+    assert "KRW-U1" in up.parked_buy_orders, "2시간 경과 미확정 추적을 지워버림(슬롯·추적 유지 필요)"
+    assert up.parked_buy_orders["KRW-U1"].get("manual_reconcile_required"), "수동 대사 표시 없음"
     data = read_state()
-    assert "KRW-U1" not in (data.get("parked_buy_orders") or {}), "만료 해제가 상태 파일에 저장되지 않음"
+    assert "KRW-U1" in (data.get("parked_buy_orders") or {}), "수동 대사 이관이 저장되지 않음"
+
+
+def test_parked_release_guard_upbit():
+    """부이 #337-1·키링 #336-2: 잔고 대사 실패·uuid 빈 값+활성 미체결이면 자동 해제 금지."""
+    info = {"order_no": "uuid-1", "status": up.ORDER_STATUS_UNCERTAIN}
+    assert up.parked_release_allowed(info, rows=[], still_open=False, balance_ok=False)[0] is False
+    assert up.parked_release_allowed(info, rows=None, still_open=None, balance_ok=True)[0] is False
+    assert up.parked_release_allowed({"order_no": ""}, rows=[{"uuid": "uuid-1"}], still_open=True,
+                                     balance_ok=True)[0] is False
+    assert up.parked_release_allowed({"order_no": ""}, rows=[], still_open=False,
+                                     balance_ok=True)[0] is False
+    ok, why = up.parked_release_allowed(info, rows=[], still_open=False, balance_ok=True)
+    assert ok, f"모두 확인됐는데 해제를 막음: {why}"
+
+
+def test_bid_pending_counts_slot_and_risk_upbit():
+    """키링 #336-1·부이 #337-2: side='bid' 매수 미체결도 보유 슬롯·동시위험에 포함된다."""
+    reset()
+    up.pending_orders["KRW-BID"] = {"side": "bid", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+                                     "ts": time.time(), "status": up.ORDER_STATUS_ACCEPTED,
+                                     "price_ref": 100_000.0}
+    assert up.count_open_positions({}) == 1, "bid 매수 미체결이 슬롯에서 빠짐"
+    snap = up.open_risk_snapshot({})
+    assert snap["count"] == 1 and snap["risk_krw"] > 0, snap
+    up.pending_orders.clear()
+
+
+def test_non_dict_balance_rows_mark_snapshot_incomplete_upbit():
+    """키링 #336-3: dict가 아닌 행이 섞인 잔고 응답은 완전 스냅샷으로 보지 않는다."""
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, balances={}, price=1000.0)
+    fake.get_balances = lambda: [{"currency": "XRP", "balance": "10", "locked": "0", "avg_buy_price": "1000"},
+                                 "garbage-row"]
+    up.upbit = fake
+    up.BALANCE_MISSING_STREAK["KRW-XRP"] = 1
+    orig_prices = up._current_prices
+    up._current_prices = lambda tickers: {}
+    try:
+        out = capture_stdout(up.get_all_positions)
+    finally:
+        up._current_prices = orig_prices
+    assert up.BALANCE_SNAPSHOT_OK is False, "비-dict 행이 섞였는데 완전 스냅샷으로 판정"
+    assert not up.BALANCE_MISSING_STREAK, "누락 연속 카운트가 초기화되지 않음"
+    assert "dict가 아닌 행" in out, out[-400:]
+
+
+def test_concurrent_risk_excess_continues_to_next_candidate_upbit():
+    """부이 #337-3: 동시위험 초과는 break가 아니라 continue(다른 후보 검토 계속)."""
+    reset()
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    up.bot_managed_qty.update({"KRW-P1": 0.1, "KRW-P2": 0.1})
+    _trk_entry("KRW-P1", "A", 156_250)
+    _trk_entry("KRW-P2", "A", 156_250)
+    managed = {"KRW-P1": {"qty": 0.1, "avg_price": 1_562_500.0},
+               "KRW-P2": {"qty": 0.1, "avg_price": 1_562_500.0}}
+    restore = _scan_stubs("KRW-K4", series, price)
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy(managed, {}, 1_000_000, tickers=["KRW-K4", "KRW-K5"]))
+    finally:
+        restore()
+    assert out.count("[동시위험한도]") >= 2, f"break로 첫 후보에서 멈춤(다른 후보 미검토): {out[-600:]}"
+    assert "KRW-K5" in out, out[-600:]
 
 
 if __name__ == "__main__":
@@ -2708,7 +2780,11 @@ if __name__ == "__main__":
         ("⑱ #324 매도 중복 차단 side 정규화(bid·빈 값)", test_sell_duplicate_guard_side_normalized_upbit),
         ("⑱ #324 보존 매수 경고 스팸 방지(10분 1회)", test_parked_buy_warning_not_spammed_upbit),
         ("⑲ #327 빈·불완전 잔고 응답 → 누락 연속 카운트 초기화", test_empty_or_partial_balance_resets_missing_streak_upbit),
-        ("⑲ #331 uncertain 보존 매수 2시간 후 슬롯 자동 반환", test_parked_uncertain_expires_after_2h_upbit),
+        ("⑲ #336/#337 uncertain 보존 매수 2시간 후에도 자동 해제 금지(수동 대사 이관)", test_parked_uncertain_expires_after_2h_upbit),
+        ("⑳ #336/#337 보존 추적 자동 해제 가드(잔고 대사·uuid·미체결)", test_parked_release_guard_upbit),
+        ("⑳ #336/#337 bid 매수 미체결 슬롯·동시위험 포함", test_bid_pending_counts_slot_and_risk_upbit),
+        ("⑳ #336 비-dict 잔고 행 → 완전 스냅샷 아님", test_non_dict_balance_rows_mark_snapshot_incomplete_upbit),
+        ("⑳ #337 동시위험 초과는 continue(다른 후보 계속)", test_concurrent_risk_excess_continues_to_next_candidate_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

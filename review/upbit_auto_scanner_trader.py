@@ -98,6 +98,15 @@
      ⚠️ [보존만료해제]로그 후 슬롯을 자동 반환하며, 30분 초과 수동대사 경고는 10분에 1회만 출력한다.
  43) 매도 중복 차단은 side가 sell/ask일 때만(normalize_order_side). bid·빈 값은 매도로 오인하지 않는다.
  44) 보존 매수 추적에 warned_uncertain_ts를 남겨 경고 스팸을 줄인다(10분 간격).
+- 리뷰 반영(셋톡 키링 #336·부이 #337):
+ 45) 보존 매수(parked_buy_orders)는 2시간이 지나도 자동 pop하지 않는다. 자동 해제는 잔고 대사 성공·주문번호 확인·
+     거래소 미체결 없음이 모두 확인된 경우만 허용하며(parked_release_allowed), 미확정이면 보존 추적을 유지해
+     슬롯 점유·동일 종목 재매수 차단을 계속하고 [수동대사이관] 후 10분 1회 경고한다(손절 감시 이탈 방지).
+ 46) 보유 슬롯(count_open_positions)·동시위험(open_risk_snapshot) 계산은 side를 normalize_order_side로 정규화해
+     bid·대문자 등으로 기록된 매수 미체결도 빠짐없이 포함한다.
+ 47) 잔고 응답에 dict가 아닌 행이 섞이면 완전 스냅샷으로 보지 않는다(BALANCE_SNAPSHOT_OK=False·누락 연속 초기화).
+ 48) 3번째 진입 50% 할인은 보유+미체결 매수(count_open_positions) 기준으로 판정하고, 동시위험 초과는
+     이 후보만 건너뛰게 continue 처리한다(다른 후보 기회 보존).
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -622,7 +631,8 @@ def open_risk_snapshot(managed_positions: dict) -> dict:
         for t, o in dict(store).items():
             if t in amounts or not isinstance(o, dict):
                 continue
-            if str(o.get("side") or "buy") != "buy":
+            # 키링 #336-1·부이 #337-2: side를 정규화해 bid·대문자 매수도 위험 합계에 포함한다.
+            if normalize_order_side(o.get("side")) != "buy":
                 continue
             remaining = 0.0
             try:
@@ -728,7 +738,7 @@ def count_open_positions(managed_positions: dict) -> int:
     tickers |= set(parked_buy_orders.keys())
     tickers |= {
         t for t, o in pending_orders.items()
-        if o.get("side") == "buy" and (
+        if normalize_order_side(o.get("side")) == "buy" and (
             float(o.get("remaining_qty", 0) or 0) > 0
             or str(o.get("status") or "") in LOCKED_STATUSES
         )
@@ -2075,13 +2085,21 @@ def get_all_positions() -> dict:
     # 잔고 응답 방어(부이 #310): 빈 응답·코인 누락은 '잔고 0'이 아니라 '모름'이다.
     # 그대로 수동청산으로 보면 bot_managed_qty·trailing_state가 사라져 손절 감시가 끊긴다.
     rows_valid = [b for b in balances if isinstance(b, dict)]
+    mixed_rows = len(rows_valid) != len(balances)   # dict가 아닌 행이 섞인 응답(키링 #336-3)
     BALANCE_SEEN_TICKERS.clear()
     if not rows_valid:
         BALANCE_SNAPSHOT_OK = False
         _reset_balance_missing_streaks("빈 잔고 응답")
         print("[잔고경고] get_balances 빈 응답 → 이번 순회 수동청산 동기화·보유 정리를 건너됨(포지션·추적 보존)")
         return dict(positions)
-    incomplete = False   # 통화 누락·파싱 실패 행이 섞인 응답(부이 #327)
+    if mixed_rows:
+        # 키링 #336-3: dict가 아닌 행이 섞인 응답은 '완전한 스냅샷'이 아니다
+        #  → 잔고 0 확정·수동청산 금지 + 누락 연속 카운트 초기화(누락 2회로 오인 방지)
+        BALANCE_SNAPSHOT_OK = False
+        BALANCE_MISSING_STREAK.clear()
+        print(f"[잔고경고] get_balances 응답에 dict가 아닌 행 {len(balances) - len(rows_valid)}개 섞임 "
+              f"→ 완전 스냅샷 아님(잔고 0 확정·수동청산 동기화 생략, 누락 연속 카운트 초기화)")
+    incomplete = bool(mixed_rows)   # 통화 누락·파싱 실패 행이 섞인 응답(부이 #327)
     for b in rows_valid:
         cur = str(b.get("currency") or "")
         if cur == "KRW":
@@ -2903,6 +2921,24 @@ def guard_pending_overwrite(ticker: str, side: str, intent_id: str) -> bool:
     return False
 
 
+def parked_release_allowed(info: dict, rows, still_open, balance_ok: bool) -> tuple[bool, str]:
+    """보존 매수 추적을 자동으로 해제해도 되는지 판정한다(부이 #337-1·키링 #336-2).
+
+    자동 해제(추적 삭제)는 아래가 '모두' 확인될 때만 허용한다:
+      ① 잔고 대사 성공(balance_ok) ② 주문번호 확인 ③ 거래소 미체결 목록에 없음(rows 조회 성공·still_open 아님)
+    2시간이 지났다는 이유만으로는 절대 지우지 않는다(fail-closed) — 손절 감시에서 빼지는 일을 막는다.
+    """
+    if rows is None:
+        return False, "거래소 미체결 목록 조회 실패"
+    if still_open:
+        return False, "같은 종목의 활성 매수가 거래소 미체결 목록에 있음"
+    if not balance_ok:
+        return False, "바로 앞 잔고 대사 실패"
+    if not str((info or {}).get("order_no") or "").strip():
+        return False, "주문번호(uuid) 미확인"
+    return True, "잔고 대사 성공·미체결 없음·주문번호 확인"
+
+
 def reconcile_parked_buy_orders() -> int:
     """매도 때문에 보존 목록으로 옮긴 매수 주문의 체결을 계속 대사한다(부이 #310).
 
@@ -2947,6 +2983,7 @@ def reconcile_parked_buy_orders() -> int:
                 continue
         rows = fetch_open_orders()
         still_open = None
+        balance_ok = False   # 바로 앞 잔고 대사 성공 여부(자동 해제 판정 입력·부이 #337-1)
         if rows is not None:
             still_open = any(str(r.get("uuid", "") or "").strip() == order_no
                              for r in rows if isinstance(r, dict))
@@ -2954,6 +2991,7 @@ def reconcile_parked_buy_orders() -> int:
                 print(f"[보존매수대사] {ticker} 계좌 미체결에 매수 주문({order_no})이 남아 있음 → 보존 유지(다음 순회 재확인)")
                 continue
             ok, applied = reconcile_closed_order_with_balance(ticker, info)
+            balance_ok = bool(ok)
             if ok:
                 parked_buy_orders.pop(ticker, None)
                 done += 1
@@ -2963,15 +3001,30 @@ def reconcile_parked_buy_orders() -> int:
                       f"→ 보존 추적 정리")
                 continue
         age = time.time() - float(info.get("ts", 0) or 0)
-        # 부이 #327: uncertain 보존 추적이 2시간 넘도록 계좌 미체결에도 없으면 슬롯을 자동 반환한다.
+        # 부이 #337-1·키링 #336-2: 2시간이 지나도 자동 pop하지 않는다(손절 감시 이탈 방지).
         if (str(info.get("status") or "") == ORDER_STATUS_UNCERTAIN and age > PARKED_UNCERTAIN_MAX_SEC
                 and rows is not None and still_open is False):
-            parked_buy_orders.pop(ticker, None)
-            done += 1
-            save_state(today_str_now())
-            print(f"⚠️ [보존만료해제] {ticker} 보존 매수 추적이 status=uncertain {age / 3600.0:.1f}시간 경과·"
-                  f"계좌 미체결 없음 → 슬롯 자동 반환(무한 점유 방지, uuid={order_no or '미확인'}, "
-                  f"잔량={info.get('remaining_qty')}) → 거래소 주문내역 수동 확인 필요")
+            allowed, why = parked_release_allowed(info, rows, still_open, balance_ok=balance_ok)
+            if allowed:
+                parked_buy_orders.pop(ticker, None)
+                done += 1
+                save_state(today_str_now())
+                print(f"[보존매수대사] {ticker} 2시간 경과·{why} → 보존 추적 정리(추가 체결 0 확인)")
+                continue
+            if not info.get("manual_reconcile_required"):
+                info["manual_reconcile_required"] = True
+                info["manual_reconcile_since"] = time.time()
+                save_state(today_str_now())
+                print(f"⚠️ [수동대사이관] {ticker} status=uncertain {age / 3600.0:.1f}시간 경과했지만 자동 해제하지 않음"
+                      f"({why}) → 보존 추적 유지(슬롯 점유·동일 종목 재매수 차단) · 거래소 주문내역 수동 확인 필요"
+                      f"(uuid={order_no or '미확인'}, 잔량={info.get('remaining_qty')})")
+            else:
+                # 10분에 1회만 반복 경고(매 순회 스팸 방지)
+                last_warn = float(info.get("warned_uncertain_ts", 0) or 0)
+                if time.time() - last_warn >= RECONCILE_WARN_INTERVAL_SEC:
+                    info["warned_uncertain_ts"] = time.time()
+                    print(f"⚠️ [수동대사필요] {ticker} 보존 매수 추적이 {age / 3600.0:.1f}시간째 미확정({why})"
+                          f" → 슬롯 점유·재매수 차단 유지 · 거래소 주문내역 확인 필요(uuid={order_no or '미확인'})")
             continue
         if age > PENDING_STALE_SEC * 2:
             # 부이 #324: 30분 경과 경고가 30초 순회마다 반복되지 않게 10분에 1회만 출력
@@ -3588,8 +3641,10 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         risk_add = position_risk_krw(effective_budget)
         if risk_snap["risk_krw"] + risk_add > risk_snap["cap_krw"] + 1e-6:
             print(f"[동시위험한도] 보유+미체결 예상손실 {risk_snap['risk_krw']:,.0f}원 + 신규 {risk_add:,.0f}원 > "
-                  f"계좌 {CONCURRENT_RISK_PCT:.3f}% 상한 {risk_snap['cap_krw']:,.0f}원 → 신규 매수 차단")
-            break
+                  f"계좌 {CONCURRENT_RISK_PCT:.3f}% 상한 {risk_snap['cap_krw']:,.0f}원 → {ticker} 신규 매수 스킵"
+                  f"(다른 후보는 계속 검토)")
+            # 부이 #337-3: 동시위험 초과는 이 후보만 건너뛰고 다음 후보 기회를 살린다(break 금지)
+            continue
         order_budget = effective_budget
         if krw_cash < order_budget:
             continue

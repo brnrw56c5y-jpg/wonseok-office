@@ -511,10 +511,20 @@ class NhFinalDirectiveTest(unittest.TestCase):
 
     # ---------------- 3-4 / 4-1 리스크 기반 예산·최소 2주 ----------------
     def test_risk_based_budget_matches_seed(self):
+        """2026-12-01 1순위: 25만 원 × 최대 4종목 = 100만 원(시드 120만·예비현금 20만)."""
         self.assertEqual(nh.NH_SEED_KRW, 1_200_000)
-        # 120만 × 0.8% = 9,600원 ÷ (손절 2.5% + 비용 0.22%) ≈ 352,941원 → 기존 35만원 한도가 그대로 유효
-        self.assertAlmostEqual(nh.risk_based_budget(50_000), 352_941, delta=10)
-        self.assertEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)), nh.MAX_BUDGET_PER_STOCK)
+        self.assertEqual(nh.MAX_BUDGET_PER_STOCK, 250_000)
+        self.assertEqual(nh.MAX_HOLDINGS, 4)
+        # 120만 × 0.6% = 7,200원 ÷ (손절 2.5% + 비용 0.22% + 예상슬리피지 0.18% = 2.90%) ≈ 248,275원
+        self.assertAlmostEqual(nh.risk_based_budget(50_000), 248_275, delta=10)
+        self.assertEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)), 248_275)
+        # 4종목 합계가 100만 원을 넘지 않고, 시드(120만) 안에 들어온다
+        self.assertLessEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)) * nh.MAX_HOLDINGS, 1_000_000)
+        self.assertLessEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)) * nh.MAX_HOLDINGS, nh.NH_SEED_KRW)
+        # 동시위험: 7,200원 × 4 = 28,800원 ≤ 시드 2.5%(30,000원)
+        self.assertAlmostEqual(nh.total_risk_limit_krw(), 30_000, delta=1)
+        self.assertLessEqual(nh.risk_based_budget(50_000) * (nh.risk_per_position_pct() / 100.0) * nh.MAX_HOLDINGS,
+                             nh.total_risk_limit_krw())
 
     def test_skip_single_share_high_price_stock(self):
         """예산으로 2주가 안 되는 고가주는 스킵, 2주 이상이면 매수"""
@@ -528,21 +538,21 @@ class NhFinalDirectiveTest(unittest.TestCase):
         nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
         nh.is_bounce_confirmed = lambda code, cur: True
         nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")   # 매정 전략 필터는 별도 테스트
-        nh.get_adaptive_scale = lambda: (1.0, "정상100%")
+        nh.get_adaptive_scale = lambda track=None: (1.0, "정상100%")
         nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
             placed.append((side, code, qty, price)) or {"accepted": True, "filled_qty": qty,
                                                       "fill_price": float(price), "pending_qty": 0})
         try:
-            # 고가주(300,000원): 350,000 ÷ 300,000 = 1주 → 스킵
+            # 고가주(300,000원): 한도 248,275 ÷ 300,000 = 0주 → 스킵(1주도 못 살 수 있음)
             nh.get_nh_quote_full = lambda code: (300_000, 310_000, 295_000, 290_000, 1_000_000)
             bought = nh.scan_and_buy({}, {}, 10_000_000, candidates=[{"code": "005930", "name": "삼성전자"}])
             self.assertEqual(bought, 0, f"1주만 살 수 있는 고가주를 매수함: {placed}")
             self.assertEqual(placed, [])
-            # 100,000원: 3주 → 매수
+            # 100,000원: 248,275 ÷ 100,000 = 2주 → 매수(25만 원 한도)
             nh.get_nh_quote_full = lambda code: (100_000, 103_500, 99_000, 97_000, 1_000_000)
             bought = nh.scan_and_buy({}, {}, 10_000_000, candidates=[{"code": "000660", "name": "SK하이닉스"}])
             self.assertEqual(bought, 1, f"2주 이상 가능한 종목이 막힘: {placed}")
-            self.assertEqual(placed[0][2], 3)
+            self.assertEqual(placed[0][2], 2)
         finally:
             nh.get_nh_quote_full = orig["quote"]
             nh.check_5d_trend_and_surge = orig["trend"]
@@ -1644,11 +1654,16 @@ class NhSwingModeTest(unittest.TestCase):
             "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
             "get_nh_quote": nh.get_nh_quote, "place_order": nh.place_order,
             "is_eod_close_window": nh.is_eod_close_window,
+            "fetch_day_change_pct": nh.fetch_day_change_pct,
+            "fetch_index_change_pct": nh.fetch_index_change_pct,
         }
         self.tmpdir = tempfile.mkdtemp(prefix="nh_swing_")
         nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
         nh.LOG_DIR = pathlib.Path(self.tmpdir)
         nh.DRY_RUN = True
+        # 2순위 3중 선별의 거시 입력은 기본 '정상'(당일 +3%, 지수 양호)으로 고정한다 — 각 테스트가 필요한 부분만 바꾼다.
+        nh.fetch_day_change_pct = lambda code: 3.0
+        nh.fetch_index_change_pct = lambda: {"KOSPI": 0.4, "KOSDAQ": 0.1}
         nh.pending_orders.clear()
         nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
@@ -1938,7 +1953,7 @@ class NhBui324Test(unittest.TestCase):
 
 
     def test_parked_uncertain_expires_after_2h(self):
-        """부이 #331: uncertain 보존 매수 추적이 2시간 넘고 계좌 미체결에도 없으면 슬롯 자동 반환."""
+        """부이 #337-1·키링 #336-2: 2시간이 지나도 자동 pop하지 않고 수동 대사 이관으로 남긴다(슬롯 유지)."""
         base = {"side": "buy", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
                 "order_no": "", "price_ref": 10_000.0, "avg_price": 0.0, "before_qty": None,
                 "reason": "t", "status": nh.ORDER_STATUS_UNCERTAIN,
@@ -1946,9 +1961,11 @@ class NhBui324Test(unittest.TestCase):
         nh.parked_buy_orders["005930"] = dict(base, ts=time.time() - 7300)
         nh.parked_buy_orders["000660"] = dict(base, ts=time.time() - 60)
         nh.save_state("2026-12-01")
-        orig = (nh.query_order_fill, nh.fetch_unfilled_rows)
+        orig = (nh.query_order_fill, nh.fetch_unfilled_rows, nh.reconcile_closed_order_with_balance)
         nh.query_order_fill = lambda *a, **k: None
         nh.fetch_unfilled_rows = lambda: []
+        # 바로 앞 잔고 대사 실패 → 체결 여부 미확정
+        nh.reconcile_closed_order_with_balance = lambda code, info: (False, 0)
         import io
         import contextlib
         try:
@@ -1956,14 +1973,349 @@ class NhBui324Test(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 nh.reconcile_parked_buy_orders()
         finally:
-            nh.query_order_fill, nh.fetch_unfilled_rows = orig
-        self.assertIn("[보존만료해제] 005930", buf.getvalue())
-        self.assertNotIn("005930", nh.parked_buy_orders, "만료된 보존 추적이 슬롯을 계속 점유")
+            nh.query_order_fill, nh.fetch_unfilled_rows, nh.reconcile_closed_order_with_balance = orig
+        log = buf.getvalue()
+        self.assertIn("[수동대사이관] 005930", log, f"2시간 경과 미확정 추적을 수동 대사로 이관하지 않음: {log!r}")
+        self.assertNotIn("[보존만료해제] 005930", log, "자동 해제가 다시 살아남(추적 삭제로 손절 감시 이탈 위험)")
+        self.assertIn("005930", nh.parked_buy_orders, "2시간 경과 미확정 추적을 지워버렸음(슬롯·추적 유지 필요)")
+        self.assertTrue(nh.parked_buy_orders["005930"].get("manual_reconcile_required"),
+                        "수동 대사 필요 표시가 남지 않음")
         self.assertIn("000660", nh.parked_buy_orders, "2시간 미만 추적을 해제함")
         with open(nh.STATE_FILE, "r", encoding="utf-8") as f:
             saved = json.load(f)
-        self.assertNotIn("005930", saved.get("parked_buy_orders") or {},
-                         "만료 해제가 상태 파일에 저장되지 않음")
+        self.assertIn("005930", saved.get("parked_buy_orders") or {},
+                      "수동 대사 이관이 상태 파일에 저장되지 않음(재시작 시 재판정 위험)")
+
+    # ---------------- 부이 #337-1·키링 #336-2: 보존 추적 자동 해제 금지 ----------------
+    def test_parked_release_blocked_when_balance_reconcile_failed(self):
+        """잔고 대사(ok)가 실패했으면 미체결 없음·주문번호 있음이어도 자동 해제 금지."""
+        info = {"order_no": "12345", "status": nh.ORDER_STATUS_UNCERTAIN}
+        allowed, why = nh.parked_release_allowed(info, rows=[], still_open=False, balance_ok=False)
+        self.assertFalse(allowed, "잔고 대사 실패인데 자동 해제를 허용함")
+        self.assertIn("잔고 대사", why)
+
+    def test_parked_release_blocked_when_order_no_empty_and_open_buy_exists(self):
+        """주문번호가 빈 값인데 같은 종목 활성 매수가 거래소 미체결에 있으면 자동 해제 금지."""
+        info = {"order_no": "", "status": nh.ORDER_STATUS_UNCERTAIN}
+        allowed, why = nh.parked_release_allowed(info, rows=[{"iem_cd": "005930"}], still_open=True,
+                                                balance_ok=True)
+        self.assertFalse(allowed, "주문번호 미확인+활성 미체결인데 자동 해제를 허용함")
+        self.assertIn("미체결", why)
+        # 잔고 대사는 성공했지만 주문번호가 비어 있으면 여전히 해제 금지
+        allowed2, why2 = nh.parked_release_allowed(info, rows=[], still_open=False, balance_ok=True)
+        self.assertFalse(allowed2, "주문번호 미확인인데 자동 해제를 허용함")
+        self.assertIn("주문번호", why2)
+
+    def test_parked_release_allowed_only_when_all_confirmed(self):
+        info = {"order_no": "12345", "status": nh.ORDER_STATUS_UNCERTAIN}
+        allowed, why = nh.parked_release_allowed(info, rows=[], still_open=False, balance_ok=True)
+        self.assertTrue(allowed, f"모두 확인됐는데 해제를 막음: {why}")
+        # 미체결 목록 조회 실패(None)도 해제 금지
+        allowed2, why2 = nh.parked_release_allowed(info, rows=None, still_open=None, balance_ok=True)
+        self.assertFalse(allowed2, "미체결 목록 조회 실패인데 해제를 허용함")
+
+    def test_bid_side_pending_occupies_slot(self):
+        """키링 #336-1·부이 #337-2: side='bid'로 기록된 매수 미체결도 보유 슬롯·동시위험에 포함."""
+        nh.pending_orders["005930"] = {"side": "bid", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+                                        "ts": time.time(), "status": nh.ORDER_STATUS_ACCEPTED,
+                                        "price_ref": 10_000.0}
+        self.assertEqual(nh.count_open_positions({}), 1, "bid 매수 미체결이 슬롯에서 빠짐")
+        self.assertGreater(nh.concurrent_risk_krw({}), 0, "bid 매수 미체결이 동시위험 합계에서 빠짐")
+        # 대문자·공백 표기도 정규화돼 포함된다
+        nh.pending_orders.clear()
+        nh.pending_orders["000660"] = {"side": " BUY ", "qty": 2, "remaining_qty": 2, "filled_qty": 0,
+                                        "ts": time.time(), "status": nh.ORDER_STATUS_ACCEPTED,
+                                        "price_ref": 20_000.0}
+        self.assertEqual(nh.count_open_positions({}), 1)
+
+    def test_pending_guard_preserves_empty_side_tracking(self):
+        """부이 #337-5: 빈 값 side 추적은 매도가 자리를 비울 때 버리지 않고 보존한다."""
+        nh.pending_orders["005930"] = {"side": "", "qty": 3, "remaining_qty": 3, "filled_qty": 0,
+                                        "ts": time.time(), "status": nh.ORDER_STATUS_UNCERTAIN,
+                                        "order_no": "999", "price_ref": 10_000.0, "intent_id": "X"}
+        # 빈 값 side는 매수로 단정하지 않으므로(키링 #336-1) 슬롯 계산에선 빠진다.
+        self.assertEqual(nh.count_open_positions({}), 0)
+        allowed = nh.guard_pending_overwrite("005930", "sell", "Y")
+        self.assertTrue(allowed, "방향 미분류 추적이 매도(손절)를 막음")
+        self.assertIn("005930", nh.unresolved_side_orders, "빈 값 side 추적이 보존되지 않고 사라짐")
+        self.assertEqual(nh.unresolved_side_orders["005930"].get("order_no"), "999")
+        self.assertEqual(nh.count_open_positions({}), 1, "보존된 방향 미분류 추적이 슬롯을 놓침")
+        nh.save_state("2026-12-01")
+        with open(nh.STATE_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertIn("005930", saved.get("unresolved_side_orders") or {},
+                      "방향 미분류 보존 추적이 상태 파일에 저장되지 않음")
+
+
+class NhPriority123Test(unittest.TestCase):
+    """2026-12-01 1~3순위: 25만×4종목·동시위험한도 / 오버나이트 3중 선별·익일 갭 손절 / 트랙 A·B 분리."""
+
+    def setUp(self):
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
+            "get_nh_quote": nh.get_nh_quote, "get_nh_quote_full": nh.get_nh_quote_full,
+            "place_order": nh.place_order, "is_eod_close_window": nh.is_eod_close_window,
+            "is_opening_gap_window": nh.is_opening_gap_window,
+            "is_opening_early_window": nh.is_opening_early_window,
+            "get_nh_quote_with_open": nh.get_nh_quote_with_open,
+            "is_bounce_confirmed": nh.is_bounce_confirmed,
+            "check_5d_trend_and_surge": nh.check_5d_trend_and_surge,
+            "entry_strategy_check_nh": nh.entry_strategy_check_nh,
+            "is_buy_window": nh.is_buy_window, "is_market_panic": nh.is_market_panic,
+            "fetch_day_change_pct": nh.fetch_day_change_pct,
+            "fetch_index_change_pct": nh.fetch_index_change_pct,
+            "get_adaptive_scale": nh.get_adaptive_scale,
+        }
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_p123_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.DRY_RUN = True
+        for store in (nh.pending_orders, nh.parked_buy_orders, nh.unresolved_side_orders,
+                      nh.bot_managed_qty, nh.trailing_state, nh.last_order_ts):
+            store.clear()
+        nh.daily_trades.clear()
+        nh.daily_buys = 0
+        nh.daily_stop_losses = 0
+        nh.daily_stop_loss_codes.clear()
+        nh.ignored_codes.clear()
+        nh.daily_realized_pnl_krw = 0.0
+        nh.daily_manual_realized_pnl_krw = 0.0
+        nh.consecutive_price_failures = 0
+        nh.recent_outcomes.clear()
+        nh.recent_outcomes_a.clear()
+        nh.recent_outcomes_b.clear()
+        nh.is_eod_close_window = lambda: False
+        nh.is_opening_gap_window = lambda: False
+        nh.is_opening_early_window = lambda: False
+        self.sold = []
+        nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
+            self.sold.append((side, code, qty, reason))
+            or {"accepted": True, "filled_qty": qty, "fill_price": float(kw.get("ref_price") or 0),
+                "pending_qty": 0})
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+        for store in (nh.pending_orders, nh.parked_buy_orders, nh.unresolved_side_orders,
+                      nh.bot_managed_qty, nh.trailing_state, nh.last_order_ts):
+            store.clear()
+        nh.daily_trades.clear()
+        nh.recent_outcomes.clear()
+        nh.recent_outcomes_a.clear()
+        nh.recent_outcomes_b.clear()
+
+    def _quiet(self, fn, *a, **k):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            out = fn(*a, **k)
+        return out, buf.getvalue()
+
+    # ---------------- 1순위: 25만 원 × 4종목 · 동시위험한도 ----------------
+    def test_holdings_limit_is_four(self):
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        holdings = {c: {"qty": 2, "avg_price": 10_000.0} for c in ("A", "B", "C", "D")}
+        for c in holdings:
+            nh.bot_managed_qty[c] = 2
+        nh.get_nh_quote_full = lambda code: (10_000, 10_100, 9_900, 9_900, 1_000_000)
+        bought, log = self._quiet(nh.scan_and_buy, holdings, {k: dict(v) for k, v in holdings.items()},
+                                  10_000_000, [{"code": "005930", "name": "삼성전자"}])
+        self.assertEqual(bought, 0, "MAX_HOLDINGS=4인데 5번째 종목을 매수함")
+        self.assertEqual(self.sold, [], "보유 한도가 찼는데 주문이 나감")
+
+    def test_concurrent_risk_limit_blocks_new_buy(self):
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        holdings = {c: {"qty": 50, "avg_price": 10_000.0} for c in ("A", "B", "C")}   # 각 50만원
+        for c in holdings:
+            nh.bot_managed_qty[c] = 50
+        self.assertGreater(nh.concurrent_risk_krw(holdings), nh.total_risk_limit_krw())
+        nh.get_nh_quote_full = lambda code: (9_850, 10_000, 9_800, 9_840, 1_000_000)   # 고점 대비 -1.5% 눌림
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
+        nh.is_bounce_confirmed = lambda code, cur: True
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+        bought, log = self._quiet(nh.scan_and_buy, holdings, {k: dict(v) for k, v in holdings.items()},
+                                  10_000_000, [{"code": "005930", "name": "삼성전자"}])
+        self.assertEqual(bought, 0, "동시위험 한도를 넘었는데 신규 매수함")
+        self.assertIn("[동시위험한도]", log, f"동시위험 한도 방어 로그가 없음: {log!r}")
+
+    def test_four_positions_risk_within_limit(self):
+        """25만 원 × 4종목 = 총 위험 28,800원 ≤ 30,000원(시드 2.5%)."""
+        budget = min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000))
+        self.assertLessEqual(budget * (nh.risk_per_position_pct() / 100.0) * 4, nh.total_risk_limit_krw() + 1e-6)
+        holdings = {c: {"qty": budget // 10_000, "avg_price": 10_000.0} for c in ("A", "B", "C")}
+        self.assertLess(nh.concurrent_risk_krw(holdings), nh.total_risk_limit_krw())
+
+    # ---------------- 2순위: 오버나이트 3중 선별 ----------------
+    def test_swing_conditions_score(
+            self):
+        index_ok = {"KOSPI": 0.5, "KOSDAQ": 0.2}
+        n, ok, fail = nh._swing_overnight_conditions("005930", 1.2, 10_000, 10_050, 3.0, index_ok)
+        self.assertEqual(n, 4, f"모든 조건 충족인데 점수가 다름: {ok}/{fail}")
+        n, ok, fail = nh._swing_overnight_conditions("005930", 0.2, 10_000, 10_050, 3.0, index_ok)
+        self.assertEqual(n, 3, "세후 +0.5% 미만은 조건①만 빠져야 함")
+        n, _ok, fail = nh._swing_overnight_conditions("005930", 1.2, 9_900, 10_100, 3.0, index_ok)
+        self.assertEqual(n, 3, "고점 대비 -1.0% 초과는 조건②만 빠져야 함")
+        self.assertTrue(any("고점" in f for f in fail), fail)
+        n, _ok, fail = nh._swing_overnight_conditions("005930", 1.2, 10_000, 10_050, 12.0, index_ok)
+        self.assertEqual(n, 3, "당일 +10% 초과 급등은 조건③만 빠져야 함")
+        n, _ok, fail = nh._swing_overnight_conditions("005930", 1.2, 10_000, 10_050, 3.0,
+                                                     {"KOSPI": -0.9, "KOSDAQ": 0.2})
+        self.assertEqual(n, 3, "지수 약세는 조건④만 빠져야 함")
+        self.assertTrue(any("지수" in f for f in fail), fail)
+        # 데이터가 없는 조건은 미충족(안전 판정)
+        n, _ok, fail = nh._swing_overnight_conditions("005930", 1.2, 10_000, 0, None, {})
+        self.assertEqual(n, 1, f"고점·등략·지수 미확인은 미충족이어야 함: {fail}")
+        self.assertLess(n, nh.SWING_MIN_CONDITIONS)
+
+    def test_swing_selection_drops_two_or_more_failures(self):
+        """급등(+12%) + 고점 밀림(-1.5%) 2개 미충족 → 3개 기준 미달로 정리."""
+        nh.is_eod_close_window = lambda: True
+        nh.get_nh_quote = lambda code: (9_850, 10_000)      # +5.26%(세후 5.04%)·고점 -1.5%
+        nh.fetch_day_change_pct = lambda code: 12.0
+        nh.fetch_index_change_pct = lambda: {"KOSPI": 0.3, "KOSDAQ": 0.1}
+        _out, log = self._quiet(nh.monitor_positions, {"005930": {"qty": 2, "avg_price": 9_357.0}})
+        self.assertEqual([c for _, c, _, _ in self.sold], ["005930"], f"조건 미달 종목을 정리하지 않음: {self.sold}")
+        self.assertIn("조건", log)
+
+    def test_swing_selection_keeps_survivor_once(self):
+        """조건 3개를 충족하면 세후 수익 종목은 유지한다."""
+        nh.is_eod_close_window = lambda: True
+        nh.get_nh_quote = lambda code: (10_300, 10_320)
+        nh.fetch_day_change_pct = lambda code: 12.0     # 조건③만 미충족
+        nh.fetch_index_change_pct = lambda: {"KOSPI": 0.3, "KOSDAQ": 0.1}
+        keep = None
+        _out, log = self._quiet(nh.monitor_positions, {"005930": {"qty": 2, "avg_price": 10_000.0}})
+        self.assertEqual(self.sold, [], f"3조건 충족 종목을 정리함: {self.sold}")
+        self.assertIn("[스윙유지] 005930", log)
+
+    # ---------------- 2순위: 익일 시초가 갭 손절 ----------------
+    def _overnight_state(self, entry_day="2026-11-28"):
+        nh.trailing_state["005930"] = {"half_sold": False, "trailing_active": False, "peak_pnl": 1.0,
+                                        "tp1_pct": 3.0, "track": "A", "entry_day": entry_day,
+                                        "entered_at": time.time() - 90_000, "name": "삼성전자"}
+
+    def test_next_day_gap_stop_sells_with_tag(self):
+        self._overnight_state()
+        nh.is_opening_gap_window = lambda: True
+        nh.get_nh_quote = lambda code: (9_600, 9_900)     # -4.0%
+        _out, log = self._quiet(nh.monitor_positions, {"005930": {"qty": 2, "avg_price": 10_000.0}})
+        self.assertEqual([(c, r) for _, c, _, r in self.sold], [("005930", "익일갭손절 -4.00%")],
+                         f"시초 갭 하락 전용 손절이 작동하지 않음: {self.sold}")
+        self.assertIn("🛑 [익일갭손절]", log)
+
+    def test_next_day_gap_early_exit_below_open(self):
+        self._overnight_state()
+        nh.is_opening_early_window = lambda: True
+        nh.get_nh_quote = lambda code: (9_800, 10_200)
+        nh.get_nh_quote_with_open = lambda code: (9_800, 10_200, 10_200)
+        nh.is_bounce_confirmed = lambda code, cur: False
+        _out, log = self._quiet(nh.monitor_positions, {"005930": {"qty": 2, "avg_price": 10_000.0}})
+        self.assertEqual([r for _, _, _, r in self.sold], ["익일갭조기정리 -2.00%"],
+                         f"시초가 아래 음봉 지속인데 조기 정리하지 않음: {self.sold}")
+        self.assertIn("[익일갭조기정리] 005930", log)
+
+    def test_next_day_gap_early_exit_skipped_on_rebound(self):
+        self._overnight_state()
+        nh.is_opening_early_window = lambda: True
+        nh.get_nh_quote = lambda code: (9_800, 10_200)
+        nh.get_nh_quote_with_open = lambda code: (9_800, 10_200, 10_200)
+        nh.is_bounce_confirmed = lambda code, cur: True     # 반등 확인 → 손절 감시 유지
+        _out, log = self._quiet(nh.monitor_positions, {"005930": {"qty": 2, "avg_price": 10_000.0}})
+        self.assertEqual(self.sold, [], f"반등 중인데 조기 정리함: {self.sold}")
+        self.assertIn("반등 확인", log)
+
+    def test_same_day_position_skips_gap_early_exit(self):
+        self._overnight_state(entry_day=nh.today_str_now())   # 오늘 매수 → 익일 갭 로직 대상 아님
+        nh.is_opening_early_window = lambda: True
+        nh.is_opening_gap_window = lambda: True
+        nh.get_nh_quote = lambda code: (9_800, 10_200)
+        nh.get_nh_quote_with_open = lambda code: (9_800, 10_200, 10_200)
+        nh.is_bounce_confirmed = lambda code, cur: False
+        _out, log = self._quiet(nh.monitor_positions, {"005930": {"qty": 2, "avg_price": 10_000.0}})
+        self.assertEqual(self.sold, [], f"당일 매수 종목에 익일 갭 조기정리를 적용함: {self.sold}")
+        self.assertNotIn("[익일갭조기정리]", log)
+
+    def test_no_averaging_down_on_held_code(self):
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        nh.bot_managed_qty["005930"] = 2
+        nh.get_nh_quote_full = lambda code: (10_000, 10_100, 9_900, 9_900, 1_000_000)
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
+        nh.is_bounce_confirmed = lambda code, cur: True
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+        bought = nh.scan_and_buy({}, {}, 10_000_000, [{"code": "005930", "name": "삼성전자"}])
+        self.assertEqual(bought, 0, "이미 보유한 종목에 물타기 매수를 함")
+
+    # ---------------- 3순위: 트랙 A·B 분리 ----------------
+    def test_track_outcomes_split_and_adaptive_scale(self):
+        nh.record_learning_outcome("005930", -1, "손절", track="A")
+        nh.record_learning_outcome("000660", -1, "손절", track="A")
+        scale_a, label_a = nh.get_adaptive_scale("A")
+        scale_b, label_b = nh.get_adaptive_scale("B")
+        self.assertEqual(scale_a, 0.5, f"A 2연패인데 방어 미적용: {label_a}")
+        self.assertEqual(scale_b, 1.0, f"A의 연패가 B 비중을 깎음(트랙 미분리): {label_b}")
+        self.assertEqual(nh.recent_outcomes, [-1, -1], "전체 기록(호환)이 유지되지 않음")
+        self.assertEqual(nh.recent_outcomes_a, [-1, -1])
+        self.assertEqual(nh.recent_outcomes_b, [])
+        # B 트랙 5건 중 1승(20%) → B만 방어 50%
+        for v in (1, -1, -1, -1, -1):
+            nh.record_learning_outcome("000660", v, "테스트", track="B")
+        self.assertEqual(nh.get_adaptive_scale("B")[0], 0.5)
+        self.assertEqual(nh.get_adaptive_scale("A")[0], 0.5)
+
+    def test_track_outcomes_saved_in_state(self):
+        nh.recent_outcomes_a.extend([1, -1])
+        nh.recent_outcomes_b.extend([-1])
+        nh.save_state("2026-12-01")
+        with open(nh.STATE_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved.get("recent_outcomes_a"), [1, -1])
+        self.assertEqual(saved.get("recent_outcomes_b"), [-1])
+        self.assertEqual(nh._restore_outcome_list(saved.get("recent_outcomes_a")), [1, -1])
+
+    def test_scan_buy_records_track_b_and_entry_day(self):
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        nh.get_nh_quote_full = lambda code: (50_000, 51_000, 49_000, 49_500, 2_000_000)
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
+        nh.is_bounce_confirmed = lambda code, cur: True
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+        rec = []
+        nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
+            rec.append((side, code, qty)) or {"accepted": True, "filled_qty": qty,
+                                             "fill_price": float(price), "pending_qty": 0})
+        bought = nh.scan_and_buy({}, {}, 10_000_000,
+                                 [{"code": "000660", "name": "SK하이닉스", "track": "rebound"}])
+        self.assertEqual(bought, 1, f"하락반등 후보가 매수되지 않음: {rec}")
+        st = nh.trailing_state.get("000660") or {}
+        self.assertEqual(st.get("track"), "B", "반등 트랙이 B로 기록되지 않음")
+        self.assertEqual(st.get("entry_day"), nh.today_str_now())
+        self.assertEqual(st.get("name"), "SK하이닉스")
+        # 트랙 B는 50% 예산(125,000원) → 50,000원 × 2주
+        self.assertEqual(rec[0][2], 2, f"하락반등 50% 예산이 적용되지 않음: {rec}")
+
+    def test_exit_summary_line_and_jsonl_on_full_liquidation(self):
+        nh.bot_managed_qty["005930"] = 3
+        nh.trailing_state["005930"] = {"half_sold": True, "trailing_active": True, "peak_pnl": 4.0,
+                                        "track": "A", "entry_day": "2026-11-28",
+                                        "entered_at": time.time() - 45 * 60, "name": "삼성전자"}
+        nh.pending_orders["005930"] = {"side": "sell", "qty": 3, "remaining_qty": 3, "filled_qty": 0,
+                                        "ts": time.time(), "status": nh.ORDER_STATUS_ACCEPTED,
+                                        "reason": "목표익절 +3.00%"}
+        _out, log = self._quiet(nh.record_fill, "005930", "sell", 3, 10_300, 10_000.0, "테스트")
+        self.assertIn("[청산요약] 005930 삼성전자 [Track=A]", log, f"청산요약 1줄이 없음: {log!r}")
+        self.assertIn("보유 45분", log)
+        self.assertIn("사유=목표익절", log)
+        path = pathlib.Path(self.tmpdir) / "nh_exit_log.jsonl"
+        self.assertTrue(path.exists(), "logs/nh_exit_log.jsonl 이 생성되지 않음")
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["track"], "A")
+        self.assertEqual(rows[0]["code"], "005930")
+        self.assertGreater(rows[0]["net_krw"], 0, "세금·수수료 차감 순손익이 계산되지 않음")
 
 
 if __name__ == "__main__":
