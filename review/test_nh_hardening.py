@@ -827,6 +827,73 @@ class NhReviewPatchTest(unittest.TestCase):
         self.assertEqual(nh.bot_managed_qty.get("005930"), 5, "체결 5주 미반영")
         self.assertNotIn("005930", nh.pending_orders)
 
+    def test_negative_balance_change_fails_closed_keeps_pending(self):
+        """키링 #242: 잔고가 주문과 반대 방향으로 변하면(new_fill < 0) 종료 확정 금지 → pending 보존·매도 보류"""
+        import io
+        from contextlib import redirect_stdout
+
+        nh.DRY_RUN = False
+        self._seed_buy_pending(order_no="B242")
+        nh.pending_orders["005930"]["before_qty"] = 5
+        orig = (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state)
+        nh.fetch_unfilled_rows = lambda: []
+        nh.query_order_fill = lambda code, order_no, qty: None
+        nh.get_holdings = lambda: {"005930": {"qty": 3, "avg_price": 10_000.0}}   # 매수인데 2주 감소
+        nh.save_state = lambda *a, **k: None
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                res = nh.reconcile_closed_order_with_balance("005930", nh.pending_orders["005930"])
+                ok = nh.reconcile_buy_before_sell("005930")
+        finally:
+            (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state) = orig
+        self.assertEqual(res, (False, 0), f"방향 불일치인데 종료 확정(True)을 반환함: {res}")
+        self.assertIn("방향불일치", buf.getvalue(), "방향 불일치 로그가 없음")
+        self.assertFalse(ok, "방향 불일치인데 매도로 진행함")
+        self.assertEqual(nh.pending_orders["005930"]["side"], "buy", "방향 불일치인데 pending 삭제")
+        self.assertEqual(nh.bot_managed_qty.get("005930", 0), 0, "잔고 감소를 매수 체결로 반영함")
+
+    def test_negative_balance_change_stale_pending_promoted_uncertain(self):
+        """키링 #242: 방향 불일치는 체결 미확인으로 보고, 오래되면 pending 유지 + uncertain(수동 대사) 승격"""
+        import io
+        from contextlib import redirect_stdout
+
+        nh.DRY_RUN = False
+        nh.pending_orders["005930"] = {
+            "side": "buy", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+            "ts": time.time() - nh.PENDING_STALE_SEC * 3, "order_no": "GONE242",
+            "price_ref": 10_000.0, "avg_price": 0.0, "before_qty": 5,
+            "reason": "테스트", "status": nh.ORDER_STATUS_ACCEPTED,
+        }
+        orig = (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state)
+        nh.fetch_unfilled_rows = lambda: []
+        nh.query_order_fill = lambda code, order_no, qty: None
+        nh.get_holdings = lambda: {"005930": {"qty": 0, "avg_price": 10_000.0}}   # 반대 방향(5주 감소)
+        nh.save_state = lambda *a, **k: None
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                nh.confirm_pending_order("005930")
+        finally:
+            (nh.fetch_unfilled_rows, nh.query_order_fill, nh.get_holdings, nh.save_state) = orig
+        info = nh.pending_orders.get("005930")
+        self.assertIsNotNone(info, "방향 불일치인데 pending을 삭제함")
+        self.assertEqual(info.get("status"), nh.ORDER_STATUS_UNCERTAIN, f"불확실 잠금 미적용: {info}")
+        self.assertIn("수동대사필요", buf.getvalue(), "수동 대사 경고가 없음")
+
+    def test_zero_balance_change_still_confirms_close(self):
+        """키링 #242 회귀: 잔고 변화가 없으면(취소·미체결 종료) 기존처럼 종료 확정"""
+        nh.DRY_RUN = False
+        self._seed_buy_pending(order_no="B243")
+        nh.pending_orders["005930"]["before_qty"] = 5
+        orig = nh.get_holdings
+        nh.get_holdings = lambda: {"005930": {"qty": 5, "avg_price": 10_000.0}}
+        try:
+            res = nh.reconcile_closed_order_with_balance("005930", nh.pending_orders["005930"])
+        finally:
+            nh.get_holdings = orig
+        self.assertEqual(res, (True, 0), f"잔고 무변화 종료를 확정하지 않음: {res}")
+
     def test_stale_pending_kept_without_fill_evidence(self):
         """stale + 미체결 목록에 없어도 체결량을 모르면 pending 삭제 대신 불확실 잠금 유지"""
         nh.DRY_RUN = False

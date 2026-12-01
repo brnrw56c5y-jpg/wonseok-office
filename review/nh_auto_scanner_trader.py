@@ -763,6 +763,10 @@ def reconcile_closed_order_with_balance(code: str, info: dict) -> tuple:
     반환: (확정 여부, 이번에 새로 반영한 체결량). 확정 여부가 False면 호출부는 pending을 지우지 않는다.
     이미 반영한 체결량(info["filled_qty"])을 빼고 '새로 확인된 체결'만 반영해 부분체결에서도
     중복 집계하지 않는다(큐 지적 1: 체결량 확인 없이 pending 삭제 금지).
+
+    fail-closed(키링 #242): 잔고 변화가 주문 방향과 반대(new_fill < 0)면 그 변화를 내 주문의
+    체결로 볼 수 없다(수동 거래·다른 주문 혼입 등). 이때는 종료를 확정하지 않고 (False, 0)을
+    돌려 pending을 잠금·수동 대사로 남기고 매도도 보류시킨다.
     """
     if not isinstance(info, dict):
         return False, 0
@@ -787,8 +791,12 @@ def reconcile_closed_order_with_balance(code: str, info: dict) -> tuple:
     new_fill = int(filled_total) - already
     if new_fill <= 0:
         if new_fill < 0:
-            print(f"[잔고대사-이상] {code} {side} 잔고 기준 체결 {int(filled_total)}주 < 이미 반영 {already}주 "
-                  f"→ 자동 반영하지 않음(수동 대사 필요)")
+            # 잔고가 기대와 반대 방향으로 움직임(수동 매매 충돌·다른 주문 혼입 등) → 체결 확정 불가.
+            # 여기서 (True, 0)을 돌려주면 호출부가 주문 종료로 보고 pending을 지우고 매도까지 진행한다(키링 #242).
+            # fail-closed: pending 유지 + 호출부 매도 보류 + 재대사(오래되면 uncertain 승격·수동 대사)
+            print(f"[잔고대사-방향불일치] {code} {side} 잔고 기준 체결 {int(filled_total)}주 < 이미 반영 {already}주 "
+                  f"→ 종료 확정 금지(fail-closed: pending 유지·매도 보류·수동 대사 필요)")
+            return False, 0
         return True, 0
     fill_px = float(info.get("price_ref", 0) or 0)
     applied = record_fill(code, side, new_fill, fill_px,

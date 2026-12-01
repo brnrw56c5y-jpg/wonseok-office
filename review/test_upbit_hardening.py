@@ -1676,6 +1676,66 @@ def test_stop_loss_sell_identifier_carries_sl_tag():
     assert up.pending_orders["KRW-Z"]["is_stop_loss"] is True
 
 
+def test_negative_balance_change_fails_closed_keeps_pending():
+    """키링 #242: 잔고가 주문과 반대 방향으로 변하면(new_fill < 0) 종료 확정 금지 → pending 보존·매도 보류"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake)
+    up.pending_orders["KRW-Z"]["before_qty"] = 100.0
+    fake.balances["Z"] = [90.0, 1000.0]      # 매수 주문인데 잔고가 줄었다(수동 매도·다른 주문 혼입 등)
+    fake.orders.pop(order["uuid"], None)
+    fake.order_by_identifier.clear()
+
+    captured = {}
+    out_log = capture_stdout(
+        lambda: captured.__setitem__("res", up.reconcile_closed_order_with_balance("KRW-Z", up.pending_orders["KRW-Z"]))
+    )
+    res = captured["res"]
+    assert res == (False, 0.0), f"방향 불일치인데 종료 확정(True)을 반환함: {res}"
+    assert "방향불일치" in out_log, f"방향 불일치 로그가 없음: {out_log!r}"
+
+    ok = up.cancel_live_buy_before_sell("KRW-Z")
+    assert ok is False, "방향 불일치인데 매도로 진행함"
+    assert up.pending_orders["KRW-Z"]["side"] == "buy", "방향 불일치인데 pending을 삭제함"
+    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+        f"매도 주문이 나감: {fake.account_calls}"
+    assert up.bot_managed_qty.get("KRW-Z", 0) == 0, "잔고 감소를 매수 체결로 반영함"
+
+
+def test_negative_balance_change_stale_pending_promoted_uncertain():
+    """키링 #242: 방향 불일치는 체결 미확인으로 보고, 오래되면 pending 유지 + uncertain(수동 대사) 승격"""
+    reset()
+    fake = FakeUpbit(cash=0.0)                # 보유 0 → 주문 전 100 대비 반대 방향
+    up.upbit = fake
+    up.pending_orders["KRW-N"] = {
+        "side": "buy", "qty": 100.0, "remaining_qty": 100.0, "filled_qty": 0.0,
+        "ts": time.time() - up.PENDING_STALE_SEC * 3, "order_no": "gone-242", "price_ref": 900.0,
+        "avg_price": 0.0, "before_qty": 100.0, "reason": "테스트", "status": up.ORDER_STATUS_ACCEPTED,
+        "intent_id": "SUB-B-N-242",
+    }
+    capture_stdout(lambda: up.confirm_pending_order("KRW-N"))
+    info = up.pending_orders.get("KRW-N")
+    assert info is not None, "방향 불일치인데 pending을 삭제함"
+    assert info.get("status") == up.ORDER_STATUS_UNCERTAIN, f"불확실 잠금으로 승격되지 않음: {info}"
+    assert any("[수동대사필요]" in str(t) for t in up.daily_trades), up.daily_trades
+
+
+def test_zero_balance_change_still_confirms_close():
+    """키링 #242 회귀: 잔고 변화가 없으면(취소·미체결 종료) 기존처럼 종료 확정"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake)
+    up.pending_orders["KRW-Z"]["before_qty"] = 100.0
+    fake.orders.pop(order["uuid"], None)
+    fake.order_by_identifier.clear()
+    captured = {}
+    capture_stdout(lambda: captured.__setitem__(
+        "res", up.reconcile_closed_order_with_balance("KRW-Z", up.pending_orders["KRW-Z"])))
+    assert captured["res"] == (True, 0.0), f"잔고 무변화 종료를 확정하지 않음: {captured['res']}"
+
+
 def test_scan_stops_when_quote_failure_limit_reached():
     """스캔 중 시세 실패가 MAX_QUOTE_FAILURES에 달하면 남은 후보를 돌지 않고 즉시 중단"""
     reset()
@@ -1712,6 +1772,9 @@ if __name__ == "__main__":
         ("⑬ 미체결 복원 시 손절 식별자·메타 보존", test_sync_open_orders_preserves_stop_loss_metadata),
         ("⑬ 손절 매도 identifier에 -SL- 표식", test_stop_loss_sell_identifier_carries_sl_tag),
         ("⑬ 스캔 중 시세 실패 한도 도달 → 즉시 중단", test_scan_stops_when_quote_failure_limit_reached),
+        ("⑭ #242 반대 방향 잔고 변화 → fail-closed·pending 보존·매도 보류", test_negative_balance_change_fails_closed_keeps_pending),
+        ("⑭ #242 방향 불일치 stale → uncertain 승격·pending 유지", test_negative_balance_change_stale_pending_promoted_uncertain),
+        ("⑭ #242 회귀: 잔고 무변화는 종료 확정 유지", test_zero_balance_change_still_confirms_close),
         ("① 손절 지연 체결 → 1회 집계·중복 없음", test_stop_loss_delayed_fill_counted_once),
         ("① 손절 부분 체결 → 첫 체결 1회만", test_stop_loss_partial_then_rest_counted_once),
         ("① 재시작 복원 손절 주문 집계/중복 방지", test_stop_loss_state_restored_after_restart),
