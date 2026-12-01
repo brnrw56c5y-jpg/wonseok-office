@@ -1933,7 +1933,17 @@ def _run_bot_inner():
             return
         try:
             initial = get_all_positions()
-            newly_ignored = set(initial.keys()) - set(bot_managed_qty.keys())
+            now_ts = time.time()
+            newly_ignored = set()
+            for tk, pos in initial.items():
+                if tk in bot_managed_qty:
+                    continue
+                if tk in pending_orders or (now_ts - float(last_order_ts.get(tk, 0)) < 3600):
+                    bot_managed_qty[tk] = float(pos["qty"])
+                    trailing_state.setdefault(tk, {"half_sold": False, "peak_pnl": 0.0, "entered_at": now_ts})
+                    print(f"[자동복구] 최근 봇 주문 코인 {tk} ({pos['qty']:.4f}) → 감시 목록으로 편입")
+                else:
+                    newly_ignored.add(tk)
             ignored_tickers.update(newly_ignored)
             if ignored_tickers:
                 print(f"[보호] 기존 보유 코인은 매매 제외됨: {', '.join(sorted(ignored_tickers))}")
