@@ -786,10 +786,14 @@ def scan_leading_stocks(limit: int = 50) -> list[dict]:
                     continue
                 if tval < MIN_TRADING_VALUE_MILLION:
                     continue
-                if not (MIN_CHANGE_PCT <= chg <= MAX_CHANGE_PCT):
+                if MIN_CHANGE_PCT <= chg <= MAX_CHANGE_PCT:
+                    track = "leader"
+                elif -7.0 <= chg <= -2.0 and "quantTop" in url:
+                    track = "rebound"
+                else:
                     continue
                 seen_codes.add(code)
-                candidates.append({"code": code, "name": name, "price": price, "chg": chg, "tval": tval})
+                candidates.append({"code": code, "name": name, "price": price, "chg": chg, "tval": tval, "track": track})
         except Exception:
             continue
     # 거래대금이 많이 실린 주도주 순으로 1차 정렬
@@ -1224,26 +1228,39 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             continue
         if cur <= 0 or high <= 0 or cur > high:
             continue
-        if open_p > 0 and cur <= open_p:
-            continue  # 당일 시가 아래로 밀린 종목(음봉 전환) 제외
-        if open_p > 0 and low_p > 0 and low_p < open_p * 0.985:
-            continue  # 장중 시가 대비 -1.5% 넘게 깊게 깨진 종목 제외
-        ok_trend, surge_ratio = check_5d_trend_and_surge(code, cur, acml_vol)
-        if not ok_trend:
-            continue  # 5일선 아래 하락 추세 제외
-        from_high_pct = ((cur - high) / high) * 100
-        if not (PULLBACK_MIN_PCT <= from_high_pct <= PULLBACK_MAX_PCT):
-            _prev_scan_prices[code] = (cur, time.time())
-            continue
-        if not is_bounce_confirmed(code, cur):
-            continue
-        # 예수금(DRY_RUN에서는 모의 예수금)을 넘지 않게 매수 금액 계산
-        budget = min(MAX_BUDGET_PER_STOCK, max(0, available_cash - MIN_CASH_RESERVE_KRW))
+        track = c.get("track", "leader")
+        if track == "rebound":
+            if low_p <= 0 or ((cur - low_p) / low_p) * 100.0 < 1.0:
+                _prev_scan_prices[code] = (cur, time.time())
+                continue
+            if not is_bounce_confirmed(code, cur):
+                continue
+            budget = min(int(MAX_BUDGET_PER_STOCK * 0.5), max(0, available_cash - MIN_CASH_RESERVE_KRW))
+            tag_desc = f"저점대비 +{((cur - low_p) / low_p) * 100:.2f}% 반등·50%"
+            reason_tag = "하락반등"
+        else:
+            if open_p > 0 and cur <= open_p:
+                continue  # 당일 시가 아래로 밀린 종목(음봉 전환) 제외
+            if open_p > 0 and low_p > 0 and low_p < open_p * 0.985:
+                continue  # 장중 시가 대비 -1.5% 넘게 깊게 깨진 종목 제외
+            ok_trend, surge_ratio = check_5d_trend_and_surge(code, cur, acml_vol)
+            if not ok_trend:
+                continue  # 5일선 아래 하락 추세 제외
+            from_high_pct = ((cur - high) / high) * 100
+            if not (PULLBACK_MIN_PCT <= from_high_pct <= PULLBACK_MAX_PCT):
+                _prev_scan_prices[code] = (cur, time.time())
+                continue
+            if not is_bounce_confirmed(code, cur):
+                continue
+            # 예수금(DRY_RUN에서는 모의 예수금)을 넘지 않게 매수 금액 계산
+            budget = min(MAX_BUDGET_PER_STOCK, max(0, available_cash - MIN_CASH_RESERVE_KRW))
+            tag_desc = f"고점대비 {from_high_pct:.2f}% 눌림"
+            reason_tag = f"눌림 {from_high_pct:.2f}%"
         qty = int(budget // cur)
         if qty < 1:
             continue
-        print(f"⚡ [스캔포착] {c['name']}({code}) 고점대비 {from_high_pct:.2f}% 눌림 -> {qty}주 매수")
-        res = place_order("buy", code, qty, price=cur, reason=f"눌림 {from_high_pct:.2f}%", ref_price=cur)
+        print(f"⚡ [스캔포착] {c['name']}({code}) {tag_desc} -> {qty}주 매수")
+        res = place_order("buy", code, qty, price=cur, reason=reason_tag, ref_price=cur)
         if res["accepted"] or res.get("uncertain"):
             daily_buys += 1
             bought += 1
