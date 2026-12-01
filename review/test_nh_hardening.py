@@ -40,6 +40,7 @@ class NhHardeningTest(unittest.TestCase):
         nh.LOG_DIR = pathlib.Path(self.tmpdir)      # 학습·손절품질 로그가 실제 logs/를 더럽히지 않게
         nh.DRY_RUN = True
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.daily_stop_losses = 0
         nh.daily_stop_loss_codes.clear()
@@ -154,6 +155,7 @@ class NhDirectiveTest(unittest.TestCase):
         nh.LOCK_FILE = os.path.join(self.tmpdir, "locks", "nh_bot.lock")
         nh.DRY_RUN = True
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh._prev_scan_prices.clear()
@@ -337,6 +339,7 @@ class NhFinalDirectiveTest(unittest.TestCase):
         nh.LOCK_FILE = os.path.join(self.tmpdir, "locks", "nh_bot.lock")
         nh.DRY_RUN = True
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.last_order_ts.clear()
@@ -599,6 +602,7 @@ class NhReviewPatchTest(unittest.TestCase):
         nh.LOCK_FILE = os.path.join(self.tmpdir, "locks", "nh_bot.lock")
         nh.DRY_RUN = True
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.last_order_ts.clear()
@@ -712,36 +716,113 @@ class NhReviewPatchTest(unittest.TestCase):
             "is_stop_loss": False, "stop_loss_counted": False,
         }
 
-    def test_sell_blocked_when_buy_unfilled_still_open(self):
+    def test_sell_proceeds_when_buy_unfilled_still_open(self):
+        """부이 #310: 매수 미체결이 계좌에 남아 있어도 손절 매도는 진행하고, 매수 추적은 보존 목록으로 옮긴다."""
         nh.DRY_RUN = False
         self._seed_buy_pending()
         sent = []
-        orig_fetch, orig_call = nh.fetch_unfilled_rows, nh.call
+        orig = (nh.fetch_unfilled_rows, nh.call, nh.save_state, nh.confirm_pending_order, nh.status_of)
         nh.fetch_unfilled_rows = lambda: [{"iem_cd": "005930", "sby_dit_cd_nm": "매수 주문",
                                            "orr_qty": "5", "ny_cns_qty": "5", "itg_orr_no": "B1"}]
-        nh.call = lambda path, payload=None, **kw: (sent.append(path) or {})
+        nh.call = lambda path, payload=None, **kw: (sent.append(path) or {"Output_0": {"mkt_orr_no": "S1"}})
+        nh.status_of = lambda res: ("00000", "성공")
+        nh.save_state = lambda *a, **k: None
+        nh.confirm_pending_order = lambda code, before_qty=None, out=None: out
         try:
             out = nh.place_order("sell", "005930", 5, price=0, reason="손절 -3.0%",
                                  ref_price=9_700.0, avg_price=10_000.0)
         finally:
-            nh.fetch_unfilled_rows, nh.call = orig_fetch, orig_call
-        self.assertFalse(out["accepted"])
-        self.assertTrue(out.get("blocked"), f"매도 보류 표시가 없음: {out}")
-        self.assertEqual(sent, [], "매수 미체결이 살아 있는데 매도 주문을 보냄")
-        self.assertEqual(nh.pending_orders["005930"]["side"], "buy", "매수 추적이 덮어써짐")
+            (nh.fetch_unfilled_rows, nh.call, nh.save_state, nh.confirm_pending_order, nh.status_of) = orig
+        self.assertTrue(out["accepted"], f"매수 미체결을 이유로 손절 매도가 막힘: {out}")
+        self.assertTrue(any("cashSell" in p for p in sent), f"매도 주문이 전송되지 않음: {sent}")
+        self.assertEqual(nh.pending_orders["005930"]["side"], "sell", "매도 추적이 등록되지 않음")
+        self.assertEqual(nh.parked_buy_orders.get("005930", {}).get("side"), "buy", "매수 추적이 보존되지 않음")
+        self.assertEqual(nh.parked_buy_orders["005930"]["order_no"], "B1", "보존한 매수 주문번호가 유실됨")
 
-    def test_sell_blocked_when_unfilled_query_unknown(self):
+    def test_sell_proceeds_when_unfilled_query_unknown(self):
+        """부이 #310: 계좌 미체결 조회가 실패해도 손절은 나가야 한다 → 매수 추적 보존 후 매도 진행."""
         nh.DRY_RUN = False
         self._seed_buy_pending()
-        orig_fetch = nh.fetch_unfilled_rows
-        nh.fetch_unfilled_rows = lambda: None      # 조회 불가 = 알 수 없음 → fail-closed
+        sent = []
+        orig = (nh.fetch_unfilled_rows, nh.call, nh.save_state, nh.confirm_pending_order, nh.status_of)
+        nh.fetch_unfilled_rows = lambda: None      # 조회 불가 = 알 수 없음
+        nh.call = lambda path, payload=None, **kw: (sent.append(path) or {"Output_0": {"mkt_orr_no": "S2"}})
+        nh.status_of = lambda res: ("00000", "성공")
+        nh.save_state = lambda *a, **k: None
+        nh.confirm_pending_order = lambda code, before_qty=None, out=None: out
         try:
             out = nh.place_order("sell", "005930", 5, price=0, reason="손절 -3.0%",
                                  ref_price=9_700.0, avg_price=10_000.0)
         finally:
-            nh.fetch_unfilled_rows = orig_fetch
-        self.assertTrue(out.get("blocked"))
-        self.assertEqual(nh.pending_orders["005930"]["side"], "buy")
+            (nh.fetch_unfilled_rows, nh.call, nh.save_state, nh.confirm_pending_order, nh.status_of) = orig
+        self.assertTrue(out["accepted"], f"조회 실패를 이유로 손절 매도가 막힘: {out}")
+        self.assertTrue(any("cashSell" in p for p in sent), "매도 주문이 전송되지 않음")
+        self.assertIn("005930", nh.parked_buy_orders, "매수 추적이 보존되지 않음")
+
+    def test_duplicate_sell_pending_blocks_second_sell(self):
+        """같은 종목에 살아있는 매도 추적이 있으면 중복 매도는 막는다(부이 #310)."""
+        nh.DRY_RUN = False
+        nh.pending_orders["005930"] = {
+            "side": "sell", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+            "ts": time.time(), "order_no": "S9", "price_ref": 9_800.0, "avg_price": 10_000.0,
+            "before_qty": 5, "reason": "손절 -2.6%", "status": nh.ORDER_STATUS_ACCEPTED,
+            "intent_id": "SUB-SELL-1", "is_stop_loss": True, "stop_loss_counted": False,
+        }
+        sent = []
+        orig = (nh.call, nh.save_state)
+        nh.call = lambda path, payload=None, **kw: (sent.append(path) or {})
+        nh.save_state = lambda *a, **k: None
+        try:
+            out = nh.place_order("sell", "005930", 5, price=0, reason="손절 -3.0%",
+                                 ref_price=9_700.0, avg_price=10_000.0)
+        finally:
+            nh.call, nh.save_state = orig
+        self.assertTrue(out.get("blocked"), f"중복 매도가 차단되지 않음: {out}")
+        self.assertEqual(sent, [], "매도 중복 주문을 보냄")
+        self.assertEqual(nh.pending_orders["005930"]["order_no"], "S9", "기존 매도 추적이 덮어써짐")
+        self.assertFalse(nh.guard_pending_overwrite("005930", "sell", "SUB-NEW"), "가드가 매도 중복을 허용")
+
+    def test_parked_buy_fill_recorded_and_cleared(self):
+        """보존한 매수 추적은 체결/취소가 확정되면 그때 체결분을 반영하고 정리한다."""
+        nh.DRY_RUN = True
+        nh.parked_buy_orders["005930"] = {
+            "side": "buy", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+            "ts": time.time(), "order_no": "B9", "price_ref": 10_000.0, "avg_price": 0.0,
+            "before_qty": None, "reason": "t", "status": nh.ORDER_STATUS_ACCEPTED,
+            "intent_id": "SUB-BUY-9", "is_stop_loss": False, "stop_loss_counted": False,
+        }
+        orig = nh.query_order_fill
+        nh.query_order_fill = lambda code, order_no, qty: {
+            "filled_qty": 5, "fill_price": 10_000.0, "remaining_qty": 0, "source": "테스트"}
+        try:
+            done = nh.reconcile_parked_buy_orders()
+        finally:
+            nh.query_order_fill = orig
+        self.assertEqual(done, 1, "보존 매수 추적 정리 건수")
+        self.assertNotIn("005930", nh.parked_buy_orders, "종료된 보존 추적이 남음")
+        self.assertEqual(nh.bot_managed_qty.get("005930"), 5, "보존 추적의 체결이 반영되지 않음")
+
+    def test_parked_buy_kept_while_still_open(self):
+        """보존한 매수 주문이 계좌에 살아 있으면 버리지 않고 유지한다."""
+        nh.DRY_RUN = True
+        nh.parked_buy_orders["005930"] = {
+            "side": "buy", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+            "ts": time.time(), "order_no": "B7", "price_ref": 10_000.0, "avg_price": 0.0,
+            "before_qty": None, "reason": "t", "status": nh.ORDER_STATUS_ACCEPTED,
+            "intent_id": "SUB-BUY-7", "is_stop_loss": False, "stop_loss_counted": False,
+        }
+        orig = (nh.query_order_fill, nh.fetch_unfilled_rows)
+        nh.query_order_fill = lambda code, order_no, qty: None
+        nh.fetch_unfilled_rows = lambda: [{"iem_cd": "005930", "sby_dit_cd_nm": "매수 주문",
+                                           "orr_qty": "5", "ny_cns_qty": "5", "itg_orr_no": "B7"}]
+        try:
+            done = nh.reconcile_parked_buy_orders()
+        finally:
+            nh.query_order_fill, nh.fetch_unfilled_rows = orig
+        self.assertEqual(done, 0)
+        self.assertIn("005930", nh.parked_buy_orders, "살아있는 보존 매수 추적을 지움")
+        # 보존 중인 종목은 신규 매수 후보에서도 제외된다(같은 종목 중복 매수 방지)
+        self.assertGreaterEqual(nh.count_open_positions({}), 1, "보존 매수 추적이 한도 계산에서 빠짐")
 
     def test_sell_proceeds_after_buy_pending_reconciled(self):
         nh.DRY_RUN = False
@@ -1016,6 +1097,7 @@ class NhQueue247Test(unittest.TestCase):
         nh.ORDER_FILL_RETRY_INTERVAL_SEC = 0
         nh.save_state = lambda *a, **k: None
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.last_order_ts.clear()
@@ -1031,6 +1113,7 @@ class NhQueue247Test(unittest.TestCase):
             setattr(nh, k, v)
         # 다음 테스트 클래스로 상태가 새지 않게 전역 상태를 비운다(손절 종목·pending 잔존 방지)
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.last_order_ts.clear()
@@ -1191,6 +1274,7 @@ class NhMaejeongStrategyTest(unittest.TestCase):
         nh.LOG_DIR = pathlib.Path(self.tmpdir)
         nh.DRY_RUN = True
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.last_order_ts.clear()
@@ -1208,6 +1292,7 @@ class NhMaejeongStrategyTest(unittest.TestCase):
                 continue
             setattr(nh, k, v)
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.daily_trades.clear()
@@ -1374,6 +1459,7 @@ class NhSafetyPatchTest(unittest.TestCase):
         nh.ORDER_FILL_RETRY_INTERVAL_SEC = 0
         nh.save_state = lambda *a, **k: None
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.last_order_ts.clear()
@@ -1388,6 +1474,7 @@ class NhSafetyPatchTest(unittest.TestCase):
         for k, v in self.orig.items():
             setattr(nh, k, v)
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.last_order_ts.clear()
@@ -1563,6 +1650,7 @@ class NhSwingModeTest(unittest.TestCase):
         nh.LOG_DIR = pathlib.Path(self.tmpdir)
         nh.DRY_RUN = True
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.last_order_ts.clear()
@@ -1583,6 +1671,7 @@ class NhSwingModeTest(unittest.TestCase):
         for k, v in self.orig.items():
             setattr(nh, k, v)
         nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh.daily_trades.clear()
@@ -1620,6 +1709,39 @@ class NhSwingModeTest(unittest.TestCase):
         self._quotes({"A": 10_200, "B": 9_900})
         nh.monitor_positions({c: {"qty": 2, "avg_price": 10_000.0} for c in ("A", "B")})
         self.assertEqual([c for _, c, _, _ in self.sold], ["B"], f"손실 종목이 정리되지 않음: {self.sold}")
+
+    def test_eod_kept_swing_still_runs_trailing_and_bep(self):
+        """부이 #310: 오버나잇 유지 종목도 15:14~15:18에 트레일링·본절잠금·손절 검사를 계속 받는다."""
+        nh.is_eod_close_window = lambda: True
+        # A는 세후 +0.28%로 유지 후보이지만, 고점 +5%에서 내려와 트레일링 기준가(10,300)를 이탈함
+        nh.trailing_state["A"] = {"half_sold": True, "trailing_active": True, "peak_pnl": 5.0,
+                                  "tp1_pct": 3.0, "trail_floor": 3.0, "trailing_stop_price": 10_300}
+        self._quotes({"A": 10_050})
+        nh.monitor_positions({"A": {"qty": 2, "avg_price": 10_000.0}})
+        self.assertEqual([c for _, c, _, r in self.sold if "트레일링" in r], ["A"],
+                         f"유지 종목의 트레일링 매도가 15:14~15:18에 건너뛰어짐: {self.sold}")
+
+    def test_eod_kept_swing_skips_half_take_profit(self):
+        """유지 종목은 장 마감 창에서 1차 분할 익절만 생략하고(남길 종목을 덜어내지 않음) 감시는 계속한다."""
+        import io
+        from contextlib import redirect_stdout
+
+        nh.is_eod_close_window = lambda: True
+        self._quotes({"A": 10_500})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            nh.monitor_positions({"A": {"qty": 4, "avg_price": 10_000.0}})
+        self.assertEqual(self.sold, [], f"유지 종목을 장 마감 창에서 분할 매도함: {self.sold}")
+        self.assertIn("분할매도는 생략", buf.getvalue())
+
+    def test_swing_selection_uses_net_pnl_after_cost(self):
+        """부이 #310: 평가 +0.1%는 세후 손실이라 오버나잇 유지하지 않는다(세후 0% 이상만)."""
+        nh.is_eod_close_window = lambda: True
+        self._quotes({"A": 10_010, "B": 10_050})     # A +0.10%(세후 -0.12%) · B +0.50%(세후 +0.28%)
+        nh.monitor_positions({c: {"qty": 2, "avg_price": 10_000.0} for c in ("A", "B")})
+        sold = [c for _, c, _, _ in self.sold]
+        self.assertIn("A", sold, f"세후 손실 종목이 오버나잇 유지됨: {self.sold}")
+        self.assertNotIn("B", sold, f"세후 수익 종목이 정리됨: {self.sold}")
 
     def test_daily_reset_keeps_swing_state(self):
         nh.trailing_state["A"] = {"half_sold": True, "trailing_active": True, "peak_pnl": 3.2,

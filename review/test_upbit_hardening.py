@@ -283,6 +283,12 @@ def reset():
     up.ignored_tickers.clear()
     up.stop_loss_cooldown.clear()   # 앞선 테스트의 24시간 쿨다운이 다음 테스트 후보를 건너뛰지 않게
     up.dust_tickers.clear()
+    # 부이 #310: 잔고 응답 방어·매수 추적 보존 상태도 테스트 간에 새로 시작한다
+    up.parked_buy_orders.clear()
+    up.BALANCE_PARSE_ERROR_TICKERS.clear()
+    up.BALANCE_SEEN_TICKERS.clear()
+    up.BALANCE_MISSING_STREAK.clear()
+    up.BALANCE_SNAPSHOT_OK = False
 
 
 def quotes(prices):
@@ -1220,6 +1226,8 @@ def test_manual_liquidation_sync_clears_internal_position():
     up.pending_orders["KRW-K"] = {"side": "sell", "qty": 7.0, "remaining_qty": 7.0, "filled_qty": 0.0,
                                   "ts": time.time(), "status": up.ORDER_STATUS_ACCEPTED,
                                   "is_stop_loss": False, "stop_loss_counted": False}
+    # 부이 #310: 잔고 응답에서 코인이 빠진 것은 연속 2회 확인 뒤에만 수동청산으로 인정한다
+    up.sync_manual_liquidations(up.get_all_positions())
     cleared = up.sync_manual_liquidations(up.get_all_positions())
     assert cleared == 1, f"정리 건수 {cleared}"
     assert "KRW-M" not in up.bot_managed_qty, "수동 청산 코인이 내부 포지션에 남음"
@@ -1447,40 +1455,114 @@ def test_stop_loss_cancels_and_confirms_buy_order_first():
     assert not up.pending_orders, f"전량 체결 후 pending 잔존: {up.pending_orders}"
 
 
-def test_stop_loss_blocked_when_buy_cancel_not_confirmed():
-    """취소가 실패해 매수 주문이 살아 있으면 매도를 보류하고 매수 추적을 보존한다"""
+def test_stop_loss_proceeds_and_parks_when_buy_cancel_not_confirmed():
+    """부이 #310: 취소가 확인되지 않아도 손절은 나가고, 매수 추적은 보존 목록으로 옮겨 잃지 않는다"""
     reset()
     fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
     fake.cancel_behavior = "fail"
     up.upbit = fake
     quotes({"KRW-Z": 900.0})
     up.bot_managed_qty["KRW-Z"] = 100.0
-    _seed_live_buy_pending("KRW-Z", fake)
+    order = _seed_live_buy_pending("KRW-Z", fake)
     up.monitor_positions({"KRW-Z": {"qty": 100.0, "avg_price": 1000.0}})
-    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
-        "매수 미체결이 살아 있는데 손절 매도가 나감"
-    assert up.pending_orders["KRW-Z"]["side"] == "buy", "매수 pending 추적이 사라짐(덮어쓰기)"
-    assert up.pending_orders["KRW-Z"]["order_no"] == list(fake.orders.keys())[0]
-    assert up.daily_stop_losses == 0
+    assert any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+        f"매수 취소 미확인을 이유로 손절이 막힘: {fake.account_calls}"
+    parked = up.parked_buy_orders.get("KRW-Z") or {}
+    assert parked.get("side") == "buy", f"매수 추적이 보존되지 않음: {up.parked_buy_orders}"
+    assert parked.get("order_no") == order["uuid"], "보존한 매수 uuid가 유실됨"
+    assert up.daily_stop_losses == 1, f"손절 집계 {up.daily_stop_losses}"
 
 
-def test_sell_never_overwrites_live_buy_pending():
-    """안전망: 취소 확인을 건너뛰는 경로가 생기더라도 살아있는 매수 pending을 덮어쓰지 않는다"""
+def test_sell_parks_live_buy_pending_instead_of_overwriting():
+    """안전망: 취소 확인을 건너뛰는 경로가 생기더라도 매수 pending 추적을 버리지 않고 보존 목록에 남긴다"""
     reset()
     fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
     up.upbit = fake
     quotes({"KRW-Z": 900.0})
     up.bot_managed_qty["KRW-Z"] = 100.0
-    _seed_live_buy_pending("KRW-Z", fake)
+    order = _seed_live_buy_pending("KRW-Z", fake)
     orig = up.cancel_live_buy_before_sell
-    up.cancel_live_buy_before_sell = lambda ticker: True     # 이상 상황 강제
+    up.cancel_live_buy_before_sell = lambda ticker: True     # 이상 상황 강제(확인 없이 통과)
     try:
         out = up.execute_sell("KRW-Z", 100.0, reason="손절 -10%", avg_price=1000.0, ref_price=900.0)
     finally:
         up.cancel_live_buy_before_sell = orig
-    assert out.get("blocked") is True, f"덮어쓰기 차단이 동작하지 않음: {out}"
-    assert up.pending_orders["KRW-Z"]["side"] == "buy"
-    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls)
+    assert out["accepted"] is True, f"손절 매도가 막힘: {out}"
+    assert (up.parked_buy_orders.get("KRW-Z") or {}).get("order_no") == order["uuid"], \
+        f"매수 추적이 보존되지 않음(덮어쓰기): {up.parked_buy_orders}"
+    assert any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), "매도 주문 미전송"
+
+
+def test_duplicate_sell_pending_blocks_second_sell_upbit():
+    """같은 코인에 살아있는 매도 추적이 있으면 중복 매도는 막는다(부이 #310)"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    quotes({"KRW-Z": 900.0})
+    up.pending_orders["KRW-Z"] = {
+        "side": "sell", "qty": 100.0, "remaining_qty": 100.0, "filled_qty": 0.0,
+        "ts": time.time(), "order_no": "SL1", "price_ref": 900.0, "avg_price": 1000.0,
+        "before_qty": 100.0, "reason": "손절 -10%", "status": up.ORDER_STATUS_ACCEPTED,
+        "intent_id": "SUB-SL-Z-1", "is_stop_loss": True, "stop_loss_counted": False,
+    }
+    out = up.execute_sell("KRW-Z", 100.0, reason="손절 -11%", avg_price=1000.0, ref_price=880.0)
+    assert out.get("blocked") is True, f"중복 매도가 차단되지 않음: {out}"
+    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), "매도 중복 주문을 보냄"
+    assert up.pending_orders["KRW-Z"]["order_no"] == "SL1", "기존 매도 추적이 덮어써짐"
+
+
+def test_parked_buy_fill_recorded_and_cleared_upbit():
+    """보존한 매수 추적은 체결/취소가 확정되면 그때 체결분을 반영하고 정리한다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    quotes({"KRW-Z": 900.0, "KRW-Q": 1000.0})
+    order = fake._mk("KRW-Q", "bid", 10.0, identifier="SUB-BUY-Q-1")
+    fake._fill(order, 10.0)
+    up.parked_buy_orders["KRW-Q"] = {
+        "side": "buy", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+        "ts": time.time(), "order_no": order["uuid"], "price_ref": 1000.0, "avg_price": 0.0,
+        "before_qty": 0.0, "reason": "t", "status": up.ORDER_STATUS_ACCEPTED,
+        "intent_id": "SUB-BUY-Q-1", "is_stop_loss": False, "stop_loss_counted": False,
+    }
+    done = up.reconcile_parked_buy_orders()
+    assert done == 1, "보존 매수 추적 정리 건수"
+    assert "KRW-Q" not in up.parked_buy_orders, "종료된 보존 추적이 남음"
+    assert abs(float(up.bot_managed_qty.get("KRW-Q", 0)) - 10.0) < 1e-9, "보존 추적의 체결이 반영되지 않음"
+
+
+def test_balance_missing_coin_needs_two_confirmations_before_liquidation():
+    """부이 #310: 잔고 응답에서 코인이 한 번 빠진 것은 '잔고 0'이 아니다(연속 2회여야 수동청산 동기화)"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={}, price=1000.0)   # KRW 행만 내려옴 = 코인 누락
+    up.upbit = fake
+    quotes({"KRW-M": 1000.0})
+    up.bot_managed_qty["KRW-M"] = 5.0
+    up.trailing_state["KRW-M"] = {"half_sold": False, "peak_pnl": 1.0}
+    cleared = up.sync_manual_liquidations(up.get_all_positions())    # 1회 누락
+    assert cleared == 0, "한 번의 응답 누락을 수동청산으로 단정함"
+    assert "KRW-M" in up.bot_managed_qty and "KRW-M" in up.trailing_state, "1회 누락으로 포지션·추적 삭제"
+    cleared = up.sync_manual_liquidations(up.get_all_positions())    # 2회 연속 누락
+    assert cleared == 1, "연속 2회 잔고 0 확인에도 수동청산 동기화가 안 됨"
+    assert "KRW-M" not in up.bot_managed_qty
+    assert "KRW-M" not in up.trailing_state
+
+
+def test_empty_balance_response_skips_liquidation_sync():
+    """빈 잔고 응답은 '모름' → 수동청산 동기화·포지션 정리를 통째로 건너뛴다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={}, price=1000.0)
+    up.upbit = fake
+    quotes({"KRW-E": 1000.0})
+    fake.get_balances = lambda: []
+    up.bot_managed_qty["KRW-E"] = 5.0
+    up.trailing_state["KRW-E"] = {"half_sold": False, "peak_pnl": 2.0}
+    pos = up.get_all_positions()
+    assert pos == {}, f"빈 응답인데 보유로 계산됨: {pos}"
+    cleared = up.sync_manual_liquidations(pos)
+    assert cleared == 0, "빈 응답으로 수동청산 처리함"
+    assert up.balance_zero_confirmed("KRW-E") is False, "빈 응답을 잔고 0 확정으로 봄"
+    assert "KRW-E" in up.bot_managed_qty and "KRW-E" in up.trailing_state, "빈 응답으로 상태 삭제"
 
 
 def test_manual_partial_liquidation_syncs_managed_qty():
@@ -2158,8 +2240,12 @@ if __name__ == "__main__":
         ("⑫ 보유 0개 시세 실패 차단", test_quote_failures_block_buys_with_zero_holdings),
         ("⑫ 손절 전 매수취소·종료확인 후 매도", test_stop_loss_cancels_and_confirms_buy_order_first),
         ("⑫ 개별조회 불가 시 identifier로 종료 확인", test_stop_loss_uses_identifier_when_order_query_fails),
-        ("⑫ 매수취소 미확인 → 매도 보류·추적 보존", test_stop_loss_blocked_when_buy_cancel_not_confirmed),
-        ("⑫ 살아있는 매수 pending 덮어쓰기 금지", test_sell_never_overwrites_live_buy_pending),
+        ("⑯ #310 매수취소 미확인 → 손절 진행·매수 추적 보존", test_stop_loss_proceeds_and_parks_when_buy_cancel_not_confirmed),
+        ("⑯ #310 매수 pending 덮어쓰기 대신 보존", test_sell_parks_live_buy_pending_instead_of_overwriting),
+        ("⑯ #310 매도 중복만 차단", test_duplicate_sell_pending_blocks_second_sell_upbit),
+        ("⑯ #310 보존 매수 체결 반영·정리", test_parked_buy_fill_recorded_and_cleared_upbit),
+        ("⑯ #310 잔고 누락은 연속 2회 확인 후 수동청산", test_balance_missing_coin_needs_two_confirmations_before_liquidation),
+        ("⑯ #310 빈 잔고 응답 → 수동청산 동기화 건너뜀", test_empty_balance_response_skips_liquidation_sync),
         ("⑫ 수동 부분청산 동기화", test_manual_partial_liquidation_syncs_managed_qty),
         ("⑫ 미결 손절 복수 합산 차단", test_effective_stop_losses_sums_multiple_pending_orders),
         ("④ py_compile 통과", test_py_compile),

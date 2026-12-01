@@ -192,6 +192,7 @@ class StateSaveError(RuntimeError):
 trailing_state = {}      # {code: {"half_sold": bool, "trailing_active": bool, "peak_pnl": float}}
 bot_managed_qty = {}     # {code: int} 봇이 직접 매수한(=실제 체결된) 수량만 관리
 pending_orders = {}      # {code: {"side","qty","remaining_qty","filled_qty","ts","order_no","price_ref","avg_price","before_qty","reason"}}
+parked_buy_orders = {}   # {code: info} 매도(손절·청산)를 막지 않으려고 pending 자리에서 옮겨 보존한 '매수' 추적(부이 #310)
 last_order_ts = {}       # {code: float} 중복 주문 쿨다운용 마지막 주문 시각
 dry_run_positions = {}   # {code: {"qty": int, "avg_price": float}} DRY_RUN 모의 보유
 dry_run_cash = float(DRY_RUN_START_CASH)  # DRY_RUN 모의 예수금
@@ -257,6 +258,7 @@ def save_state(last_day_str: str):
         "trailing_state": trailing_state,
         "daily_trades": daily_trades,
         "pending_orders": pending_orders,
+        "parked_buy_orders": parked_buy_orders,
         "last_order_ts": last_order_ts,
         "dry_run_positions": dry_run_positions,
         "dry_run_cash": dry_run_cash,
@@ -755,11 +757,35 @@ def pending_is_active(info) -> bool:
     return str(info.get("status") or "") in LOCKED_STATUSES
 
 
+def park_buy_pending(code: str, info=None) -> bool:
+    """매도로 pending 자리를 비워야 할 때 '살아있는 매수 추적'을 보존 목록으로 옮긴다(부이 #310).
+
+    pending_orders는 종목당 1건이라 매도가 자리를 쓰면 매수 추적이 사라진다. 그렇다고 매도를
+    보류하면 손절이 나가지 못해 손실이 무제한이 된다. 그래서 매수 추적은 parked_buy_orders로
+    옮겨 계속 대사하고(reconcile_parked_buy_orders), 매도는 진행한다.
+    """
+    if info is None:
+        info = pending_orders.get(code)
+    if not isinstance(info, dict) or str(info.get("side") or "") != "buy":
+        return False
+    parked_buy_orders[code] = dict(info)
+    pending_orders.pop(code, None)
+    print(f"[매수추적보존] {code} 매도 진행을 위해 매수 추적을 보존 목록으로 이동"
+          f"(order_no={info.get('order_no') or '미확인'}, 잔량={info.get('remaining_qty')}, "
+          f"status={info.get('status')}) → 매도 후에도 체결 대사를 계속")
+    return True
+
+
 def guard_pending_overwrite(code: str, side: str, intent_id: str) -> bool:
-    """같은 종목의 활성 pending_orders를 신규 주문으로 덮어쓰지 않게 가드한다(부이 #267).
+    """같은 종목의 활성 pending_orders를 신규 주문으로 덮어쓰지 않게 가드한다(부이 #267·#310).
 
     pending_orders는 종목당 1건만 담을 수 있으므로, 다른 주문(order_no/intent_id)이 살아 있는데
     새 주문을 등록하면 앞 주문의 체결 추적이 사라진다. True=진행 가능, False=차단(기존 추적 보존).
+
+    부이 #310: 매도(손절·익절·긴급청산)는 '살아있는 매도 추적'만 막는다.
+    - 실제로 매수가 살아 있으면 매도 전 대사(reconcile_buy_before_sell)가 먼저 정리를 시도하고,
+      확인되지 않은 매수는 park_buy_pending()으로 보존한 뒤 매도를 진행한다(손절 지연이 더 큰 위험).
+    - 같은 종목에 active sell pending이 이미 살아 있으면 중복 매도이므로 반드시 막는다.
     """
     info = pending_orders.get(code)
     if not pending_is_active(info):
@@ -767,11 +793,86 @@ def guard_pending_overwrite(code: str, side: str, intent_id: str) -> bool:
     prev_intent = str(info.get("intent_id") or "")
     if prev_intent and intent_id and prev_intent == intent_id:
         return True
+    prev_side = str(info.get("side") or "")
+    if side == "sell":
+        if prev_side != "sell":
+            # 살아있는 매수 추적은 보존 목록으로 옮겨 체결 대사를 잃지 않게 하고 매도는 진행한다.
+            park_buy_pending(code, info)
+            print(f"[매도진행] {code} 활성 {prev_side or '미상'} 추적은 보존 → 매도 주문 계속")
+            return True
+        print(f"[매도중복차단] {code} 이미 살아있는 매도 추적이 있습니다"
+              f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
+              f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) → 중복 매도 주문을 보내지 않음")
+        return False
     print(f"[주문차단-덮어쓰기방지] {code} 이미 활성 {info.get('side')} 주문 추적이 있습니다"
           f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
           f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) "
           f"→ 신규 {side} 주문을 보내지 않고 기존 추적을 보존")
     return False
+
+
+def reconcile_parked_buy_orders() -> int:
+    """매도 때문에 보존 목록으로 옮긴 매수 주문의 체결을 계속 대사한다(부이 #310).
+
+    - 주문체결 조회로 잔량 0(체결·취소 완료) 또는 거부가 확인되면 체결분만 반영하고 보존 목록에서 제거
+    - 계좌 미체결에 남아 있거나 확인 불가면 보존 유지(체결량을 모르는 채 버리지 않는다)
+    - 30분 넘게 확정할 수 없으면 [수동대사필요] 경고
+    반환: 이번에 종료 정리한 건수
+    """
+    done = 0
+    for code in list(parked_buy_orders.keys()):
+        info = parked_buy_orders.get(code)
+        if not isinstance(info, dict):
+            parked_buy_orders.pop(code, None)
+            continue
+        order_no = str(info.get("order_no") or "").strip()
+        ordered_qty = to_amount(info.get("qty"))
+        q = query_order_fill(code, order_no, ordered_qty) if order_no else None
+        if q is not None:
+            remain = q.get("remaining_qty")
+            filled_total = to_amount(q.get("filled_qty"))
+            reject = str(q.get("rejected") or "").strip()
+            remain_zero = (remain is not None and is_finite_number(remain) and float(remain) <= 0)
+            if remain_zero or (reject and filled_total == 0):
+                already = int(float(info.get("filled_qty", 0) or 0))
+                new_fill = max(0, filled_total - already)
+                if new_fill > 0:
+                    fill_px = q.get("fill_price") if is_valid_price(q.get("fill_price")) \
+                        else float(info.get("price_ref", 0) or 0)
+                    record_fill(code, "buy", new_fill, float(fill_px), source="보존 매수추적 대사")
+                parked_buy_orders.pop(code, None)
+                done += 1
+                how = f"거부·취소 확정({reject})" if (reject and filled_total == 0) else "잔량 0 확인"
+                print(f"[보존매수대사] {code} 매수 주문 종료({how}, 추가 체결 {new_fill}주) → 보존 추적 정리")
+                continue
+            if remain is not None and is_finite_number(remain) and float(remain) > 0:
+                print(f"[보존매수대사] {code} 매수 미체결 {float(remain):.0f}주가 아직 살아 있음 → 보존 유지(다음 순회 재확인)")
+                continue
+        rows = fetch_unfilled_rows()
+        if rows is not None:
+            still_open = any(
+                str(r.get("iem_cd", "") or "").strip() == code
+                and "매수" in str(r.get("sby_dit_cd_nm", "") or "")
+                for r in rows if isinstance(r, dict)
+            )
+            if still_open:
+                print(f"[보존매수대사] {code} 계좌 미체결에 매수 주문이 남아 있음 → 보존 유지(다음 순회 재확인)")
+                continue
+            ok, applied = reconcile_closed_order_with_balance(code, info)
+            if ok:
+                parked_buy_orders.pop(code, None)
+                done += 1
+                print(f"[보존매수대사] {code} 계좌 미체결 없음 + 잔고 대사로 종료 확인(추가 체결 {applied}주) "
+                      f"→ 보존 추적 정리")
+                continue
+        age = time.time() - float(info.get("ts", 0) or 0)
+        if age > PENDING_STALE_SEC * 2:
+            print(f"⚠️ [수동대사필요] {code} 보존한 매수 주문의 체결 여부를 확정할 수 없음"
+                  f"(주문번호={order_no or '미확인'}, {int(age / 60)}분 경과) → 거래소 주문내역 확인 필요")
+        else:
+            print(f"[보존매수대사] {code} 체결 여부 확인 불가 → 보존 유지(다음 순회 재대사)")
+    return done
+
 
 
 def reconcile_buy_before_sell(code: str) -> bool:
@@ -811,6 +912,15 @@ def reconcile_buy_before_sell(code: str) -> bool:
     q = query_order_fill(code, order_no, to_amount(info.get("qty")))
     if q is not None:
         remain = q.get("remaining_qty")
+        reject = str(q.get("rejected") or "").strip()
+        filled_total = to_amount(q.get("filled_qty"))
+        if reject and filled_total == 0:
+            # 거래소가 거부·취소로 종료한 주문 = 취소 확정 근거가 있으므로 추적을 정리하고 매도를 진행한다
+            print(f"[매수대사] {code} 매수 주문이 거래소에서 거부·취소로 종료({reject}, 체결 0주) "
+                  f"→ 추적 정리, 매도 진행")
+            pending_orders.pop(code, None)
+            save_state(today_str_now())
+            return True
         if remain is not None and is_finite_number(remain) and float(remain) > 0:
             print(f"[매도보류] {code} 매수 주문 잔량 {float(remain):.0f}주가 남아 있음 → 매도 보류(추적 보존)")
             return False
@@ -840,6 +950,7 @@ def count_open_positions(managed_holdings: dict) -> int:
     """
     codes = set(managed_holdings.keys())
     codes |= {c for c, q in bot_managed_qty.items() if int(q) > 0}
+    codes |= set(parked_buy_orders.keys())   # 보존한 매수 추적도 칸을 점유한 것으로 본다(부이 #310)
     codes |= {
         c for c, o in pending_orders.items()
         if o.get("side") == "buy" and (
@@ -1928,6 +2039,7 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
     # 매도 미체결/잠금(is_sell_order_pending)만 보고 판단한다.
     if (is_sell_order_pending(code) if is_urgent_sell else is_order_pending(code)):
         print(f"[중복방지] {code} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
+        out["blocked"] = True
         return out
 
     tag = "[DRY_RUN]" if DRY_RUN else ("[모의]" if USE_MOCK else "[실주문]")
@@ -1968,9 +2080,11 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
         # 매도가 매수 pending 자리를 덮어쓰면 나중에 체결된 매수가 손절·트레일링 없이 방치된다
         # → 계좌 미체결 조회로 매수 주문 종료를 확인한 뒤에만 진행한다.
         if not reconcile_buy_before_sell(code):
-            print(f"[매도보류] {code} 매수 미체결 종료가 확인되지 않아 매도를 보류합니다(매수 추적 보존)")
-            out["blocked"] = True
-            return out
+            # 부이 #310: 종료가 확인되지 않아도 매도를 보류하면 손절·긴급청산이 나가지 못해 손실이 커진다.
+            # 매수 추적은 parked_buy_orders로 옮겨 계속 대사하고, 매도는 진행한다(추적 손실 없음).
+            park_buy_pending(code, pending_orders.get(code) or {})
+            print(f"[매도진행] {code} 매수 종료 미확인 → 매수 추적만 보존하고 매도 진행(손절·청산 지연 방지)")
+            save_state(today_str_now())
     intent_id = f"SUB-{side.upper()}-{code}-{int(time.time() * 1000)}"
     # 같은 종목에 다른 활성 주문(미체결·접수 미확인)이 살아 있으면 pending을 덮어쓰지 않는다(부이 #267).
     # (매도 전 매수 대사는 위에서 이미 끝났으므로, 여기서 걸리는 것은 '진짜 살아있는' 다른 주문이다)
@@ -2222,11 +2336,12 @@ def _tp1_pct_of(st: dict) -> float:
 def select_swing_overnight_codes(managed_holdings: dict, max_swing: int = None) -> dict:
     """장 마감(15:14~15:18)에 오버나잇 스윙으로 남길 종목을 고른다(단타+스윙 겸용).
 
-    - 수익 중(pnl >= 0%) 종목만 후보로 두고 **수익률 내림차순**으로 최대 MAX_SWING_OVERNIGHT(2)종목 유지
+    - **세금·수수료 차감 후 순수익률(net >= 0%)** 종목만 후보로 두고 순수익률 내림차순으로
+      최대 MAX_SWING_OVERNIGHT(2)종목 유지한다(부이 #310: 평가수익률 +0.0~0.2%는 실제로는 손실)
     - 나머지(손실 종목 + 수익이어도 상위 2개에 못 든 종목)는 정리 매도해 다음 날 단타 자리(최소 3칸)를 비운다
     - 시세를 확인할 수 없는 종목은 후보에서 제외한다(모르는 채로 고르지 않음)
 
-    반환: {code: pnl} — 오버나잇으로 유지할 종목
+    반환: {code: net_pnl_pct} — 오버나잇으로 유지할 종목
     """
     limit = MAX_SWING_OVERNIGHT if max_swing is None else int(max_swing)
     limit = max(0, limit)
@@ -2250,12 +2365,18 @@ def select_swing_overnight_codes(managed_holdings: dict, max_swing: int = None) 
         pnl = ((cur - avg) / avg) * 100.0
         if not is_finite_number(pnl):
             continue
-        if pnl >= 0.0:
-            scored.append((pnl, code))
-    scored.sort(key=lambda x: (-x[0], x[1]))
-    keep = {code: pnl for pnl, code in scored[:limit]}
+        # 세금(0.20%)·왕복 수수료(0.02%) 차감 후 순수익률로 판정한다(NH_COST_PCT = 0.22%).
+        net_info = compute_net_pnl(avg, cur, 1)
+        net_pnl = net_info.get("net_pnl_pct")
+        if not is_finite_number(net_pnl):
+            net_pnl = pnl - NH_COST_PCT
+        print(f"[스윙선별] {code} 평가 {pnl:+.2f}% · 세후 {net_pnl:+.2f}% (세금·수수료 -{NH_COST_PCT:.2f}%p)")
+        if net_pnl >= 0.0:
+            scored.append((net_pnl, pnl, code))
+    scored.sort(key=lambda x: (-x[0], x[2]))
+    keep = {code: net_pnl for net_pnl, _gross, code in scored[:limit]}
     total = len(managed_holdings or {})
-    print(f"[스윙선별] 수익 중 후보 {len(scored)}종목 → 수익률 상위 {len(keep)}종목만 오버나잇 유지"
+    print(f"[스윙선별] 세후 수익 후보 {len(scored)}종목 → 순수익률 상위 {len(keep)}종목만 오버나잇 유지"
           f"(최대 {limit}종목), 나머지 {max(0, total - len(keep))}종목은 장 마감 정리 → 다음 날 단타 자리 확보")
     return keep
 
@@ -2311,15 +2432,20 @@ def monitor_positions(managed_holdings: dict):
         # 장 마감 전(15:14~15:18) 당일 단타 정리 — 단타+스윙 겸용(2026-12-01)
         #  수익 중 상위 최대 2종목은 오버나잇 스윙으로 유지하고, 나머지(손실·하위 수익)는 정리해
         #  다음 날 단타 자리(최소 3칸)를 비운다.
+        #  부이 #310: 유지 종목도 '장마감정리'만 건너뛰고 손절·본절잠금·트레일링·최종익절 감시는
+        #  반드시 이어서 타도록 continue로 루프를 건너뛰지 않는다(15:14~15:18 감시 공백 제거).
+        keep_for_swing = False
         if eod_window:
             if code in swing_keep:
-                print(f"[스윙유지] {code} {pnl:+.2f}% >= 0% → 오버나잇 보유"
+                keep_for_swing = True
+                net_pct = swing_keep.get(code)
+                print(f"[스윙유지] {code} 평가 {pnl:+.2f}%·세후 {net_pct:+.2f}% → 오버나잇 보유"
                       f"(수익 상위 최대 {MAX_SWING_OVERNIGHT}종목 · 다음 날 손절 {STOP_LOSS_PCT}%·"
-                      f"본절잠금 +{BEP_LOCK_PCT}%·트레일링 그대로 적용)")
+                      f"본절잠금 +{BEP_LOCK_PCT}%·트레일링 그대로 · 오늘 손절·최종익절 감시는 계속)")
+            else:
+                print(f"🔔 [장마감정리] {code} {pnl:+.2f}% → 장 마감 전 정리 매도(다음 날 단타 자리 확보)")
+                _sell(qty, f"장마감정리 {pnl:+.2f}%")
                 continue
-            print(f"🔔 [장마감정리] {code} {pnl:+.2f}% → 장 마감 전 정리 매도(다음 날 단타 자리 확보)")
-            _sell(qty, f"장마감정리 {pnl:+.2f}%")
-            continue
 
         # 손절
         if pnl <= STOP_LOSS_PCT:
@@ -2334,8 +2460,12 @@ def monitor_positions(managed_holdings: dict):
             continue
 
         # 1차 익절(ATR(14) 기반 동적 기준 — 진입 시점에 tp1_pct로 고정)
+        #  오버나잇 유지 종목은 장 마감 창에서 분할매도를 하지 않는다(남길 종목을 미리 덜어내지 않음).
         tp1_pct = _tp1_pct_of(st)
-        if not st["trailing_active"] and pnl >= tp1_pct:
+        if keep_for_swing and not st["trailing_active"] and pnl >= tp1_pct:
+            print(f"〰️ [스윙유지] {code} 1차 익절 기준 {tp1_pct:.2f}% 도달했지만 오버나잇 유지를 위해 "
+                  f"분할매도는 생략(전량 손절·최종익절·트레일링 감시는 유지)")
+        elif not st["trailing_active"] and pnl >= tp1_pct:
             if qty >= 2:
                 sell_qty = max(1, qty // 2)
                 print(f"🎯 {code} 1차 익절({tp1_pct:.2f}%, ATR 기반) -> {sell_qty}주 절반 매도")
@@ -2595,7 +2725,7 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             print(f"[한도] 하루 최대 매수 {MAX_DAILY_BUYS}회 도달 → 후보 순회 중단")
             break
         code = c["code"]
-        if code in all_holdings or code in ignored_codes or code in bot_managed_qty or code in daily_stop_loss_codes or is_order_pending(code):
+        if code in all_holdings or code in ignored_codes or code in bot_managed_qty or code in daily_stop_loss_codes or is_order_pending(code) or code in parked_buy_orders:
             continue
         t0 = time.monotonic()
         cur, high, low_p, open_p, acml_vol = get_nh_quote_full(code)
@@ -2834,6 +2964,13 @@ def _run_bot_inner():
             except Exception:
                 continue
         restore_pending_orders(saved.get("pending_orders", {}))
+        parked_buy_orders.clear()
+        for k, v in dict(saved.get("parked_buy_orders", {}) or {}).items():
+            if isinstance(v, dict) and str(v.get("side") or "buy") == "buy":
+                parked_buy_orders[k] = dict(v)
+        if parked_buy_orders:
+            print(f"[보존매수복원] 재시작 전 보존한 매수 추적 {len(parked_buy_orders)}건 복원: "
+                  f"{', '.join(sorted(parked_buy_orders))}")
     else:
         bot_managed_qty = {}
         trailing_state = {}
@@ -2910,6 +3047,7 @@ def _run_bot_inner():
 
             holdings, available_cash = get_holdings_and_cash()
             reconcile_pending_orders(holdings)
+            reconcile_parked_buy_orders()   # 부이 #310: 매도 때문에 보존한 매수 추적도 계속 대사
             sync_manual_liquidations(holdings)   # 지시서 3-3: 계좌 잔고 0 확인된 봇 보유주 내부 정리
 
             managed_holdings = {}

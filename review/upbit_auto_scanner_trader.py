@@ -230,6 +230,12 @@ ignored_tickers = set()
 dust_tickers = set()      # 평가금액 DUST_MIN_KRW 미만 '먼지' 잔고 (보유 한도·보호목록 계산에서 제외)
 # 잔고 응답에서 한 행이라도 파싱에 실패한 코인 — 이 코인의 포지션·trailing_state는 지우지 않는다(부이 #267)
 BALANCE_PARSE_ERROR_TICKERS = set()
+# 잔고 응답 방어(부이 #310): 응답이 비었거나 특정 코인이 통째로 빠지면 '잔고 0'이 아니라 '모름'이다.
+BALANCE_SNAPSHOT_OK = False        # 이번 순회 잔고 응답이 유효한 목록이었는지
+BALANCE_SEEN_TICKERS = set()       # 이번 응답에 실제로 들어 있던 코인(수량 0 포함)
+BALANCE_MISSING_STREAK = {}         # 응답에서 빠진 횟수(연속 2회 잔고 0 확인 시에만 수동청산 동기화)
+BALANCE_ZERO_CONFIRM = 2           # 수동청산 동기화에 필요한 연속 잔고 0 확인 횟수
+parked_buy_orders = {}             # {ticker: info} 매도가 막히지 않게 pending 자리에서 옮긴 '매수' 추적(부이 #310)
 
 NAVER_EMAIL = os.getenv("NAVER_EMAIL", "")
 NAVER_APP_PW = os.getenv("NAVER_APP_PW", "")
@@ -326,6 +332,7 @@ def save_state(last_day_str: str):
         "trailing_state": trailing_state,
         "daily_trades": daily_trades,
         "pending_orders": pending_orders,
+        "parked_buy_orders": parked_buy_orders,
         "last_order_ts": last_order_ts,
         "stop_loss_cooldown": stop_loss_cooldown,
         "recent_outcomes": recent_outcomes[-10:],
@@ -426,10 +433,13 @@ def has_active_pending_order(ticker: str, side: str = None) -> bool:
 def is_order_pending(ticker: str) -> bool:
     if has_active_pending_order(ticker):
         return True
+    return is_order_cooldown(ticker)
+
+
+def is_order_cooldown(ticker: str) -> bool:
+    """방금 주문을 낸 직후의 중복 주문 방지 대기 시간(180초) 안인지."""
     ts = float(last_order_ts.get(ticker, 0) or 0)
-    if ts and (time.time() - ts) < ORDER_COOLDOWN_SEC:
-        return True
-    return False
+    return bool(ts and (time.time() - ts) < ORDER_COOLDOWN_SEC)
 
 
 def pending_stop_loss_reserve() -> int:
@@ -530,6 +540,11 @@ def sync_manual_liquidations(positions: dict) -> int:
             continue
         if managed <= 1e-9:
             continue
+        if not balance_zero_confirmed(ticker):
+            # 부이 #310: 응답에서 코인이 통째로 빠진 것을 '수동 전량매도'로 단정하지 않는다.
+            print(f"[수동청산보류] {ticker} 잔고 응답에서 누락(연속 {int(BALANCE_MISSING_STREAK.get(ticker, 0))}"
+                  f"/{BALANCE_ZERO_CONFIRM}회) → 수동청산으로 단정하지 않고 포지션·트레일링 상태 보존")
+            continue
         had_qty = float(bot_managed_qty.pop(ticker, 0) or 0)
         had_state = trailing_state.pop(ticker, None) is not None
         if had_qty <= 0 and not had_state:
@@ -546,9 +561,11 @@ def count_open_positions(managed_positions: dict) -> int:
     """현재 보유 코인 + 미체결 매수 예약 = 한도 계산에 쓰는 실제 점유 칸
 
     지시서 2-2: 평가금액 DUST_MIN_KRW 미만 먼지 잔고는 한도 칸을 차지하지 않는다.
+    부이 #310: 매도 때문에 보존 목록으로 옮긴 매수 추적도 칸을 점유한 것으로 본다.
     """
     tickers = {t for t in managed_positions.keys() if t not in dust_tickers}
     tickers |= {t for t, q in bot_managed_qty.items() if float(q) > 0 and t not in dust_tickers}
+    tickers |= set(parked_buy_orders.keys())
     tickers |= {
         t for t, o in pending_orders.items()
         if o.get("side") == "buy" and (
@@ -1686,6 +1703,33 @@ def _current_prices(tickers) -> dict:
     return out
 
 
+def _update_balance_zero_streaks() -> None:
+    """잔고 응답에 없던 코인의 '연속 누락 횟수'를 갱신한다(부이 #310).
+
+    수동 전량매도를 인정하는 근거는 ① 응답에 그 코인이 실제로 있었는데 수량 0
+    ② 응답에서 '연속 BALANCE_ZERO_CONFIRM회' 떠짐 — 둘 중 하나다. 한 번의 누락(API 일시 누락)으로
+    bot_managed_qty·trailing_state를 지우면 손절 감시가 끊긴다.
+    """
+    if not BALANCE_SNAPSHOT_OK:
+        return
+    for t in list(BALANCE_MISSING_STREAK.keys()):
+        if t in BALANCE_SEEN_TICKERS or t not in bot_managed_qty:
+            BALANCE_MISSING_STREAK.pop(t, None)
+    for t in list(bot_managed_qty.keys()):
+        if t in BALANCE_SEEN_TICKERS or t in BALANCE_PARSE_ERROR_TICKERS:
+            continue
+        BALANCE_MISSING_STREAK[t] = int(BALANCE_MISSING_STREAK.get(t, 0)) + 1
+
+
+def balance_zero_confirmed(ticker: str) -> bool:
+    """이번 순회 잔고가 '0으로 확정'됐는지(수동청산 동기화 허용 여부)."""
+    if not BALANCE_SNAPSHOT_OK:
+        return False
+    if ticker in BALANCE_SEEN_TICKERS:
+        return True
+    return int(BALANCE_MISSING_STREAK.get(ticker, 0)) >= BALANCE_ZERO_CONFIRM
+
+
 def get_all_positions() -> dict:
     """보유 코인. DRY_RUN에서는 실계좌 조회(get_balances) 없이 모의 잔고를 돌려준다.
 
@@ -1695,15 +1739,26 @@ def get_all_positions() -> dict:
     if not account_access_allowed() or not upbit:
         dust_tickers.clear()
         BALANCE_PARSE_ERROR_TICKERS.clear()
+        BALANCE_SEEN_TICKERS.clear()
+        BALANCE_MISSING_STREAK.clear()
         return {t: {"qty": float(p["qty"]), "avg_price": float(p["avg_price"])}
                 for t, p in dry_run_positions.items() if float(p["qty"]) > 0}
+    global BALANCE_SNAPSHOT_OK
     positions = {}
     BALANCE_PARSE_ERROR_TICKERS.clear()
     balances = upbit.get_balances()
     if not isinstance(balances, list):
         print(f"[잔고경고] get_balances 응답 형식 이상({type(balances).__name__}) → 기존 상태 보존(포지션 정리 안 함)")
         raise RuntimeError("get_balances 응답 형식 이상(목록 아님)")
-    for b in balances:
+    # 잔고 응답 방어(부이 #310): 빈 응답·코인 누락은 '잔고 0'이 아니라 '모름'이다.
+    # 그대로 수동청산으로 보면 bot_managed_qty·trailing_state가 사라져 손절 감시가 끊긴다.
+    rows_valid = [b for b in balances if isinstance(b, dict)]
+    BALANCE_SNAPSHOT_OK = bool(rows_valid)
+    BALANCE_SEEN_TICKERS.clear()
+    if not rows_valid:
+        print("[잔고경고] get_balances 빈 응답 → 이번 순회 수동청산 동기화·보유 정리를 건너됨(포지션·추적 보존)")
+        return dict(positions)
+    for b in rows_valid:
         if not isinstance(b, dict):
             print(f"[잔고경고] 잔고 항목이 객체가 아님({b!r}) → 이 행은 건넌다(기존 상태 보존)")
             continue
@@ -1714,6 +1769,7 @@ def get_all_positions() -> dict:
             print(f"[잔고경고] 통화(currency) 누락 잔고 행({b!r}) → 파싱 실패로 기록·기존 상태 보존")
             continue
         ticker = f"KRW-{cur}"
+        BALANCE_SEEN_TICKERS.add(ticker)   # 이번 응답에 실제로 있었던 코인(수량 0 포함)
         try:
             qty = float(b["balance"]) + float(b["locked"])
             avg = float(b["avg_buy_price"])
@@ -1747,6 +1803,7 @@ def get_all_positions() -> dict:
             dust.add(tk)
     dust_tickers.clear()
     dust_tickers.update(dust)
+    _update_balance_zero_streaks()   # 응답에서 빠진 코인의 연속 누락 횟수 갱신(부이 #310)
     return positions
 
 
@@ -1935,6 +1992,12 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
     est_price = float(est_price)
     if is_order_pending(ticker):
         print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
+        out["blocked"] = True
+        return out
+    if ticker in parked_buy_orders:
+        # 매도로 자리를 비켜 둔 매수 추적이 살아 있는 코인은 다시 사지 않는다(부이 #310)
+        print(f"[매수차단] {ticker} 보존 중인 매수 주문 추적이 있어 신규 매수를 보내지 않음")
+        out["blocked"] = True
         return out
     now_str = now_kst().strftime("%H:%M:%S")
     est_qty = (krw / est_price) if est_price > 0 else 0.0
@@ -2054,18 +2117,19 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         ref_price = 0.0
     if not is_finite_number(avg_price):
         avg_price = 0.0
-    if (has_active_pending_order(ticker, side="sell") if stop_loss_flag else is_order_pending(ticker)):
-        print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
+    if has_active_pending_order(ticker, side="sell") or (not stop_loss_flag and is_order_cooldown(ticker)):
+        # 부이 #310: 매수 미체결은 매도를 막지 않는다(매도는 '매도 중복'과 쿨다운만 본다).
+        print(f"[중복방지] {ticker} 매도 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
+        out["blocked"] = True
         return out
     if has_live_buy_pending(ticker):
         # 손절·일반 매도 모두: 같은 코인의 매수 미체결을 '취소 요청 → 종료 확인' 후에만 진행한다.
-        # 확인되지 않으면 매도를 보류하고 매수 추적을 보존한다(부이 지적 1: 덮어쓰기·미확인 취소).
+        # 확인되지 않으면 매수 추적을 보존 목록으로 옮기고 매도를 진행한다(부이 #310: 손절 지연 방지).
         if not cancel_live_buy_before_sell(ticker):
-            print(f"[매도보류] {ticker} 매수 미체결 취소/체결 종료가 확인되지 않아 매도를 보류합니다 "
-                  f"→ 다음 순회에서 재확인·재시도(매수 추적 보존)")
-            out["blocked"] = True
-            return out
-        # 매도 자체가 매수 미체결로 막혀서는 안 된다(가격 위험 우선) → 잠금이 확실히 끝났으면 계속
+            print(f"[매도진행] {ticker} 매수 취소·종료가 확인되지 않음 → 매수 추적만 보존하고 매도 진행"
+                  f"(손절·청산 지연 방지)")
+            park_buy_pending(ticker, pending_orders.get(ticker) or {})
+            save_state(today_str_now())
     now_str = now_kst().strftime("%H:%M:%S")
 
     if DRY_RUN:
@@ -2084,11 +2148,6 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         return out
 
     # ---------- ① 주문 의도 선기록 + 즉시 저장 (API 호출 직전) ----------
-    if has_live_buy_pending(ticker):
-        # 안전망: 매수 추적이 살아 있는데 매도로 덮어쓰면 그 주문의 체결을 영영 놓친다.
-        print(f"[덮어쓰기차단] {ticker} 살아있는 매수 미체결 추적이 있어 매도 pending으로 덮어쓰지 않습니다")
-        out["blocked"] = True
-        return out
     intent_id = make_intent_id("sell", ticker, "SL" if stop_loss_flag else "")
     # 같은 코인에 다른 활성 주문이 살아 있으면 매도 pending으로 덮어쓰지 않는다(부이 #267).
     if not guard_pending_overwrite(ticker, "sell", intent_id):
@@ -2449,11 +2508,35 @@ def pending_is_active(info) -> bool:
     return str(info.get("status") or "") in LOCKED_STATUSES
 
 
+def park_buy_pending(ticker: str, info=None) -> bool:
+    """매도로 pending 자리를 비워야 할 때 '살아있는 매수 추적'을 보존 목록으로 옮긴다(부이 #310).
+
+    pending_orders는 코인당 1건이라 매도가 자리를 쓰면 매수 추적이 사라진다. 그렇다고 매도를
+    보류하면 손절이 나가지 못해 손실이 무제한이 된다. 매수 추적은 parked_buy_orders로 옮겨
+    계속 대사하고(reconcile_parked_buy_orders), 매도는 진행한다.
+    """
+    if info is None:
+        info = pending_orders.get(ticker)
+    if not isinstance(info, dict) or str(info.get("side") or "") != "buy":
+        return False
+    parked_buy_orders[ticker] = dict(info)
+    pending_orders.pop(ticker, None)
+    print(f"[매수추적보존] {ticker} 매도 진행을 위해 매수 추적을 보존 목록으로 이동"
+          f"(uuid={info.get('order_no') or '미확인'}, 잔량={info.get('remaining_qty')}, "
+          f"status={info.get('status')}) → 매도 후에도 체결 대사를 계속")
+    return True
+
+
 def guard_pending_overwrite(ticker: str, side: str, intent_id: str) -> bool:
-    """같은 코인의 활성 pending_orders를 신규 주문으로 덮어쓰지 않게 가드한다(부이 #267).
+    """같은 코인의 활성 pending_orders를 신규 주문으로 덮어쓰지 않게 가드한다(부이 #267·#310).
 
     pending_orders는 코인당 1건만 담을 수 있으므로, 다른 주문(uuid/intent_id)이 살아 있는데
     새 주문을 등록하면 앞 주문의 체결 추적이 사라진다. True=진행 가능, False=차단(기존 추적 보존).
+
+    부이 #310: 매도(손절·익절·긴급청산)는 '살아있는 매도 추적'만 막는다.
+    - 매수 추적이 살아 있으면 매도 전 대사(cancel_live_buy_before_sell)가 먼저 취소·종료를 확인하고,
+      확인되지 않은 매수는 park_buy_pending()으로 보존한 뒤 매도를 진행한다(손절 지연이 더 큰 위험).
+    - 같은 코인에 active sell pending이 이미 살아 있으면 중복 매도이므로 반드시 막는다.
     """
     info = pending_orders.get(ticker)
     if not pending_is_active(info):
@@ -2461,11 +2544,83 @@ def guard_pending_overwrite(ticker: str, side: str, intent_id: str) -> bool:
     prev_intent = str(info.get("intent_id") or "")
     if prev_intent and intent_id and prev_intent == intent_id:
         return True
+    prev_side = str(info.get("side") or "")
+    if side == "sell":
+        if prev_side != "sell":
+            park_buy_pending(ticker, info)
+            print(f"[매도진행] {ticker} 활성 {prev_side or '미상'} 추적은 보존 → 매도 주문 계속")
+            return True
+        print(f"[매도중복차단] {ticker} 이미 살아있는 매도 추적이 있습니다"
+              f"(uuid={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
+              f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) → 중복 매도 주문을 보내지 않음")
+        return False
     print(f"[주문차단-덮어쓰기방지] {ticker} 이미 활성 {info.get('side')} 주문 추적이 있습니다"
-          f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
+          f"(uuid={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
           f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) "
           f"→ 신규 {side} 주문을 보내지 않고 기존 추적을 보존")
     return False
+
+
+def reconcile_parked_buy_orders() -> int:
+    """매도 때문에 보존 목록으로 옮긴 매수 주문의 체결을 계속 대사한다(부이 #310).
+
+    - 주문조회로 잔량 0(체결·취소 완료) 또는 거부가 확인되면 체결분만 반영하고 보존 목록에서 제거
+    - 미체결 목록에 남아 있거나 확인 불가면 보존 유지(체결량을 모르는 채 버리지 않는다)
+    - 30분 넘게 확정할 수 없으면 [수동대사필요] 경고
+    반환: 이번에 종료 정리한 건수
+    """
+    done = 0
+    for ticker in list(parked_buy_orders.keys()):
+        info = parked_buy_orders.get(ticker)
+        if not isinstance(info, dict):
+            parked_buy_orders.pop(ticker, None)
+            continue
+        order_no = str(info.get("order_no") or "").strip()
+        qty = float(info.get("qty", 0) or 0)
+        q = query_upbit_order(order_no, "buy", qty, float(info.get("price_ref", 0) or 0)) if order_no else None
+        if q is not None:
+            remain = q.get("remaining_qty")
+            filled_total = q.get("filled_qty")
+            state = str(q.get("state") or "")
+            remain_zero = (remain is not None and is_finite_number(remain) and float(remain) <= 0)
+            if remain_zero or state in ("done", "cancel"):
+                already = float(info.get("filled_qty", 0) or 0)
+                new_fill = max(0.0, float(filled_total or 0) - already) if is_finite_number(filled_total) else 0.0
+                if new_fill > 0:
+                    fill_px = q.get("fill_price") if is_finite_price(q.get("fill_price")) \
+                        else float(info.get("price_ref", 0) or 0)
+                    record_fill(ticker, "buy", new_fill, float(fill_px), source="보존 매수추적 대사")
+                parked_buy_orders.pop(ticker, None)
+                done += 1
+                print(f"[보존매수대사] {ticker} 매수 주문 종료(state={state or '잔량 0'}, 추가 체결 {new_fill:.8f}) "
+                      f"→ 보존 추적 정리")
+                continue
+            if q.get("cancel_pending") or (remain is not None and is_finite_number(remain) and float(remain) > 0):
+                print(f"[보존매수대사] {ticker} 매수 미체결이 아직 살아 있음(state={state or 'wait'}, 잔량 {remain}) "
+                      f"→ 보존 유지(다음 순회 재확인)")
+                continue
+        rows = fetch_open_orders()
+        if rows is not None:
+            still_open = any(str(r.get("uuid", "") or "").strip() == order_no
+                             for r in rows if isinstance(r, dict))
+            if still_open:
+                print(f"[보존매수대사] {ticker} 계좌 미체결에 매수 주문({order_no})이 남아 있음 → 보존 유지(다음 순회 재확인)")
+                continue
+            ok, applied = reconcile_closed_order_with_balance(ticker, info)
+            if ok:
+                parked_buy_orders.pop(ticker, None)
+                done += 1
+                print(f"[보존매수대사] {ticker} 계좌 미체결 없음 + 잔고 대사로 종료 확인(추가 체결 {applied:.8f}) "
+                      f"→ 보존 추적 정리")
+                continue
+        age = time.time() - float(info.get("ts", 0) or 0)
+        if age > PENDING_STALE_SEC * 2:
+            print(f"⚠️ [수동대사필요] {ticker} 보존한 매수 주문의 체결 여부를 확정할 수 없음"
+                  f"(uuid={order_no or '미확인'}, {int(age / 60)}분 경과) → 거래소 주문내역 확인 필요")
+        else:
+            print(f"[보존매수대사] {ticker} 체결 여부 확인 불가 → 보존 유지(다음 순회 재대사)")
+    return done
+
 
 
 def cancel_live_buy_before_sell(ticker: str) -> bool:
@@ -3119,6 +3274,13 @@ def _run_bot_inner():
             except Exception:
                 continue
         restore_pending_orders(saved.get("pending_orders", {}))
+        parked_buy_orders.clear()
+        for k, v in dict(saved.get("parked_buy_orders", {}) or {}).items():
+            if isinstance(v, dict) and str(v.get("side") or "buy") == "buy":
+                parked_buy_orders[k] = dict(v)
+        if parked_buy_orders:
+            print(f"[보존매수복원] 재시작 전 보존한 매수 추적 {len(parked_buy_orders)}건 복원: "
+                  f"{', '.join(sorted(parked_buy_orders))}")
     else:
         # 새 파일(또는 비어있는 상태) → 초기 상태로 시작. 다른 모드 파일이면 load_state가 StateLoadError로
         # 먼저 정지시키므로(모드 불일치), 여기서 실전 미결 잠금을 지우는 경우는 없다.
@@ -3194,6 +3356,7 @@ def _run_bot_inner():
             now_str = now.strftime("%H:%M:%S")
             positions = get_all_positions()
             reconcile_pending_orders(positions)
+            reconcile_parked_buy_orders()   # 부이 #310: 매도 때문에 보존한 매수 추적도 계속 대사
             sync_manual_liquidations(positions)   # 지시서 2-2: 거래소 잔고 0 확인된 코인 내부 정리
 
             managed_positions = {}
@@ -3218,7 +3381,7 @@ def _run_bot_inner():
             for t in list(bot_managed_qty.keys()):
                 if t in BALANCE_PARSE_ERROR_TICKERS:
                     continue   # 잔고 파싱 실패 = 봇 관리 수량 보존
-                if t not in positions and not is_order_pending(t):
+                if t not in positions and not is_order_pending(t) and balance_zero_confirmed(t):
                     del bot_managed_qty[t]
 
             # 1. 봇이 실제 체결로 보유한 수량만 분할 익절 / 트레일링 / 손절 감시
