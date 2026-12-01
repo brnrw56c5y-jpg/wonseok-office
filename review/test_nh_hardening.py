@@ -2944,6 +2944,109 @@ class NhReferencePatchTest(unittest.TestCase):
         self.assertEqual(sorted(holdings), ["005930"], f"1페이지 정상 완료를 거부함: {holdings}")
         self.assertEqual(cash, 100_000)
 
+    def test_balance_summary_field_integrity_holds(self):
+        """예수금(요약) 필드가 없거나 비숫자·NaN·Inf·음수면 이번 순회를 보류한다(셋톡 큐 #373·키링 #371)."""
+        nh.DRY_RUN = False
+        nh.status_of = lambda res: (res.get("rsp_cd"), res.get("rsp_msg"))
+
+        def _row(code="005930"):
+            return {"iem_cd": code, "rsdl_qty": 1, "itg_bnc_qty": 1, "phs_pr": 10_000}
+
+        def _stub(res):
+            nh.call = (lambda endpoint, params, *a, **k:
+                       (res, self._Meta(None, "N", False)) if k.get("want_meta") else res)
+
+        def _resp(o0):
+            return {"Output_0": o0, "Output_1": [_row()], "rsp_cd": "00166", "rsp_msg": "조회가 완료되었습니다."}
+
+        # ① 예수금·주문가능현금 필드가 하나도 없는 요약 → 예수금 0으로 뭉개지 않고 보류
+        for o0 in ({}, {"tot_aet_amt": 100_000, "pft_rt": 1.2}):
+            _stub(_resp(o0))
+            with self.assertRaises(RuntimeError, msg=f"예수금 필드 없는 요약을 통과시킴: {o0}"):
+                nh.get_holdings_and_cash()
+
+        # ② 비숫자·NaN·Inf·음수 예수금 → 보류
+        for bad in ("abc", "nan", "inf", -1, "-100"):
+            _stub(_resp({"orr_pbl_amt2": bad}))
+            with self.assertRaises(RuntimeError, msg=f"비정상 예수금({bad!r})을 통과시킴"):
+                nh.get_holdings_and_cash()
+
+        # ③ 쉼표가 들어간 금액 문자열은 정상 해석(실응답 포맷 방어)
+        _stub(_resp({"orr_pbl_amt2": "100,000"}))
+        holdings, cash = nh.get_holdings_and_cash()
+        self.assertEqual(cash, 100_000, f"쉼표 금액 해석 오류: {cash}")
+        self.assertEqual(sorted(holdings), ["005930"])
+
+        # ④ 앞 필드가 비어 있으면 다음 후보 필드 사용(종전 순서 유지)
+        _stub(_resp({"orr_pbl_amt2": "", "drn_pbl_amt": "55,555"}))
+        _, cash = nh.get_holdings_and_cash()
+        self.assertEqual(cash, 55_555)
+
+    def test_balance_row_field_and_duplicate_holds(self):
+        """종목 행의 코드·수량·평단·중복 무결성 검사 — 불완전·모순 스냅샷이면 매매를 보류한다(셋톡 큐 #373)."""
+        nh.DRY_RUN = False
+        nh.status_of = lambda res: (res.get("rsp_cd"), res.get("rsp_msg"))
+
+        def _stub(rows):
+            res = {"Output_0": {"orr_pbl_amt2": 100_000}, "Output_1": rows,
+                   "rsp_cd": "00166", "rsp_msg": "조회가 완료되었습니다."}
+            nh.call = (lambda endpoint, params, *a, **k:
+                       (res, self._Meta(None, "N", False)) if k.get("want_meta") else res)
+
+        bad_cases = [
+            ([{"iem_cd": "5930", "rsdl_qty": 1, "phs_pr": 10_000}], "종목코드 5자리"),
+            ([{"iem_cd": "A005930", "rsdl_qty": 1, "phs_pr": 10_000}], "종목코드 접두 문자"),
+            ([{"iem_cd": "005930", "phs_pr": 10_000}], "수량 필드 누락"),
+            ([{"iem_cd": "005930", "rsdl_qty": "nan", "phs_pr": 10_000}], "수량 NaN"),
+            ([{"iem_cd": "005930", "rsdl_qty": "inf", "phs_pr": 10_000}], "수량 Inf"),
+            ([{"iem_cd": "005930", "rsdl_qty": -1, "phs_pr": 10_000}], "수량 음수"),
+            ([{"iem_cd": "005930", "rsdl_qty": 1, "phs_pr": "nan"}], "평단 NaN"),
+            ([{"iem_cd": "005930", "rsdl_qty": 1, "phs_pr": -10_000}], "평단 음수"),
+            ([{"iem_cd": "005930", "rsdl_qty": 1, "phs_pr": 10_000},
+              {"iem_cd": "005930", "rsdl_qty": 2, "phs_pr": 9_000}], "종목코드 중복"),
+            (["garbage-row"], "행이 객체가 아님"),
+        ]
+        for rows, label in bad_cases:
+            _stub(rows)
+            out, exc = self._quiet_exc(nh.get_holdings_and_cash)
+            self.assertIsInstance(exc, RuntimeError, f"{label} 행을 통과시킴(출력: {out[-300:]})")
+
+        # 정상 행은 종전과 동일하게 반환: 값이 있는 첫 수량 필드(0이면 다음 필드)를 쓰고, 수량 0 행은 보유가 아니다
+        _stub([{"iem_cd": "005930", "rsdl_qty": "0", "itg_bnc_qty": "5", "phs_pr": "10,000"},
+               {"iem_cd": "000660", "rsdl_qty": "3", "phs_pr": "9,500"},
+               {"iem_cd": "035420", "rsdl_qty": "0", "phs_pr": ""},
+               {"iem_cd": "068270", "rsdl_qty": "2", "phs_pr": ""},
+               # VM 실응답에 정상으로 섞여 오는 '종목·수량 비어 있는 대응 행' → 건너뜀
+               {"iem_nm": "", "iem_cd": "", "rsdl_qty": "0", "itg_bnc_qty": "0", "phs_pr": "0"}])
+        holdings, cash = nh.get_holdings_and_cash()
+        self.assertEqual(cash, 100_000)
+        self.assertEqual(sorted(holdings), ["000660", "005930", "068270"], f"행 처리 오류: {holdings}")
+        self.assertEqual(holdings["005930"]["qty"], 5, f"수량 필드 선택 오류: {holdings}")
+        self.assertEqual(holdings["005930"]["avg_price"], 10_000.0)
+        self.assertEqual(holdings["000660"]["qty"], 3)
+        self.assertNotIn("035420", holdings, "수량 0 행을 보유로 넣음")
+        # 평단이 비어 있는 보유 행은 '오염'이 아니라 '평단 미제공'으로 보아 포지션을 버리지 않는다(그 종목만 판단 생략)
+        self.assertEqual(holdings["068270"]["qty"], 2, "평단 미제공만으로 보유를 누락시킴")
+        self.assertEqual(holdings["068270"]["avg_price"], 0.0)
+
+        # 종목코드가 비었는데 수량이 살아 있는 행은 종목을 식별할 수 없으므로 보류한다
+        _stub([{"iem_nm": "", "iem_cd": "", "rsdl_qty": "7", "phs_pr": "1000"}])
+        out, exc = self._quiet_exc(nh.get_holdings_and_cash)
+        self.assertIsInstance(exc, RuntimeError, f"종목코드 없는 보유 행을 통과시킴(출력: {out[-300:]})")
+
+    def _quiet_exc(self, fn, *a, **k):
+        """출력을 모으며 호출하고 (output, 예외 혹은 None)을 돌린다."""
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        err = None
+        with redirect_stdout(buf):
+            try:
+                fn(*a, **k)
+            except Exception as e:  # noqa: BLE001
+                err = e
+        return buf.getvalue(), err
+
     def test_module_import_survives_non_numeric_common_risk_env(self):
         """공용 RISK_PER_TRADE_PCT가 비숫자여도 import 단계에서 죽지 않고 기본 0.6으로 폴백(셋톡 키링 #362-2)"""
         import subprocess

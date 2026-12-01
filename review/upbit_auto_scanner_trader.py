@@ -131,6 +131,12 @@
  60) VWAP 비교 현재가가 NaN·0이면 모든 비교가 False로 통과되므로 트랙 A 진입을 보류한다(fail-closed).
  61) `RISK_PER_TRADE_PCT` 모듈 초기 대입은 `env_risk_per_trade_pct()`를 거친다. 공용 `RISK_PER_TRADE_PCT`가
      비숫자여도 import 단계에서 ValueError 없이 기본값(0.35)으로 폴백한다(셋톡 키링 #362-2 회귀 테스트로 고정).
+ 62) 잔고 스냅샷 행 무결성(셋톡 큐 #373·키링 #371): 비-dict 행·통화 누락/형식 오류·통화 중복, `balance`·`locked`
+     누락/비숫자/NaN/Inf/음수는 불완전 응답으로 보아 `BALANCE_SNAPSHOT_OK=False`(수동청산 동기화·잔고 0 확정 금지)로
+     처리하고, 해당 코인은 `BALANCE_PARSE_ERROR_TICKERS`에 넣어 포지션·트레일링 상태를 보존한다.
+     완전한 스냅샷의 기준은 **유효한 `KRW` 행 존재**이다. 업비트는 전량 매도된 코인을 응답에서 아예 빼므로
+     '추적 코인이 빠졌다'를 오류로 막으면 수동 청산 후 영원히 보유로 오인한다 → 정상 0개 정리는 종전 누락 연속 로직을 그대로 탄다.
+     `exchange_holding_qty`도 필드가 비정상인 행은 0이 아니라 None(알 수 없음)으로 돌려 대사 확정을 막는다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -141,6 +147,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import time
 import smtplib
 import uuid
@@ -969,12 +976,16 @@ def exchange_holding_qty(ticker: str):
     if not isinstance(rows, list):
         return None
     for b in rows:
-        if not isinstance(b, dict) or str(b.get("currency") or "") != cur:
+        if not isinstance(b, dict) or str(b.get("currency") or "").strip() != cur:
             continue
-        try:
-            total = float(b.get("balance") or 0) + float(b.get("locked") or 0)
-        except Exception:
+        bal = _parse_balance_qty(b.get("balance"))
+        lck = _parse_balance_qty(b.get("locked"))
+        if bal is None or lck is None:
+            # 필드 누락·비숫자·NaN·Inf·음수 = 잔고를 알 수 없다(0과 구분). 셋톡 큐 #373.
+            print(f"[잔고대조오류] {ticker} 잔고 행 필드 누락·비정상"
+                  f"(balance={b.get('balance')!r}, locked={b.get('locked')!r}) → 잔고 비교 불가")
             return None
+        total = bal + lck
         return total if is_finite_number(total) else None
     return 0.0
 
@@ -2125,6 +2136,32 @@ def _reset_balance_missing_streaks(reason: str = "") -> None:
               f"(수동청산은 연속 {BALANCE_ZERO_CONFIRM}회 확인 필요)")
 
 
+def _parse_balance_qty(raw):
+    """잔고 행의 수량·금액 문자열 → float. 값이 쓸 수 없으면 None.
+
+    통화(KRW)·코인 잔고는 API가 문자열로 준다. 쉼표·앞뒤 공백은 허용하고,
+    빈 값·비숫자·bool·NaN·Inf·음수는 '값을 알 수 없음(None)'으로 돌린다(셋톡 큐 #373).
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        s = str(raw).replace(",", "").strip()
+    except Exception:
+        return None
+    if not s:
+        return None
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v < 0:
+        return None
+    return v
+
+
+BALANCE_CURRENCY_RE = re.compile(r"^[A-Z0-9]{1,10}$")   # 업비트 통화 코드(대문자·숫자,예: BTC·ETH·TRUMP)
+
+
 def get_all_positions() -> dict:
     """보유 코인. DRY_RUN에서는 실계좌 조회(get_balances) 없이 모의 잔고를 돌려준다.
 
@@ -2162,22 +2199,65 @@ def get_all_positions() -> dict:
         BALANCE_MISSING_STREAK.clear()
         print(f"[잔고경고] get_balances 응답에 dict가 아닌 행 {len(balances) - len(rows_valid)}개 섞임 "
               f"→ 완전 스냅샷 아님(잔고 0 확정·수동청산 동기화 생략, 누락 연속 카운트 초기화)")
-    incomplete = bool(mixed_rows)   # 통화 누락·파싱 실패 행이 섞인 응답(부이 #327)
+    incomplete = bool(mixed_rows)   # 통화 누락·중복·파싱 실패 행이 섞인 응답(부이 #327)
+    # 통화 중복 검사(셋톡 큐 #373·키링 #371): 같은 통화 행이 둘 이상이면 어느 값이 실제 잔고인지 알 수 없다.
+    #  정상 응답은 통화당 1행이므로 중복은 잘린·섞인 응답의 신호다 → 완전 스냅샷으로 보지 않는다.
+    currency_counts = {}
     for b in rows_valid:
-        cur = str(b.get("currency") or "")
-        if cur == "KRW":
-            continue
+        c = str(b.get("currency") or "").strip()
+        if c:
+            currency_counts[c] = currency_counts.get(c, 0) + 1
+    duplicate_currencies = {c for c, n in currency_counts.items() if n > 1}
+    if duplicate_currencies:
+        incomplete = True
+        BALANCE_MISSING_STREAK.clear()
+        print(f"[잔고경고] 통화(currency) 중복 행 {sorted(duplicate_currencies)} → 값이 모순된 불완전 응답"
+              f"(잔고 0 확정·수동청산 동기화 생략, 누락 연속 카운트 초기화)")
+        for c in duplicate_currencies:
+            if c != "KRW":
+                BALANCE_PARSE_ERROR_TICKERS.add(f"KRW-{c}")
+    krw_row_ok = False      # 유효한 KRW(원화) 행이 있는지 = 완전한 계좌 스냅샷의 기준
+    parsed_currencies = set()
+    for b in rows_valid:
+        cur = str(b.get("currency") or "").strip()
         if not cur:
             print(f"[잔고경고] 통화(currency) 누락 잔고 행({b!r}) → 파싱 실패로 기록·기존 상태 보존")
             incomplete = True
             continue
+        if cur in parsed_currencies:
+            continue    # 중복 통화의 두 번째 행은 위에서 이미 보류 처리(같은 코인을 두 번 계산하지 않음)
+        parsed_currencies.add(cur)
+        if not BALANCE_CURRENCY_RE.match(cur):
+            print(f"[잔고경고] 통화 코드 형식이 비정상({cur!r})인 잔고 행({b!r}) → 파싱 실패로 기록·기존 상태 보존")
+            incomplete = True
+            if cur != "KRW":
+                BALANCE_PARSE_ERROR_TICKERS.add(f"KRW-{cur}")
+            continue
+        bal = _parse_balance_qty(b.get("balance"))
+        lck = _parse_balance_qty(b.get("locked"))
+        if cur == "KRW":
+            # 예수금 행도 무결성 검사 대상(셋톡 큐 #373). KRW 행이 정상일 때만 완전한 스냅샷으로 본다.
+            if bal is None or lck is None:
+                print(f"[잔고경고] KRW 잔고 행의 balance·locked 값이 누락·비정상"
+                      f"(balance={b.get('balance')!r}, locked={b.get('locked')!r}) → 불완전 스냅샷")
+                incomplete = True
+            else:
+                krw_row_ok = True
+            continue
         ticker = f"KRW-{cur}"
+        if bal is None or lck is None:
+            # balance·locked 누락/비숫자/NaN/Inf/음수 → 이 코인의 잔고를 알 수 없다.
+            #  이 코인의 포지션/trailing_state를 지우지 않는다(부이 #267: 비정상 행으로 상태 삭제 금지)
+            print(f"[잔고경고] {ticker} 잔고 필드 누락·비정상(balance={b.get('balance')!r}, "
+                  f"locked={b.get('locked')!r}) → 이 코인은 보유 계산에서 건너뛰고 기존 포지션·트레일링 상태를 보존")
+            BALANCE_PARSE_ERROR_TICKERS.add(ticker)
+            incomplete = True
+            continue
+        qty = bal + lck
         try:
-            qty = float(b["balance"]) + float(b["locked"])
-            avg = float(b["avg_buy_price"])
+            avg = float(str(b.get("avg_buy_price")).replace(",", "").strip())
         except Exception as e:
-            # 이 코인의 포지션/trailing_state를 지우지 않는다(부이 #267: 비정상 행으로 상태 삭제 금지)
-            print(f"[잔고경고] {ticker} 잔고·평단 파싱 실패({type(e).__name__}: {e}) "
+            print(f"[잔고경고] {ticker} 평단 파싱 실패({type(e).__name__}: {e}) "
                   f"→ 이 코인은 보유 계산에서 건너뛰고 기존 포지션·트레일링 상태를 보존")
             BALANCE_PARSE_ERROR_TICKERS.add(ticker)
             incomplete = True
@@ -2194,6 +2274,13 @@ def get_all_positions() -> dict:
         BALANCE_SEEN_TICKERS.add(ticker)
         if qty > 0 and avg > 0:
             positions[ticker] = {"qty": qty, "avg_price": avg}
+    if not krw_row_ok:
+        # 업비트 /v1/accounts는 전량 매도된 코인을 아예 빼고 준다(정상 0개 정리는 아래 누락 연속 로직이 처리).
+        #  그런 '정상적으로 짧은' 응답과 '잘린' 응답을 구분하는 기준이 유효한 KRW 행이다(셋톡 큐 #373).
+        #  KRW 행이 없으면 완전 스냅샷으로 보지 않아 수동청산 동기화·잔고 0 확정을 하지 않는다(fail-closed).
+        incomplete = True
+        print("[잔고경고] 잔고 응답에 유효한 KRW(원화) 행이 없음 → 완전한 계좌 스냅샷으로 보지 않음"
+              "(잔고 0 확정·수동청산 동기화 생략)")
     # 부이 #327: 한 행이라도 비었거나 불완전하면 이번 응답으로 '잔고 0'을 확정하지 않는다.
     BALANCE_SNAPSHOT_OK = not incomplete
     if incomplete:
@@ -2220,10 +2307,21 @@ def get_all_positions() -> dict:
 
 
 def get_krw_cash() -> float:
-    """원화 예수금. DRY_RUN에서는 실계좌 조회(get_balance) 없이 모의 예수금을 쓴다."""
+    """원화 예수금. DRY_RUN에서는 실계좌 조회(get_balance) 없이 모의 예수금을 쓴다.
+
+    값이 비숫자·NaN·Inf·음수면 0으로 낙하시키지 않고 이번 순회를 보류한다(fail-closed).
+    0으로 낙하시키면 '예수금 0'으로 오인해 매수만 멈추지만, 음수·NaN을 그대로 쓰면 주문 금액 계산이 깨진다.
+    """
     if not account_access_allowed() or not upbit:
         return float(dry_run_cash)
-    return float(upbit.get_balance("KRW") or 0)
+    raw = upbit.get_balance("KRW")
+    if raw is None or str(raw).strip() == "":
+        return 0.0
+    cash = _parse_balance_qty(raw)
+    if cash is None:
+        print(f"[잔고경고] KRW 예수금 값이 비정상({raw!r}) → 주문 금액 계산 불가로 이번 순회 보류")
+        raise RuntimeError(f"KRW 예수금 값 비정상({raw!r})")
+    return float(cash)
 
 
 DEFINITE_REJECTION_CODES = {

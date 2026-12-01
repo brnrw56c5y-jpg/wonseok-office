@@ -121,6 +121,13 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
      `[잔고불완전]`으로 이번 순회를 보류한다(`RuntimeError`) — 1페이지 목록만 전체 잔고로 쓰지 않는다(셋톡 키링 #362-1).
   52) `RISK_PER_TRADE_PCT` 모듈 초기 대입은 `env_risk_per_trade_pct()`를 거친다. 공용 `RISK_PER_TRADE_PCT`가
      비숫자여도 import 단계에서 ValueError 없이 기본값(0.6)으로 폴백한다(키링 #362-2 회귀 테스트로 고정).
+ 53) 잔고 스냅샷 상세 검증 강화(셋톡 큐 #373·키링 #371): `get_holdings_and_cash()`가
+     ① 요약(Output_0)의 예수금·주문가능현금 필드가 하나도 없거나 비숫자·NaN·Inf·음수면,
+     ② 종목 행이 객체가 아니거나 종목코드가 6자리 숫자가 아니거나 보유수량 필드가 없거나 수량·평단이
+        비숫자·NaN·Inf·음수이거나, ③ 같은 종목코드가 두 번 오면
+     `[잔고불완전]`으로 이번 순회 매매를 보류한다(`RuntimeError`). 부분·모순 된 스냅샷으로 매도·추적삭제를 하지 않는다.
+     실응답에는 종목명·코드가 빈 0수량 대응 행이 정상으로 섞여 오므로 그런 행은 건너뛰고(수량이 살아 있으면 보류),
+     평단이 비었거나 0인 보유 행은 '평단 미제공'으로 보아 포지션을 버리지 않고 그 종목만 판단을 건너뛴다.
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
@@ -2697,6 +2704,43 @@ def check_vi_halt_nh(code: str) -> dict:
     return {"halted": False, "unknown": False, "note": f"정상(vi_type_code={vi or '0'})"}
 
 
+NH_HOLDING_CODE_RE = re.compile(r"^\d{6}$")          # 보유 종목코드: KRX 6자리 숫자
+NH_CASH_FIELDS = ("orr_pbl_amt2", "orr_pbl_amt1", "drn_pbl_amt", "ord_psbl_cash", "dca", "dnca_tot_amt")
+NH_QTY_FIELDS = ("rsdl_qty", "itg_bnc_qty", "hldg_qty", "bnc_qty")
+NH_AVG_PRICE_FIELDS = ("phs_pr", "pchs_avg_pric", "avg_pchs_pr")
+
+
+def _parse_nh_number(raw):
+    """NH 응답 문자열·숫자 → float. 값이 쓸 수 없으면 None.
+
+    쉼표·앞뒤 공백은 허용하고, 빈 값·bool·비숫자·NaN·Inf는 None으로 돌린다(셋톡 큐 #373).
+    음수 여부는 호출부가 필드 성격에 맞춰 판단한다.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        s = str(raw).replace(",", "").strip()
+    except Exception:
+        return None
+    if not s:
+        return None
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _first_present_value(row, fields):
+    """row에서 먼저 나오는 '값이 있는' 필드 (이름, 값). 없으면 (None, None)."""
+    if not isinstance(row, dict):
+        return None, None
+    for f in fields:
+        if f in row and row.get(f) is not None and str(row.get(f)).strip() != "":
+            return f, row.get(f)
+    return None, None
+
+
 def get_holdings_and_cash() -> tuple[dict, int]:
     """NH 공식 SDK 잔고 + 예수금 조회 (DRY_RUN에서는 모의 잔고 사용 - 계좌 접근 차단)"""
     if not account_access_allowed():
@@ -2768,14 +2812,84 @@ def get_holdings_and_cash() -> tuple[dict, int]:
         print(f"[잔고불완전] 연속조회가 {pages_done}페이지에서 끝나지 않았습니다(cts 남아 있음) → "
               f"누락 종목이 포지션 추적에서 빠지지 않게 이번 순회 보류")
         raise RuntimeError(f"잔고 연속조회 미완료({pages_done}페이지 조회 후 cts 남음)")
-    cash = int(float(o0.get("orr_pbl_amt2") or o0.get("orr_pbl_amt1") or o0.get("drn_pbl_amt") or o0.get("ord_psbl_cash") or o0.get("dca") or o0.get("dnca_tot_amt") or 0))
+    # ---------- 요약(예수금) 무결성 (셋톡 큐 #373·키링 #371) ----------
+    #  예수금을 0으로 뭉개면 '예수금 없음=매수 스킵'으로 조용히 실패하고, 비정상 값을 그대로 쓰면 주문 금액이 깨진다.
+    #  둘 다 이번 순회를 보류하는 쪽이 맞다(fail-closed).
+    cash_field, cash_raw = _first_present_value(o0, NH_CASH_FIELDS)
+    if cash_field is None:
+        print(f"[잔고불완전] 요약(Output_0)에 예수금·주문가능현금 필드({', '.join(NH_CASH_FIELDS)})가 하나도 없음 "
+              f"→ 예수금을 알 수 없어 이번 순회 보류")
+        raise RuntimeError("잔고 요약(예수금) 필드 없음")
+    cash_val = _parse_nh_number(cash_raw)
+    if cash_val is None or cash_val < 0:
+        print(f"[잔고불완전] 예수금 {cash_field}={cash_raw!r} → 유한한 0 이상 수치가 아님 → 이번 순회 보류")
+        raise RuntimeError(f"잔고 요약 예수금 비정상({cash_field}={cash_raw!r})")
+    cash = int(cash_val)
     holdings = {}
-    for item in all_items:
-        code = (item.get("iem_cd") or item.get("pdno") or "").strip()
-        qty = int(float(item.get("rsdl_qty") or item.get("itg_bnc_qty") or item.get("hldg_qty") or item.get("bnc_qty") or 0))
-        avg = float(item.get("phs_pr") or item.get("pchs_avg_pric") or item.get("avg_pchs_pr") or 0)
-        if code and qty > 0:
-            holdings[code] = {"qty": qty, "avg_price": avg}
+    seen_codes = set()
+    for idx, item in enumerate(all_items):
+        if not isinstance(item, dict):
+            print(f"[잔고불완전] 보유 목록 {idx + 1}번째 행이 객체가 아님({type(item).__name__}) → 이번 순회 보류")
+            raise RuntimeError(f"잔고 행 형식 오류({idx + 1}번째)")
+        code = str(item.get("iem_cd") or item.get("pdno") or "").strip()
+        if not code:
+            # VM 실응답(2026-12-02)에는 종목명·코드가 빈 0수량 대응 행이 정상적으로 섞여 온다.
+            #  수량이 0인 그런 행은 건너뛰고, 수량이 살아 있는데 종목을 식별할 수 없는 행만 보류한다.
+            for f in NH_QTY_FIELDS:
+                v = _parse_nh_number(item.get(f))
+                if v and v > 0:
+                    print(f"[잔고불완전] 종목코드가 비어 있는 행에 보유수량({f}={item.get(f)!r})이 있음 "
+                          f"→ 종목을 식별할 수 없어 이번 순회 보류")
+                    raise RuntimeError(f"잔고 행 종목코드 누락(수량 {f}={item.get(f)!r})")
+            continue
+        if not NH_HOLDING_CODE_RE.match(code):
+            print(f"[잔고불완전] 보유 행 종목코드가 유효한 6자리 숫자가 아님({code!r}) "
+                  f"→ 종목을 식별할 수 없어 이번 순회 보류")
+            raise RuntimeError(f"잔고 행 종목코드 형식 오류({code!r})")
+        if code in seen_codes:
+            print(f"[잔고불완전] 보유 목록에 같은 종목코드({code})가 두 번 나옴 → 수량·평단이 모순된 스냅샷으로 보고 이번 순회 보류")
+            raise RuntimeError(f"잔고 행 종목코드 중복({code})")
+        seen_codes.add(code)
+        qty_values = {}
+        for f in NH_QTY_FIELDS:
+            if f not in item or item.get(f) is None or str(item.get(f)).strip() == "":
+                continue
+            parsed = _parse_nh_number(item.get(f))
+            if parsed is None or parsed < 0:
+                print(f"[잔고불완전] {code} 보유수량 {f}={item.get(f)!r} → 유한한 0 이상 수치가 아님 → 이번 순회 보류")
+                raise RuntimeError(f"잔고 행 수량 비정상({code}: {f}={item.get(f)!r})")
+            qty_values[f] = parsed
+        if not qty_values:
+            print(f"[잔고불완전] {code} 보유수량 필드({', '.join(NH_QTY_FIELDS)})가 없음 → 이번 순회 보류")
+            raise RuntimeError(f"잔고 행 수량 필드 없음({code})")
+        # 종전과 동일한 선택 순서: 값이 있는 첫 수량(0인 필드는 건너뛰고 다음 필드)
+        qty_val = 0.0
+        for f in NH_QTY_FIELDS:
+            v = qty_values.get(f)
+            if v and v > 0:
+                qty_val = v
+                break
+        avg_values_dbg = {f: item.get(f) for f in NH_AVG_PRICE_FIELDS if f in item}
+        avg_val = 0.0
+        for f in NH_AVG_PRICE_FIELDS:
+            if f not in item or item.get(f) is None or str(item.get(f)).strip() == "":
+                continue
+            parsed = _parse_nh_number(item.get(f))
+            if parsed is None or parsed < 0:
+                print(f"[잔고불완전] {code} 평균단가 {f}={item.get(f)!r} → 유한한 0 이상 수치가 아님 → 이번 순회 보류")
+                raise RuntimeError(f"잔고 행 평단 비정상({code}: {f}={item.get(f)!r})")
+            if parsed > 0:
+                avg_val = parsed
+                break
+        qty = int(qty_val)
+        if qty > 0 and avg_val <= 0:
+            # 평단이 아예 없거나 0인 행: 값이 없을 뿐 '오염된 수치'는 아니므로 포지션을 버리지 않는다.
+            #  monitor_positions가 avg<=0을 이미 걸러 손익·손절 판단을 건너뛰고 [시세경고]를 남긴다.
+            #  한 종목의 판단 보류로 전체 순회(다른 종목 손절)를 멈추지 않는 쪽이 손실 방지에 맞다.
+            print(f"[잔고경고] {code} 보유 {qty}주인데 평균단가 없음/0({avg_values_dbg!r}) → "
+                  f"그 종목만 손익·손절·트레일링 판단을 건너뜁니다(포지션·추적 보존)")
+        if qty > 0:
+            holdings[code] = {"qty": qty, "avg_price": float(avg_val)}
     return holdings, cash
 
 

@@ -2697,6 +2697,118 @@ def test_non_dict_balance_rows_mark_snapshot_incomplete_upbit():
     assert "dict가 아닌 행" in out, out[-400:]
 
 
+def test_balance_duplicate_currency_rows_mark_snapshot_incomplete_upbit():
+    """셋톡 큐 #373·키링 #371: 같은 통화 행이 둘 이상인 잔고 응답은 모순된 스냅샷으로 보고 잔고 0 확정·수동청산을 하지 않는다."""
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, balances={"DUP": [10.0, 1000.0]}, price=1000.0)
+    up.upbit = fake
+    quotes({"KRW-DUP": 1000.0})
+    up.bot_managed_qty["KRW-DUP"] = 10.0
+    up.trailing_state["KRW-DUP"] = {"half_sold": False, "peak_pnl": 1.0}
+    rows = fake.get_balances() + [{"currency": "DUP", "balance": "99", "locked": "0", "avg_buy_price": "1000"}]
+    fake.get_balances = lambda: rows
+    out = capture_stdout(up.get_all_positions)
+    assert up.BALANCE_SNAPSHOT_OK is False, "통화 중복 응답을 완전한 스냅샷으로 봄"
+    assert "중복" in out, out[-400:]
+    assert "KRW-DUP" in up.BALANCE_PARSE_ERROR_TICKERS, "중복 통화 코인을 파싱 실패로 기록하지 않음"
+    assert up.balance_zero_confirmed("KRW-DUP") is False, "중복 응답을 잔고 0 확정으로 오인"
+    pos = up.get_all_positions()
+    assert float(pos.get("KRW-DUP", {}).get("qty", 0) or 0) == 10.0, f"중복 행을 두 번 계산했거나 누락: {pos}"
+    assert up.sync_manual_liquidations(pos) == 0
+    assert float(up.bot_managed_qty.get("KRW-DUP") or 0) == 10.0, "중복 응답으로 포지션을 지움"
+    assert "KRW-DUP" in up.trailing_state
+
+
+def test_balance_row_field_missing_negative_nan_mark_incomplete_upbit():
+    """셋톡 큐 #373: balance·locked 누락/비숫자/NaN·Inf/음수 행은 불완전으로 보아 해당 코인 상태를 보존한다."""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"MISS": [10.0, 1000.0], "NEG": [5.0, 1000.0],
+                                        "NAN": [7.0, 1000.0], "TXT": [3.0, 1000.0]}, price=1000.0)
+    up.upbit = fake
+    rows = fake.get_balances()
+    for r in rows:
+        if r["currency"] == "MISS":
+            r.pop("locked")                  # 필드 누락
+        elif r["currency"] == "NEG":
+            r["balance"] = "-5"              # 음수
+        elif r["currency"] == "NAN":
+            r["balance"] = "nan"             # NaN
+        elif r["currency"] == "TXT":
+            r["locked"] = "oops"             # 비숫자
+    fake.get_balances = lambda: rows
+    quotes({"KRW-MISS": 1000.0, "KRW-NEG": 1000.0, "KRW-NAN": 1000.0, "KRW-TXT": 1000.0})
+    for t in ("KRW-MISS", "KRW-NEG", "KRW-NAN", "KRW-TXT"):
+        up.bot_managed_qty[t] = 10.0
+        up.trailing_state[t] = {"half_sold": False, "peak_pnl": 1.0}
+    out = capture_stdout(up.get_all_positions)
+    pos = up.get_all_positions()
+    assert up.BALANCE_SNAPSHOT_OK is False, "비정상 잔고 필드가 섞였는데 완전 스냅샷으로 봄"
+    assert pos == {}, f"비정상 행이 보유로 잡힘: {pos}"
+    for t in ("KRW-MISS", "KRW-NEG", "KRW-NAN", "KRW-TXT"):
+        assert t in up.BALANCE_PARSE_ERROR_TICKERS, f"{t} 파싱 실패 기록 없음"
+        assert t not in up.BALANCE_SEEN_TICKERS, f"{t}을 '응답에 있었던 코인(잔고 0)'으로 기록"
+        assert up.balance_zero_confirmed(t) is False, f"{t} 비정상 행을 잔고 0 확정으로 오인"
+    assert "잔고 필드 누락·비정상" in out, out[-600:]
+    assert up.sync_manual_liquidations(pos) == 0
+    for t in ("KRW-MISS", "KRW-NEG", "KRW-NAN", "KRW-TXT"):
+        assert float(up.bot_managed_qty.get(t) or 0) == 10.0, f"{t} 비정상 행으로 보유·손절 감시가 끊김"
+        assert t in up.trailing_state, f"{t} 트레일링 상태 삭제"
+
+
+def test_balance_missing_krw_row_marks_snapshot_incomplete_upbit():
+    """셋톡 큐 #373: 유효한 KRW 행이 없는 응답은 '잘린 목록'일 수 있어 완전 스냅샷으로 보지 않는다."""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"K": [10.0, 1000.0]}, price=1000.0)
+    up.upbit = fake
+    fake.get_balances = lambda: [{"currency": "K", "balance": "10", "locked": "0", "avg_buy_price": "1000"}]
+    quotes({"KRW-K": 1000.0})
+    up.bot_managed_qty["KRW-K"] = 10.0
+    up.trailing_state["KRW-K"] = {"half_sold": False, "peak_pnl": 1.0}
+    up.BALANCE_MISSING_STREAK["KRW-K"] = 1
+    out = capture_stdout(up.get_all_positions)
+    pos = up.get_all_positions()
+    assert up.BALANCE_SNAPSHOT_OK is False, "KRW 행이 없는데 완전 스냅샷으로 봄"
+    assert "KRW(원화) 행이 없음" in out, out[-400:]
+    assert not up.BALANCE_MISSING_STREAK, "불완전 응답에서 누락 연속 카운트가 이어짐"
+    assert up.balance_zero_confirmed("KRW-K") is False
+    assert float(pos.get("KRW-K", {}).get("qty", 0) or 0) == 10.0, f"정상 행을 버림: {pos}"
+    assert up.sync_manual_liquidations(pos) == 0
+    assert float(up.bot_managed_qty.get("KRW-K") or 0) == 10.0, "KRW 행 누락으로 포지션을 지움"
+
+
+def test_balance_krw_only_response_still_clears_sold_coin_upbit():
+    """셋톡 큐 #373 주의사항: 정상 응답에서 전량 매도된 코인(응답에서 빠짐)은 종전대로 잔고 0 정리가 돼야 한다."""
+    reset()
+    up.upbit = FakeUpbit(cash=500_000.0, balances={}, price=1000.0)   # KRW 행만 있는 정상 응답
+    quotes({"KRW-SOLD": 1000.0})
+    up.bot_managed_qty["KRW-SOLD"] = 10.0
+    up.trailing_state["KRW-SOLD"] = {"half_sold": False, "peak_pnl": 1.0}
+    pos = up.get_all_positions()
+    assert up.BALANCE_SNAPSHOT_OK is True, "KRW 행이 있는 정상 응답을 불완전으로 봄"
+    assert up.sync_manual_liquidations(pos) == 0, "1회 누락을 수동청산으로 단정함"
+    assert "KRW-SOLD" in up.bot_managed_qty
+    cleared = up.sync_manual_liquidations(up.get_all_positions())   # 2회 연속 누락
+    assert cleared == 1, "정상 응답의 전량 매도(응답 누락)를 잔고 0으로 정리하지 못함"
+    assert "KRW-SOLD" not in up.bot_managed_qty and "KRW-SOLD" not in up.trailing_state
+
+
+def test_exchange_holding_qty_rejects_invalid_row_fields_upbit():
+    """셋톡 큐 #373: 잔고 대사도 필드가 비정상인 행은 0이 아니라 None(알 수 없음)으로 돌려 종료 확정을 막는다."""
+    reset()
+    fake = FakeUpbit(cash=0.0, price=1000.0)
+    up.upbit = fake
+    for bad in ({"currency": "Q", "balance": "-1", "locked": "0"},
+                {"currency": "Q", "balance": "x", "locked": "0"},
+                {"currency": "Q", "balance": "1"},
+                {"currency": "Q", "balance": "inf", "locked": "0"}):
+        fake.get_balances = (lambda rows: (lambda: rows))([dict(bad)])
+        assert up.exchange_holding_qty("KRW-Q") is None, f"비정상 행을 0/수치로 통과시킴: {bad}"
+    fake.get_balances = lambda: [{"currency": "Q", "balance": "4", "locked": "1"}]
+    assert abs(up.exchange_holding_qty("KRW-Q") - 5.0) < 1e-9, "정상 행(잔고+잠금) 합산 실패"
+    fake.get_balances = lambda: [{"currency": "KRW", "balance": "0", "locked": "0"}]
+    assert up.exchange_holding_qty("KRW-Q") == 0.0, "응답에 없는 코인(전량 매도)은 0이어야 함"
+
+
 def test_concurrent_risk_excess_continues_to_next_candidate_upbit():
     """부이 #337-3: 동시위험 초과는 break가 아니라 continue(다른 후보 검토 계속)."""
     reset()
@@ -3309,6 +3421,11 @@ if __name__ == "__main__":
         ("㉓ 공용 RISK_PER_TRADE_PCT 비숫자 import 폴백", test_module_import_survives_non_numeric_common_risk_env_upbit),
         ("㉒ 호가 5호가 미만 불완전 응답 거부", test_orderbook_requires_five_units_upbit),
         ("㉒ VWAP NaN 현재가 진입 보류", test_vwap_nan_current_price_blocks_entry_upbit),
+        ("㉓ 통화 중복 잔고 행 → 완전 스냅샷 아님", test_balance_duplicate_currency_rows_mark_snapshot_incomplete_upbit),
+        ("㉓ 잔고 행 필드 누락/음수/NaN → 상태 보존·보류", test_balance_row_field_missing_negative_nan_mark_incomplete_upbit),
+        ("㉓ KRW 행 누락 → 완전 스냅샷 아님", test_balance_missing_krw_row_marks_snapshot_incomplete_upbit),
+        ("㉓ KRW만 있는 정상 응답은 잔고 0 정리 유지", test_balance_krw_only_response_still_clears_sold_coin_upbit),
+        ("㉓ 잔고 대사 필드 비정상 → None(알 수 없음)", test_exchange_holding_qty_rejects_invalid_row_fields_upbit),
     ]
     for name, fn in tests:
         check(name, fn)
