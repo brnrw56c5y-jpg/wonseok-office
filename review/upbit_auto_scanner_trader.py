@@ -72,7 +72,7 @@ ACCESS_KEY = os.getenv("UPBIT_ACCESS_KEY", "").strip()
 SECRET_KEY = os.getenv("UPBIT_SECRET_KEY", "").strip()
 
 BUDGET_PER_COIN = 100_000   # 코인당 매수 금액 (원)
-MAX_HOLDINGS = 2            # 동시 최대 보유 코인 수
+MAX_HOLDINGS = 3            # 동시 최대 보유 코인 수
 MAX_DAILY_BUYS = 20         # 하루 최대 신규 매수 횟수
 MAX_DAILY_STOP_LOSSES = 2   # 하루 손절 2회 시 당일 신규 매수 자동 중단
 FIRST_TAKE_PROFIT_PCT = 3.0 # 1차 절반 익절 (%)
