@@ -1198,10 +1198,11 @@ def monitor_positions(managed_holdings: dict):
                 st["trailing_active"] = True
             continue
 
-        # 동적 트레일링 스탑 (+6% 이상 강세주는 -2.5% 여유, 기본은 -1.5% 잠금)
+        # 동적 트레일링 스탑 (+6% 이상 시 최소 +4.5% 수익 바닥 보장)
         drop_limit = TRAILING_DROP_WIDE_PCT if st["peak_pnl"] >= 6.0 else TRAILING_DROP_PCT
-        if st["trailing_active"] and (st["peak_pnl"] - pnl) >= drop_limit:
-            print(f"📉 {code} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, 기준 -{drop_limit}%) -> {qty}주 전량 매도")
+        trail_floor = max(st["peak_pnl"] - drop_limit, 4.5 if st["peak_pnl"] >= 6.0 else -999.0)
+        if st["trailing_active"] and pnl <= trail_floor:
+            print(f"📉 {code} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, 하한 {trail_floor:+.2f}%) -> {qty}주 전량 매도")
             _sell(qty, f"트레일링 {pnl:+.2f}%")
 
 
@@ -1269,6 +1270,9 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             if low_p <= 0 or ((cur - low_p) / low_p) * 100.0 < 1.0:
                 _prev_scan_prices[code] = (cur, time.time())
                 continue
+            _, surge_ratio = check_5d_trend_and_surge(code, cur, acml_vol)
+            if surge_ratio < 0.8:
+                continue  # 거래량 동반 없는 약한 반등 제외
             if not is_bounce_confirmed(code, cur):
                 continue
             budget = min(int(MAX_BUDGET_PER_STOCK * 0.5), max(0, available_cash - MIN_CASH_RESERVE_KRW))
