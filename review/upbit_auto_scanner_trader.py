@@ -40,6 +40,12 @@
      StateLoadError로 정지한다(파일이 아예 없을 때만 초기 상태). 다른 모드의 파일은 저장도 거부한다.
  16) 지연 체결 일관 갱신: 매수가 지연 체결로 확정되면 daily_buys를 주문 1건당 정확히 1회 올리고,
      절반 익절 매도가 지연 체결로 확정되면 half_sold=True로 바꿔 트레일링 추적으로 넘긴다.
+ 17) 손절 코인 24시간 재진입 금지(STOP_LOSS_COOLDOWN_SEC=86400): 같은 코인 반복 손절 차단.
+ 18) 일일 실현 손익은 업비트 왕복 수수료(매수 0.05% + 매도 0.05%)를 차감한 순손익으로 집계.
+ 19) 시간청산(60분)은 '고점 미달(+1.0% 미만)'과 '동력 소실(고점 +1.0% 이상 → 현재 +0.5% 미만)'을
+     구분해 사유를 로그·주문 사유에 남긴다.
+ 20) 트레일링 바닥(trail_floor)을 상태 파일(trailing_state[ticker])에 영구 저장 → 재시작 후에도
+     청산 기준이 후퇴하지 않는다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -93,6 +99,10 @@ CHECK_INTERVAL_SEC = 30
 ORDER_COOLDOWN_SEC = 180    # 동일 코인 중복 주문 방지 (초)
 MIN_UPBIT_ORDER_KRW = 5_500 # 업비트 최소 주문 금액(5,000원) 안전 여유치
 MAX_DAILY_LOSS_KRW = -10_000# 하루 누적 손절액 한도 (초과 시 당일 신규 매수 중단)
+# 업비트 원화마켓 거래 수수료: 편도 0.05%(매수 0.05% + 매도 0.05% = 왕복 약 0.10%)
+# → 일일 실현 손익(daily_realized_pnl_krw)에 왕복 수수료를 차감해 실제 손익으로 집계한다.
+UPBIT_FEE_RATE_PER_SIDE = 0.0005
+UPBIT_ROUND_TRIP_FEE_RATE = UPBIT_FEE_RATE_PER_SIDE * 2
 MAX_SPREAD_PCT = 0.20       # 호가 스프레드 상한 (%) 초과 시 제외
 MAX_RECENT_15M_SURGE_PCT = 3.0  # 최근 15분 +3% 초과 급등 시 추격 매수 금지
 BTC_PANIC_1H_PCT = -1.5     # BTC 1시간봉 급락 시 알트코인 신규 진입 제한 (%)
@@ -143,8 +153,10 @@ trailing_state = {}
 bot_managed_qty = {}     # {ticker: float} 봇이 실제 체결로 보유한 수량만 관리
 pending_orders = {}      # {ticker: {"side","qty","remaining_qty","filled_qty","ts","order_no","price_ref","avg_price","before_qty","reason"}}
 last_order_ts = {}       # {ticker: float} 중복 주문 쿨다운용
-stop_loss_cooldown = {}  # {ticker: float} 손절 코인 4시간 재매수 금지용
-STOP_LOSS_COOLDOWN_SEC = 14400
+stop_loss_cooldown = {}  # {ticker: float} 손절 코인 재매수 금지용
+# 지시서 2-1: 손절 코인은 24시간 재진입 금지(원상 복구). 짧은 쿨다운으로 같은 코인을
+# 반복 손절하는 자금 사고를 막는다.
+STOP_LOSS_COOLDOWN_SEC = 86400
 recent_outcomes = []     # 최근 매매 결과 (+1: 익절, -1: 손절, 최대 10건) -> 자동 적응용
 dry_run_positions = {}   # {ticker: {"qty": float, "avg_price": float}} DRY_RUN 모의 보유
 dry_run_cash = float(DRY_RUN_START_KRW)  # DRY_RUN 모의 원화 잔고
@@ -891,7 +903,12 @@ def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float
     else:
         bot_managed_qty[ticker] = max(0.0, prev - filled_qty)
         if avg_price > 0 and fill_price > 0:
-            daily_realized_pnl_krw += (fill_price - avg_price) * filled_qty
+            # 실현 손익 = (매도가 - 매수평단) × 수량 - 왕복 수수료(매수 0.05% + 매도 0.05%)
+            gross = (fill_price - avg_price) * filled_qty
+            fees = filled_qty * (avg_price + fill_price) * UPBIT_FEE_RATE_PER_SIDE
+            daily_realized_pnl_krw += gross - fees
+            print(f"[손익반영] {ticker} 매도 {filled_qty:.8f} | 평가손익 {gross:+,.0f}원 - 수수료 {fees:,.0f}원"
+                  f"(왕복 {UPBIT_ROUND_TRIP_FEE_RATE * 100:.2f}%) = 순 {gross - fees:+,.0f}원 → 오늘 누적 {daily_realized_pnl_krw:+,.0f}원")
         if DRY_RUN:
             pos = dry_run_positions.get(ticker)
             if pos:
@@ -1530,6 +1547,29 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
 consecutive_price_failures = 0
 
 
+def _resolve_trail_floor(st: dict) -> float:
+    """트레일링 청산 바닥을 계산하고 상태(trailing_state[ticker]["trail_floor"])에 영구 저장한다.
+
+    - +6% 이상 급등 코인은 고점 대비 -2.5%(넓은 여유)를 쓰되 바닥이 +4.5% 아래로 내려가지 않는다.
+    - 저장된 바닥보다 낮아지지 않게 max()로 누적 → 재시작(상태 파일 복원) 후에도 청산 기준이 후퇴하지 않는다.
+    - 고점이 +6% 미만이면 -999(비활성) 센티넬을 쓰고, 유효한 바닥이 이미 저장돼 있으면 그 값을 유지한다.
+    """
+    peak = float(st.get("peak_pnl", 0.0) or 0.0)
+    drop_limit = TRAILING_DROP_WIDE_PCT if peak >= 6.0 else TRAILING_DROP_PCT
+    calc_floor = max(peak - drop_limit, 4.5 if peak >= 6.0 else -999.0)
+    stored = st.get("trail_floor")
+    try:
+        stored_val = float(stored) if stored is not None else None
+    except Exception:
+        stored_val = None
+    if calc_floor > -900.0:
+        trail_floor = max(calc_floor, stored_val) if (stored_val is not None and stored_val > -900.0) else calc_floor
+        st["trail_floor"] = trail_floor
+    else:
+        trail_floor = stored_val if (stored_val is not None and stored_val > -900.0) else calc_floor
+    return trail_floor
+
+
 def monitor_positions(managed_positions: dict):
     global consecutive_price_failures
     now_str = datetime.now().strftime("%H:%M:%S")
@@ -1588,12 +1628,19 @@ def monitor_positions(managed_positions: dict):
 
         if not st["half_sold"] and (time.time() - float(st["entered_at"])) >= TIME_EXIT_SEC:
             if pnl < 0.5:
-                print(f"⏱️ {ticker} 시간청산 (60분 경과, 고점 {st['peak_pnl']:+.2f}% / 현재 {pnl:+.2f}%) -> 자금 회전 매도")
-                _sell(qty, f"시간청산 {pnl:+.2f}%")
+                # 지시서 2-4: (a) 고점이 +1.0%에 못 미친 채 60분 경과, (b) 고점 +1.0% 이상을
+                # 찍었지만 이후 동력이 죽어 현재 +0.5% 미만인 경우를 구분해 사유를 남긴다.
+                if st["peak_pnl"] >= TIME_EXIT_MIN_PEAK_PCT:
+                    print(f"⏱️ {ticker} 시간청산-동력소실 (60분 경과, 고점 {st['peak_pnl']:+.2f}% → 현재 {pnl:+.2f}%, "
+                          f"동력 기준 +0.5% 미달) -> 자금 회전 매도")
+                    _sell(qty, f"시간청산-동력소실 고점{st['peak_pnl']:+.2f}%→{pnl:+.2f}%")
+                else:
+                    print(f"⏱️ {ticker} 시간청산-고점미달 (60분 경과, 고점 {st['peak_pnl']:+.2f}% "
+                          f"(< +{TIME_EXIT_MIN_PEAK_PCT:.1f}%) / 현재 {pnl:+.2f}%) -> 자금 회전 매도")
+                    _sell(qty, f"시간청산-고점미달 {pnl:+.2f}%")
                 continue
 
-        drop_limit = TRAILING_DROP_WIDE_PCT if st["peak_pnl"] >= 6.0 else TRAILING_DROP_PCT
-        trail_floor = max(st["peak_pnl"] - drop_limit, 4.5 if st["peak_pnl"] >= 6.0 else -999.0)
+        trail_floor = _resolve_trail_floor(st)
         if st["half_sold"] and pnl <= trail_floor:
             print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, 하한 {trail_floor:+.2f}%) -> 잔여 전량 매도")
             _sell(qty, f"트레일링 {pnl:+.2f}%")

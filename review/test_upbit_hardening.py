@@ -1001,6 +1001,94 @@ def test_immediate_half_take_profit_sets_half_sold_and_trailing():
     assert any("트레일링" in str(t) or "SELL" in str(t) for t in up.daily_trades), \
         f"트레일링 매도로 넘어가지 않음: {up.daily_trades}"
 
+# =====================================================================
+# ⑩ 2026-12-01 지시서: 손절 24시간 쿨다운 / 수수료 차감 / 시간청산 구분 / 트레일링 바닥 영구 저장
+# =====================================================================
+def test_stop_loss_cooldown_is_24h_and_blocks_reentry():
+    """지시서 2-1: 손절 코인은 24시간 재진입 금지(86400초)로 원상 복구"""
+    reset()
+    assert up.STOP_LOSS_COOLDOWN_SEC == 86400, f"손절 쿨다운이 24시간이 아님: {up.STOP_LOSS_COOLDOWN_SEC}"
+    fake = FakeUpbit(cash=1_000_000.0, balances={"C": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    quotes({"KRW-C": 900.0})
+    up.bot_managed_qty["KRW-C"] = 100.0
+    up.monitor_positions({"KRW-C": {"qty": 100.0, "avg_price": 1000.0}})
+    assert up.daily_stop_losses == 1, f"손절 집계 {up.daily_stop_losses}회"
+    remaining = float(up.stop_loss_cooldown.get("KRW-C", 0)) - time.time()
+    assert 86_000 < remaining <= 86_400, f"쿨다운 잔여 {remaining:.0f}초 (기대 약 86400초)"
+
+    # 쿨다운 중인 코인은 같은 조건이어도 신규 매수 후보에서 제외된다
+    up.bot_managed_qty.clear()
+    up.pending_orders.clear()
+    up.last_order_ts.clear()
+    quotes({"KRW-C": 1_000.0})
+    bought = up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-C"])
+    assert bought == 0, "손절 쿨다운 중인 코인을 다시 매수함"
+    assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), \
+        f"쿨다운 중 매수 주문 발생: {fake.account_calls}"
+
+
+def test_daily_realized_pnl_deducts_round_trip_fee():
+    """지시서 2-2: 일일 실현 손익에서 업비트 왕복 수수료(0.05%+0.05%)를 차감"""
+    reset()
+    assert abs(up.UPBIT_ROUND_TRIP_FEE_RATE - 0.001) < 1e-12, up.UPBIT_ROUND_TRIP_FEE_RATE
+    up.upbit = FakeUpbit(cash=0.0, price=1010.0)
+    up.bot_managed_qty["KRW-F"] = 100.0
+    up.record_fill("KRW-F", "sell", 100.0, 1010.0, avg_price=1000.0, source="테스트")
+    gross = (1010.0 - 1000.0) * 100.0
+    fees = 100.0 * (1000.0 + 1010.0) * up.UPBIT_FEE_RATE_PER_SIDE
+    assert abs(up.daily_realized_pnl_krw - (gross - fees)) < 1e-6, \
+        f"수수료 차감 후 손익 {up.daily_realized_pnl_krw} (기대 {gross - fees})"
+    assert up.daily_realized_pnl_krw < gross, "수수료가 반영되지 않음"
+
+
+def test_trail_floor_saved_and_never_retreats():
+    """지시서 공통: 트레일링 바닥(trail_floor)을 상태 파일에 영구 저장해 청산 기준 후퇴 방지"""
+    reset()
+    st = {"half_sold": True, "peak_pnl": 8.0, "entered_at": time.time()}
+    up.trailing_state["KRW-TF"] = st
+    floor1 = up._resolve_trail_floor(st)
+    assert abs(floor1 - 5.5) < 1e-9, f"고점 8% → 바닥 {floor1} (기대 5.5)"
+    up.save_state("2026-12-01")
+    on_disk = read_state()["trailing_state"]["KRW-TF"]["trail_floor"]
+    assert abs(float(on_disk) - 5.5) < 1e-9, f"상태 파일에 trail_floor 미저장: {on_disk}"
+    # 비정상적으로 고점이 낮게 복원돼도 저장된 바닥 아래로 내려가지 않는다
+    st2 = {"half_sold": True, "peak_pnl": 6.5, "trail_floor": float(on_disk), "entered_at": time.time()}
+    assert abs(up._resolve_trail_floor(st2) - 5.5) < 1e-9, "복원 후 바닥이 후퇴함"
+
+    # 재시작 복원 상태에서도 바닥(5.5%) 이탈 시 트레일링 매도가 난다
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"G": [10.0, 1000.0]}, price=1050.0)
+    up.upbit = fake
+    quotes({"KRW-G": 1050.0})
+    up.bot_managed_qty["KRW-G"] = 10.0
+    up.trailing_state["KRW-G"] = {"half_sold": True, "peak_pnl": 8.0, "trail_floor": 5.5,
+                                  "entered_at": time.time()}
+    up.monitor_positions({"KRW-G": {"qty": 10.0, "avg_price": 1000.0}})
+    assert any("트레일링" in t for t in up.daily_trades), f"바닥 이탈인데 매도 없음: {up.daily_trades}"
+
+
+def test_time_exit_distinguishes_peak_failure_and_momentum_loss():
+    """지시서 2-4: 고점 미달(+1.0% 미만)과 동력소실(고점 +1% 이상 → 현재 +0.5% 미만)을 구분해 기록"""
+    reset()
+    up.upbit = FakeUpbit(cash=0.0, price=1002.0)
+    quotes({"KRW-X1": 1002.0})
+    up.bot_managed_qty["KRW-X1"] = 10.0
+    up.trailing_state["KRW-X1"] = {"half_sold": False, "peak_pnl": 2.0,
+                                   "entered_at": time.time() - up.TIME_EXIT_SEC - 10}
+    up.monitor_positions({"KRW-X1": {"qty": 10.0, "avg_price": 1000.0}})
+    assert any("동력소실" in t for t in up.daily_trades), f"동력소실 사유가 기록되지 않음: {up.daily_trades}"
+
+    reset()
+    up.upbit = FakeUpbit(cash=0.0, price=1002.0)
+    quotes({"KRW-X2": 1002.0})
+    up.bot_managed_qty["KRW-X2"] = 10.0
+    up.trailing_state["KRW-X2"] = {"half_sold": False, "peak_pnl": 0.3,
+                                   "entered_at": time.time() - up.TIME_EXIT_SEC - 10}
+    up.monitor_positions({"KRW-X2": {"qty": 10.0, "avg_price": 1000.0}})
+    assert any("고점미달" in t for t in up.daily_trades), f"고점미달 사유가 기록되지 않음: {up.daily_trades}"
+
+
 def test_py_compile():
     py_compile.compile(os.path.join(BASE, "upbit_auto_scanner_trader.py"), doraise=True)
 
@@ -1072,6 +1160,10 @@ if __name__ == "__main__":
         ("⑨ 접수 후 지연 체결 → daily_buys 중복 없음", test_accepted_unfilled_buy_then_fill_counts_once),
         ("⑨ 지연 1차 익절 → half_sold=True", test_delayed_half_take_profit_sets_half_sold),
         ("⑨ 즉시 1차 익절 → half_sold·트레일링", test_immediate_half_take_profit_sets_half_sold_and_trailing),
+        ("⑩ 손절 24시간 쿨다운·재진입 차단", test_stop_loss_cooldown_is_24h_and_blocks_reentry),
+        ("⑩ 일일 실현손익 왕복 수수료 차감", test_daily_realized_pnl_deducts_round_trip_fee),
+        ("⑩ 트레일링 바닥 영구 저장·후퇴 방지", test_trail_floor_saved_and_never_retreats),
+        ("⑩ 시간청산 고점미달/동력소실 구분", test_time_exit_distinguishes_peak_failure_and_momentum_loss),
         ("④ py_compile 통과", test_py_compile),
         ("④ 민감정보 하드코딩 0건", test_no_hardcoded_secrets),
         ("④ 필수 함수·중복집계 제거 확인", test_functions_exist),
