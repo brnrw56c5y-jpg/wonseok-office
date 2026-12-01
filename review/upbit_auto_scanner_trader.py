@@ -143,8 +143,9 @@ trailing_state = {}
 bot_managed_qty = {}     # {ticker: float} 봇이 실제 체결로 보유한 수량만 관리
 pending_orders = {}      # {ticker: {"side","qty","remaining_qty","filled_qty","ts","order_no","price_ref","avg_price","before_qty","reason"}}
 last_order_ts = {}       # {ticker: float} 중복 주문 쿨다운용
-stop_loss_cooldown = {}  # {ticker: float} 손절 코인 24시간(당일) 재매수 금지용
-STOP_LOSS_COOLDOWN_SEC = 86400
+stop_loss_cooldown = {}  # {ticker: float} 손절 코인 4시간 재매수 금지용
+STOP_LOSS_COOLDOWN_SEC = 14400
+recent_outcomes = []     # 최근 매매 결과 (+1: 익절, -1: 손절, 최대 10건) -> 자동 적응용
 dry_run_positions = {}   # {ticker: {"qty": float, "avg_price": float}} DRY_RUN 모의 보유
 dry_run_cash = float(DRY_RUN_START_KRW)  # DRY_RUN 모의 원화 잔고
 daily_trades = []
@@ -238,6 +239,7 @@ def save_state(last_day_str: str):
         "pending_orders": pending_orders,
         "last_order_ts": last_order_ts,
         "stop_loss_cooldown": stop_loss_cooldown,
+        "recent_outcomes": recent_outcomes[-10:],
         "dry_run_positions": dry_run_positions,
         "dry_run_cash": dry_run_cash,
     }
@@ -487,6 +489,38 @@ def is_stop_loss_reason(reason: str) -> bool:
     return "손절" in str(reason or "")
 
 
+def record_learning_outcome(ticker: str, outcome: int, reason: str = "") -> None:
+    """최근 매매 승패(+1/-1)를 누적하고 학습 로그(logs/upbit_learning_log.jsonl)에 기록한다."""
+    recent_outcomes.append(1 if outcome > 0 else -1)
+    if len(recent_outcomes) > 10:
+        del recent_outcomes[:-10]
+    try:
+        log_dir = BASE_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "ticker": ticker,
+            "outcome": 1 if outcome > 0 else -1,
+            "reason": reason,
+            "recent_outcomes": recent_outcomes[-10:],
+        }
+        with open(log_dir / "upbit_learning_log.jsonl", "a", encoding="utf-8") as lf:
+            lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def get_adaptive_scale() -> tuple[float, str]:
+    """최근 성적 기반 자동 적응 비중(2연패 또는 최근 5건 승률 40% 미만 시 50% 방어)."""
+    if len(recent_outcomes) >= 2 and recent_outcomes[-1] == -1 and recent_outcomes[-2] == -1:
+        return 0.5, "방어50%(2연속손절)"
+    if len(recent_outcomes) >= 5:
+        win_rate = sum(1 for x in recent_outcomes[-5:] if x > 0) / 5.0
+        if win_rate < 0.40:
+            return 0.5, f"방어50%(승률{win_rate*100:.0f}%)"
+    return 1.0, "정상100%"
+
+
 def count_stop_loss_once(info: dict, ticker: str, applied_qty: float = 0.0) -> bool:
     """손절 주문의 '첫 확인 체결'에서만 daily_stop_losses를 1회 증가시킨다.
 
@@ -502,6 +536,7 @@ def count_stop_loss_once(info: dict, ticker: str, applied_qty: float = 0.0) -> b
     info["stop_loss_counted"] = True
     daily_stop_losses += 1
     stop_loss_cooldown[ticker] = time.time() + STOP_LOSS_COOLDOWN_SEC
+    record_learning_outcome(ticker, -1, str(info.get("reason", "손절")))
     daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [손절집계] {ticker} "
                        f"{float(applied_qty):.8f} 체결 → 오늘 손절 {daily_stop_losses}회")
     print(f"[손절카운트] {ticker} 손절 첫 체결 확인 → 오늘 손절 {daily_stop_losses}회 "
@@ -537,6 +572,7 @@ def mark_half_sold(ticker: str, info: dict = None) -> None:
     if st.get("half_sold"):
         return
     st["half_sold"] = True
+    record_learning_outcome(ticker, 1, "1차익절확정")
     print(f"[1차익절확정] {ticker} 절반 매도 체결 확인 → 트레일링 스탑 추적 시작")
     daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [1차익절확정] {ticker} 절반 매도 체결 → 트레일링 추적")
 
@@ -1698,6 +1734,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
     btc_threshold = US_OPEN_BTC_PANIC_1H_PCT if is_us_open_volatility_window() else BTC_PANIC_1H_PCT
     btc_panic, btc_pct = is_btc_panic(btc_threshold)
     spread_limit = MAX_SPREAD_PCT
+    adaptive_scale, adaptive_label = get_adaptive_scale()
 
     bought = 0
     for ticker in tickers:
@@ -1736,12 +1773,12 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             continue
         pullback_ok, pullback_pct = (is_uptrend_pullback_ready(df, rsi) if uptrend_1h else (False, 0.0))
         if uptrend_1h and pullback_ok:
-            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * vol_scale))
-            track_label = f"주도눌림 {pullback_pct:.2f}%"
+            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * vol_scale * adaptive_scale))
+            track_label = f"주도눌림 {pullback_pct:.2f}% · {adaptive_label}"
             reason_tag = f"주도눌림 {pullback_pct:.2f}%"
         elif is_downtrend_bounce_ready(df, rsi):
-            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * 0.5 * vol_scale))
-            track_label = f"하락반등·50% RSI {rsi:.1f}"
+            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * 0.5 * vol_scale * adaptive_scale))
+            track_label = f"하락반등·50% RSI {rsi:.1f} · {adaptive_label}"
             reason_tag = f"하락반등 RSI {rsi:.1f}"
         else:
             continue
@@ -1852,6 +1889,12 @@ def _run_bot_inner():
             except Exception:
                 continue
         stop_loss_cooldown.clear()
+        recent_outcomes.clear()
+        for x in list(saved.get("recent_outcomes", []))[-10:]:
+            try:
+                recent_outcomes.append(1 if int(x) > 0 else -1)
+            except Exception:
+                pass
         for k, v in dict(saved.get("stop_loss_cooldown", {})).items():
             try:
                 if float(v) > time.time():
