@@ -240,6 +240,13 @@ class FakeClose(list):
         val = list.__getitem__(self, key)
         return FakeClose(val) if isinstance(key, slice) else val
 
+    # 판다스 Series처럼 구간 슬라이스에서 바로 집계할 수 있게 한다(확정봉[-2] 계산용)
+    def max(self):
+        return max(list(self)) if len(self) else 0.0
+
+    def mean(self):
+        return (sum(list(self)) / float(len(self))) if len(self) else 0.0
+
 
 class FakeDF:
     def __init__(self, price):
@@ -289,6 +296,11 @@ def reset():
     up.BALANCE_SEEN_TICKERS.clear()
     up.BALANCE_MISSING_STREAK.clear()
     up.BALANCE_SNAPSHOT_OK = False
+    # 개선 1~3순위: 트랙별 성과·BTC 쿨다운도 테스트마다 초기화
+    up.recent_outcomes.clear()
+    up.recent_outcomes_a.clear()
+    up.recent_outcomes_b.clear()
+    up.btc_cooldown_until = 0.0
 
 
 def quotes(prices):
@@ -1259,30 +1271,31 @@ def test_skip_entry_below_half_exit_minimum():
     """지시서 5: 실효 예산이 12,000원 미만이면(절반 익절 후 6,000원 미만) 진입하지 않는다"""
     reset()
     assert up.MIN_ENTRY_BUDGET_KRW == 12_000, up.MIN_ENTRY_BUDGET_KRW
-    # 45만 × 0.8% ÷ (손절 2.5% + 왕복비용 0.1%) ≒ 138,461원 → 종목당 10만원 한도가 그대로 유효
-    assert abs(up.risk_budget_cap() - 138_461) <= 2, up.risk_budget_cap()
+    # 100만 × 0.35% ÷ 총위험률 2.8%(손절 2.5 + 왕복 0.1 + 슬리피지 0.2) = 125,000원
+    assert abs(up.risk_budget_cap() - 125_000) <= 2, up.risk_budget_cap()
     fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
     up.upbit = fake
     quotes({"KRW-EB": 1_000.0})
     orig = {n: getattr(up, n) for n in ("analyze_1h_regime", "is_uptrend_pullback_ready",
                                         "get_orderbook_spread_pct", "is_btc_panic",
                                         "get_adaptive_scale", "is_us_open_volatility_window",
-                                        "upbit_entry_strategy_check")}
+                                        "upbit_entry_strategy_check", "check_btc_crash_cooldown")}
     up.upbit_entry_strategy_check = lambda df, price: (True, 3.0, "테스트")   # 매정 전략 필터는 별도 검증
     up.is_btc_panic = lambda threshold_pct=None: (False, 0.0)
+    up.check_btc_crash_cooldown = lambda now_ts=None: 0.0
     up.is_us_open_volatility_window = lambda now_kst=None: False
     up.get_orderbook_spread_pct = lambda ticker: 0.05
     up.calc_wilder_rsi = lambda series, period=14: 45.0
     up.is_uptrend_pullback_ready = lambda df, rsi: (True, -1.5)
-    up.get_adaptive_scale = lambda: (1.0, "정상100%")
+    up.get_adaptive_scale = lambda track=None: (1.0, "정상100%")
     try:
-        # 변동성 배수 0.05 → 예산 10,000원 < 12,000원 → 스킵
+        # 변동성 배수 0.05 → 예산 6,250원 < 12,000원 → 스킵
         up.analyze_1h_regime = lambda ticker: (True, 0.05)
         assert up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-EB"]) == 0, \
             "12,000원 미만 예산인데 진입함"
         assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), \
             fake.account_calls
-        # 변동성 배수 1.0 → 예산 100,000원 → 정상 진입
+        # 변동성 배수 1.0 → 예산 125,000원 → 정상 진입
         up.analyze_1h_regime = lambda ticker: (True, 1.0)
         assert up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-EB"]) == 1, \
             "정상 예산인데 진입하지 않음"
@@ -1834,18 +1847,21 @@ def test_scan_stops_when_quote_failure_limit_reached():
     calls = []
     orig_ohlcv = _pyupbit.get_ohlcv
     orig_btc = up.is_btc_panic
+    orig_cool = up.check_btc_crash_cooldown
 
     def _fail(ticker, interval="minute15", count=60):
         calls.append(ticker)
         return None
     _pyupbit.get_ohlcv = _fail
     up.is_btc_panic = lambda *a, **k: (False, 0.0)
+    up.check_btc_crash_cooldown = lambda now_ts=None: 0.0
     up.consecutive_price_failures = 0
     try:
         up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-A", "KRW-B", "KRW-C", "KRW-D", "KRW-E"])
     finally:
         _pyupbit.get_ohlcv = orig_ohlcv
         up.is_btc_panic = orig_btc
+        up.check_btc_crash_cooldown = orig_cool
     assert len(calls) == up.MAX_QUOTE_FAILURES, \
         f"실패 한도({up.MAX_QUOTE_FAILURES}) 후에도 후보를 계속 순회: {calls}"
     assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls)
@@ -1978,17 +1994,18 @@ def _scan_stubs(ticker, series, price, width=2.0):
     orig = {n: getattr(up, n) for n in (
         "analyze_1h_regime", "is_uptrend_pullback_ready", "get_orderbook_spread_pct",
         "is_btc_panic", "get_adaptive_scale", "is_us_open_volatility_window",
-        "calc_wilder_rsi", "is_downtrend_bounce_ready")}
+        "calc_wilder_rsi", "is_downtrend_bounce_ready", "check_btc_crash_cooldown")}
     orig_ohlcv = _pyupbit.get_ohlcv
     _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: BarsDF(series, width)
     _pyupbit.get_current_price = lambda t: price
     up.is_btc_panic = lambda threshold_pct=None: (False, 0.0)
+    up.check_btc_crash_cooldown = lambda now_ts=None: 0.0
     up.is_us_open_volatility_window = lambda now_kst=None: False
     up.get_orderbook_spread_pct = lambda t: 0.05
     up.calc_wilder_rsi = lambda series_, period=14: 45.0
     up.analyze_1h_regime = lambda t: (True, 1.0)
     up.is_uptrend_pullback_ready = lambda df, rsi: (True, -1.5)
-    up.get_adaptive_scale = lambda: (1.0, "정상100%")
+    up.get_adaptive_scale = lambda track=None: (1.0, "정상100%")
     up.is_downtrend_bounce_ready = lambda df, rsi: False
 
     def restore():
@@ -2178,6 +2195,414 @@ def test_daily_summary_written_to_file_without_smtp_upbit():
         up.NAVER_EMAIL, up.NAVER_APP_PW, up.REPORT_TO_EMAIL = orig["mail"]
 
 
+class BarsAt:
+    """open/high/low/close/volume 리스트를 .iloc로 흉내내는 15분봉 스텁(확정봉[-2] 검증용)."""
+
+    def __init__(self, **cols):
+        self._cols = {k: FakeClose(list(v)) for k, v in cols.items()}
+
+    def __getitem__(self, key):
+        return self._cols[key]
+
+    def __len__(self):
+        return len(next(iter(self._cols.values())))
+
+
+def _trk_entry(ticker, track="A", entry_krw=125_000):
+    up.trailing_state[ticker] = {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time(),
+                                 "track": track, "entry_krw": float(entry_krw)}
+
+
+# =====================================================================
+# ⑰ 개선 1~3순위 (트랙 분리 · 100만 원/B안 · BTC 쿨다운 · 확정봉)
+# =====================================================================
+def test_track_outcomes_isolated():
+    """1순위: 한 트랙의 2연패·승률 미달이 다른 트랙의 진입 비중을 줄이지 않는다."""
+    reset()
+    tmp = tempfile.mkdtemp(prefix="upbit_log_")
+    old_log = up.LOG_DIR
+    up.LOG_DIR = pathlib.Path(tmp)
+    try:
+        _trk_entry("KRW-TA1", "A")
+        _trk_entry("KRW-TA2", "A")
+        up.record_learning_outcome("KRW-TA1", -1, "손절")          # 트랙은 trailing_state에서 읽는다
+        up.record_learning_outcome("KRW-TA2", -1, "손절")
+    finally:
+        up.LOG_DIR = old_log
+    assert up.recent_outcomes_a == [-1, -1], up.recent_outcomes_a
+    assert up.recent_outcomes_b == [], up.recent_outcomes_b
+    assert up.recent_outcomes == [-1, -1], up.recent_outcomes
+    assert up.get_adaptive_scale("A")[0] == 0.5, "A 트랙 2연패인데 방어 50% 미적용"
+    assert up.get_adaptive_scale("B")[0] == 1.0, "A의 2연패가 B의 비중을 깎음(트랙 미분리)"
+    # B 트랙만 승률 20% → B만 방어, A는 3연승으로 정상 복귀
+    up.recent_outcomes_b.extend([1, -1, -1, -1, -1])
+    up.recent_outcomes_a.clear()
+    up.recent_outcomes_a.extend([1, 1, 1])
+    assert up.get_adaptive_scale("A")[0] == 1.0, up.get_adaptive_scale("A")
+    assert up.get_adaptive_scale("B")[0] == 0.5, "B 승률 20%인데 방어 미적용"
+    # 트랙 기록이 없는 새 트랙은 전체 기록을 빌려오지 않고 정상 100%로 시작
+    up.recent_outcomes.clear()
+    up.recent_outcomes.extend([-1, -1])
+    up.recent_outcomes_b.clear()
+    assert up.get_adaptive_scale(up.TRACK_B)[0] == 1.0, "기록 없는 트랙이 다른 기록으로 축소됨"
+
+
+def test_track_state_saved_and_restored():
+    """1순위: 트랙별 성과와 BTC 쿨다운이 상태 파일에 저장되고 재시작 때 복원된다."""
+    reset()
+    up.recent_outcomes_a = [-1, -1]
+    up.recent_outcomes_b = [1, -1, 1]
+    up.btc_cooldown_until = time.time() + 600
+    up.save_state(up.today_kst_str())
+    data = read_state()
+    assert data.get("recent_outcomes_a") == [-1, -1], data.get("recent_outcomes_a")
+    assert data.get("recent_outcomes_b") == [1, -1, 1], data.get("recent_outcomes_b")
+    assert float(data.get("btc_cooldown_until") or 0) > time.time(), data.get("btc_cooldown_until")
+    # 재시작(상태 파일 → 메모리) 복원 확인: 첫 순회 저장 직전에 빠져나온다
+    up.recent_outcomes_a = []
+    up.recent_outcomes_b = []
+    up.btc_cooldown_until = 0.0
+    up.upbit = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    _pyupbit.get_current_price = lambda t: 1_000.0
+    _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: FakeDF(1_000.0)
+    up.calc_wilder_rsi = lambda series, period=14: 80.0
+    old_top = up.get_top_krw_tickers
+    up.get_top_krw_tickers = lambda top_n=10: []
+    old_save = up.save_state
+
+    def _save(day):
+        raise StopRun()
+
+    up.save_state = _save
+    try:
+        up.run_bot()
+    except StopRun:
+        pass
+    finally:
+        up.save_state = old_save
+        up.get_top_krw_tickers = old_top
+    assert up.recent_outcomes_a == [-1, -1], f"트랙 A 성과 복원 실패: {up.recent_outcomes_a}"
+    assert up.recent_outcomes_b == [1, -1, 1], f"트랙 B 성과 복원 실패: {up.recent_outcomes_b}"
+    assert up.btc_cooldown_active(), "BTC 쿨다운이 재시작 후 사라짐"
+
+
+def test_exit_summary_has_track_and_net_pnl():
+    """1순위: 전량 청산 시 [청산요약] 1줄(트랙·진입/청산가·보유분·사유·순손익)을 남긴다."""
+    reset()
+    tmp = tempfile.mkdtemp(prefix="upbit_exit_")
+    old_log = up.LOG_DIR
+    up.LOG_DIR = pathlib.Path(tmp)
+    try:
+        fake = FakeUpbit(cash=0.0, balances={"S": [10.0, 1000.0]}, price=970.0)
+        up.upbit = fake
+        quotes({"KRW-S": 970.0})
+        up.bot_managed_qty["KRW-S"] = 10.0
+        up.trailing_state["KRW-S"] = {"half_sold": False, "peak_pnl": 1.0,
+                                      "entered_at": time.time() - 600, "track": "B", "tp1_pct": 3.0}
+        out = capture_stdout(lambda: up.monitor_positions({"KRW-S": {"qty": 10.0, "avg_price": 1000.0}}))
+    finally:
+        up.LOG_DIR = old_log
+    assert "[청산요약] KRW-S [Track=B]" in out, out[-800:]
+    assert "진입 1,000.0 → 청산 970.0" in out, out[-800:]
+    assert "보유 10분" in out, out[-800:]
+    assert "사유=손절 -3.00%" in out, out[-800:]
+    # 평가 -300원 - 왕복수수료 9.85원 = -309.85원 → -310원 (-3.10%)
+    assert "순손익 -310원 (-3.10%)" in out, out[-800:]
+    log_path = pathlib.Path(tmp) / "upbit_exit_log.jsonl"
+    assert log_path.exists(), "청산 요약 jsonl 미기록"
+    row = json.loads(log_path.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert row["ticker"] == "KRW-S" and row["track"] == "B" and row["reason"].startswith("손절")
+    assert abs(float(row["net_krw"]) + 309.85) < 0.05, row["net_krw"]
+
+
+def test_seed_1m_risk_budget_and_third_entry_discount():
+    """2순위: 100만 원 시드 → 1회 125,000원, 보유+미체결 2개 이상이면 3번째는 62,500원."""
+    reset()
+    assert up.UPBIT_SEED_KRW == 1_000_000, up.UPBIT_SEED_KRW
+    assert abs(up.TOTAL_RISK_PCT - 2.8) < 1e-9, up.TOTAL_RISK_PCT
+    assert up.risk_budget_cap() == 125_000, up.risk_budget_cap()
+    assert up.risk_entry_floor_krw() == 125_000, up.risk_entry_floor_krw()
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-K1", series, price)
+    try:
+        assert up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-K1"]) == 1, fake.account_calls
+    finally:
+        restore()
+    buys = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"]
+    assert buys and abs(float(buys[0][2]) - 125_000) <= 1, buys
+    st = up.trailing_state.get("KRW-K1") or {}
+    assert st.get("track") == "A", f"트랙 A 미기록: {st}"
+    assert abs(float(st.get("entry_krw") or 0) - 125_000) <= 1, st
+
+    # 보유 2개 → 3번째 진입은 50% 할인(62,500원), 총 예상손실 8,750원 = 0.875%
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    up.bot_managed_qty.update({"KRW-P1": 0.1, "KRW-P2": 0.1})
+    _trk_entry("KRW-P1", "A", 125_000)
+    _trk_entry("KRW-P2", "A", 125_000)
+    managed = {"KRW-P1": {"qty": 0.1, "avg_price": 1_250_000.0},
+               "KRW-P2": {"qty": 0.1, "avg_price": 1_250_000.0}}
+    restore = _scan_stubs("KRW-K3", series, price)
+    try:
+        assert up.scan_and_buy(managed, {}, 1_000_000, tickers=["KRW-K3"]) == 1, fake.account_calls
+    finally:
+        restore()
+    buys = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"]
+    assert buys and abs(float(buys[0][2]) - 62_500) <= 1, buys
+    snap = up.open_risk_snapshot(managed)
+    assert snap["count"] == 3, f"보유 2 + 신규 1 = 3개여야 함: {snap}"
+    assert abs(snap["amount_krw"] - 312_500) < 1e-6, snap
+    assert abs(snap["risk_krw"] - snap["cap_krw"]) < 0.01, snap   # 312,500 × 2.8% = 8,750원(0.875%)
+
+
+def test_concurrent_risk_cap_blocks_new_buys():
+    """2순위: 보유+미체결 예상손실이 계좌 0.875%(8,750원)를 채우면 신규 매수를 차단한다."""
+    reset()
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    up.bot_managed_qty.update({"KRW-P1": 0.1, "KRW-P2": 0.1})
+    _trk_entry("KRW-P1", "A", 156_250)   # 4,375원씩 = 이미 8,750원(상한) 도달
+    _trk_entry("KRW-P2", "A", 156_250)
+    managed = {"KRW-P1": {"qty": 0.1, "avg_price": 1_562_500.0},
+               "KRW-P2": {"qty": 0.1, "avg_price": 1_562_500.0}}
+    restore = _scan_stubs("KRW-K4", series, price)
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy(managed, {}, 1_000_000, tickers=["KRW-K4"]))
+    finally:
+        restore()
+    assert "[동시위험한도]" in out, out[-600:]
+    assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), fake.account_calls
+
+
+def test_btc_crash_cooldown_20min_blocks_buys_only():
+    """3순위: BTC 15분봉 -1.5% 이하 급락 확인 → 20분 쿨다운(신규 매수만 차단, 손절 매도는 정상)."""
+    reset()
+    orig_ohlcv = _pyupbit.get_ohlcv
+    _pyupbit.get_ohlcv = lambda t, interval="minute15", count=3: BarsAt(open=[100.0, 100.0],
+                                                                         close=[100.0, 98.0])
+    try:
+        remaining = up.check_btc_crash_cooldown()
+    finally:
+        _pyupbit.get_ohlcv = orig_ohlcv
+    assert 1100 <= remaining <= 1200, remaining
+    assert up.btc_cooldown_active(), "쿨다운이 걸리지 않음"
+    assert float(read_state().get("btc_cooldown_until") or 0) > time.time(), "쿨다운 미저장"
+    # 쿨다운 중 신규 매수는 전면 차단
+    fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    up.upbit = fake
+    out = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-C1"]))
+    assert "[BTC쿨다운]" in out and "남은" in out, out[-500:]
+    assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), fake.account_calls
+    # 보유 포지션의 손절 매도는 쿨다운과 무관하게 정상 동작
+    quotes({"KRW-D1": 960.0})
+    up.bot_managed_qty["KRW-D1"] = 10.0
+    up.trailing_state["KRW-D1"] = {"half_sold": False, "peak_pnl": 0.0,
+                                   "entered_at": time.time(), "track": "A"}
+    up.monitor_positions({"KRW-D1": {"qty": 10.0, "avg_price": 1000.0}})
+    assert any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+        f"쿨다운 중 손절 매도가 막힘: {fake.account_calls}"
+    # 만료 후에는 다시 매수 가능
+    assert not up.btc_cooldown_active(now_ts=time.time() + 1300), "쿨다운이 만료되지 않음"
+
+
+def test_entry_indicators_use_confirmed_bar():
+    """3순위(B안): 진입 지표가 진행 중인 봉(-1)이 아니라 확정봉(-2) 기준으로 계산된다."""
+    reset()
+    # (1) 눌림: 확정봉(-2)은 -1.0% 눌림, 진행봉(-1)은 +68% 급등 스파이크 → 확정봉 기준으로 통과해야 함
+    highs = [100.0] * 9 + [120.0, 300.0]
+    closes = [100.0] * 8 + [118.0, 118.8, 200.0]
+    df = BarsAt(high=highs, close=closes, low=[c - 1 for c in closes], volume=[1000.0] * 11)
+    ok, pct = up.is_uptrend_pullback_ready(df, 50.0)
+    assert ok and abs(pct + 1.0) < 0.05, f"확정봉 눌림(-1.0%)을 못 읽음: ok={ok} pct={pct}"
+    # (2) 반등: 확정봉은 직전봉 고가를 회복했지만 진행봉은 급락 → 확정봉 기준 통과
+    n = 30
+    closes2 = [100.0] * n
+    closes2[-2], closes2[-1] = 100.5, 95.0
+    highs2 = [99.0] * n
+    highs2[-2] = 100.0
+    vols = [1000.0] * n
+    vols[-2] = 1500.0
+    df2 = BarsAt(high=highs2, close=closes2, low=[c - 1 for c in closes2], volume=vols)
+    orig_rsi = up.calc_wilder_rsi
+    up.calc_wilder_rsi = lambda series, period=14: 30.0
+    try:
+        assert up.is_downtrend_bounce_ready(df2, 34.0) is True, "확정봉 반등 양봉을 못 읽음"
+    finally:
+        up.calc_wilder_rsi = orig_rsi
+    # (3) ATR(1차 익절): 진행봉(-1)의 폭발적 변동은 제외하고 확정봉까지만 계산
+    n = 60
+    base = [10_200.0 - i for i in range(n)]   # 완만한 하락(Zero Lag MACD 과열 아님 → 진입 허용)
+    hs = [c + 5 for c in base]
+    ls = [c - 5 for c in base]
+    hs[-1], ls[-1] = 20_000.0, 5_000.0
+    df3 = BarsAt(high=hs, low=ls, close=base)
+    ok3, tp1, note = up.upbit_entry_strategy_check(df3, base[-1])
+    bars_confirmed = [{"high": hs[i], "low": ls[i], "close": base[i]} for i in range(n - 1)]
+    assert ok3 is True, note
+    assert abs(tp1 - up.atr_take_profit_pct(bars_confirmed, base[-1])) < 1e-9, \
+        f"ATR이 진행봉을 포함함: tp1={tp1}"
+    assert tp1 == up.TP1_MIN_PCT, f"진행봉 폭발이 ATR 1차 익절에 섞임: {tp1}"
+
+
+def test_balance_parse_error_not_marked_seen_upbit():
+    """부이 #324: 잔고 파싱에 실패한 코인은 '응답에 있었던 코인(잔고 0)'으로 기록하지 않는다."""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"OK": [5.0, 1000.0], "BAD": [10.0, 1000.0]}, price=1000.0)
+    up.upbit = fake
+    up.bot_managed_qty["KRW-BAD"] = 10.0
+    up.trailing_state["KRW-BAD"] = {"half_sold": False, "peak_pnl": 1.0}
+    quotes({"KRW-OK": 1000.0, "KRW-BAD": 1000.0})
+    rows = fake.get_balances()
+    for r in rows:
+        if r["currency"] == "BAD":
+            r["balance"] = "oops"     # 평단·수량 파싱 실패
+    fake.get_balances = lambda: rows
+    pos = up.get_all_positions()
+    assert "KRW-BAD" in up.BALANCE_PARSE_ERROR_TICKERS, "파싱 실패 코인 기록 없음"
+    assert "KRW-OK" in up.BALANCE_SEEN_TICKERS, "정상 파싱 코인이 seen에 없음"
+    assert "KRW-BAD" not in up.BALANCE_SEEN_TICKERS, "파싱 실패 코인을 '응답에 있었던 코인'으로 기록"
+    assert up.balance_zero_confirmed("KRW-BAD") is False, "파싱 실패를 잔고 0 확정으로 오인"
+    up.sync_manual_liquidations(pos)
+    assert float(up.bot_managed_qty.get("KRW-BAD") or 0) == 10.0, "파싱 실패로 보유·손절 감시가 끊김"
+
+
+def test_parked_buy_reconcile_persists_state_upbit():
+    """부이 #324: 보존 매수 대사에서 체결 반영·정리 직후 save_state로 즉시 저장(재시작 이중 반영 방지)."""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Q": [0.0, 0.0]}, price=1000.0)
+    up.upbit = fake
+    order = fake._mk("KRW-Q", "bid", 10.0, identifier="SUB-BUY-Q-2")
+    fake._fill(order, 10.0)
+    up.parked_buy_orders["KRW-Q"] = {
+        "side": "buy", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+        "ts": time.time(), "order_no": order["uuid"], "price_ref": 1000.0, "avg_price": 0.0,
+        "before_qty": 0.0, "reason": "t", "status": up.ORDER_STATUS_ACCEPTED,
+        "intent_id": "SUB-BUY-Q-2", "is_stop_loss": False, "stop_loss_counted": False,
+    }
+    up.save_state(up.today_kst_str())
+    done = up.reconcile_parked_buy_orders()
+    assert done == 1, "보존 매수 추적 정리 실패"
+    data = read_state()
+    assert abs(float((data.get("bot_managed_qty") or {}).get("KRW-Q", 0)) - 10.0) < 1e-9, \
+        "체결 반영이 상태 파일에 즉시 저장되지 않음(재시작 시 이중 반영 위험)"
+    assert "KRW-Q" not in (data.get("parked_buy_orders") or {}), "종료된 보존 추적이 상태 파일에 남음"
+
+
+def test_sell_duplicate_guard_side_normalized_upbit():
+    """부이 #324: 매도 중복 차단은 side가 sell/ask일 때만. bid·빈 값은 매도로 오인하지 않는다."""
+    reset()
+
+    def seed(side):
+        up.pending_orders.clear()
+        up.parked_buy_orders.clear()
+        up.pending_orders["KRW-G"] = {
+            "side": side, "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+            "ts": time.time(), "order_no": "U-9", "price_ref": 1000.0, "avg_price": 0.0,
+            "before_qty": 0.0, "reason": "x", "status": up.ORDER_STATUS_ACCEPTED,
+            "intent_id": "SUB-OLD-9", "is_stop_loss": False, "stop_loss_counted": False,
+        }
+
+    seed("ask")
+    assert up.has_active_pending_order("KRW-G", side="sell") is True, "ask 매도 추적을 매도로 못 봄"
+    seed("ask")
+    assert up.guard_pending_overwrite("KRW-G", "sell", "SUB-NEW") is False, "ask 매도 추적을 중복 매도로 못 막음"
+    seed("sell")
+    assert up.guard_pending_overwrite("KRW-G", "sell", "SUB-NEW") is False, "sell 매도 중복 차단 실패"
+    seed("bid")
+    assert up.guard_pending_overwrite("KRW-G", "sell", "SUB-NEW") is True, "bid(매수)를 매도로 오인해 손절을 막음"
+    assert (up.parked_buy_orders.get("KRW-G") or {}).get("side") == "buy", "bid 매수 추적이 보존되지 않음"
+    seed("")
+    assert up.guard_pending_overwrite("KRW-G", "sell", "SUB-NEW") is True, "빈 side를 매도로 오인해 손절을 막음"
+    seed("bid")
+    assert up.has_live_buy_pending("KRW-G") is True, "bid 매수 미체결을 매수로 못 봄"
+
+
+def test_parked_buy_warning_not_spammed_upbit():
+    """부이 #324: 30분 경과 [수동대사필요] 경고는 매 순회가 아니라 10분에 1회만."""
+    reset()
+    up.parked_buy_orders["KRW-W"] = {
+        "side": "buy", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+        "ts": time.time() - up.PENDING_STALE_SEC * 3, "order_no": "", "price_ref": 1000.0,
+        "avg_price": 0.0, "before_qty": None, "reason": "t", "status": up.ORDER_STATUS_ACCEPTED,
+        "intent_id": "SUB-BUY-W", "is_stop_loss": False, "stop_loss_counted": False,
+    }
+    out1 = capture_stdout(up.reconcile_parked_buy_orders)
+    out2 = capture_stdout(up.reconcile_parked_buy_orders)
+    assert out1.count("[수동대사필요]") == 1, f"첫 경고가 1회가 아님: {out1[-500:]}"
+    assert out2.count("[수동대사필요]") == 0, f"같은 경고가 순회마다 반복됨: {out2[-500:]}"
+    assert "수동 대사 대기" in out2, out2[-300:]
+    assert float(up.parked_buy_orders["KRW-W"].get("warned_uncertain_ts") or 0) > 0, "경고 시각 미기록"
+
+
+def test_empty_or_partial_balance_resets_missing_streak_upbit():
+    """부이 #327: '누락 → 빈 응답 → 누락'을 연속 2회로 합산하지 않는다(빈·불완전 응답 시 카운트 초기화)."""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={}, price=1000.0)
+    up.upbit = fake
+    quotes({"KRW-R": 1000.0})
+    up.bot_managed_qty["KRW-R"] = 5.0
+    up.trailing_state["KRW-R"] = {"half_sold": False, "peak_pnl": 1.0}
+    orig_balances = fake.get_balances
+    # ① 1회 누락 → 연속 카운트 1
+    up.sync_manual_liquidations(up.get_all_positions())
+    assert up.BALANCE_MISSING_STREAK.get("KRW-R") == 1, up.BALANCE_MISSING_STREAK
+    # ② 빈 응답 → 확정 불가 + 카운트 초기화
+    fake.get_balances = lambda: []
+    pos = up.get_all_positions()
+    assert up.BALANCE_SNAPSHOT_OK is False, "빈 응답을 유효 스냅샷으로 봄"
+    assert up.BALANCE_MISSING_STREAK.get("KRW-R", 0) == 0, "빈 응답에서 누락 연속 카운트가 이어짐"
+    assert up.sync_manual_liquidations(pos) == 0
+    assert "KRW-R" in up.bot_managed_qty
+    # ③ 다시 누락 1회 → 아직 1회(연속 2회 아님) → 수동청산 확정 금지
+    fake.get_balances = orig_balances
+    up.sync_manual_liquidations(up.get_all_positions())
+    assert up.BALANCE_MISSING_STREAK.get("KRW-R") == 1, up.BALANCE_MISSING_STREAK
+    assert up.balance_zero_confirmed("KRW-R") is False, "빈 응답을 사이에 둔 누락 2회를 연속으로 오인"
+    assert "KRW-R" in up.bot_managed_qty and "KRW-R" in up.trailing_state
+    # ④ 불완전 응답(통화 누락·파싱 실패 행)도 같은 규칙
+    up.sync_manual_liquidations(up.get_all_positions())   # 2회 연속 누락 → 정리
+    assert "KRW-R" not in up.bot_managed_qty
+    up.bot_managed_qty["KRW-R"] = 5.0
+    up.trailing_state["KRW-R"] = {"half_sold": False, "peak_pnl": 1.0}
+    up.BALANCE_MISSING_STREAK.clear()
+    up.get_all_positions()
+    assert up.BALANCE_MISSING_STREAK.get("KRW-R") == 1
+    rows = [{"currency": "", "balance": "1", "locked": "0", "avg_buy_price": "1"}]
+    fake.get_balances = lambda: rows
+    up.get_all_positions()
+    assert up.BALANCE_SNAPSHOT_OK is False, "통화 누락 행이 섞인 응답을 유효로 봄"
+    assert up.BALANCE_MISSING_STREAK.get("KRW-R", 0) == 0, "불완전 응답에서 누락 연속 카운트가 이어짐"
+    fake.get_balances = orig_balances
+
+
+def test_parked_uncertain_expires_after_2h_upbit():
+    """부이 #331: uncertain 보존 매수 추적이 2시간 넘고 계좌 미체결에도 없으면 슬롯을 자동 반환한다."""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={}, price=1000.0)
+    up.upbit = fake
+    base = {"side": "buy", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+            "order_no": "", "price_ref": 1000.0, "avg_price": 0.0, "before_qty": None,
+            "reason": "t", "status": up.ORDER_STATUS_UNCERTAIN,
+            "intent_id": "SUB-BUY-U", "is_stop_loss": False, "stop_loss_counted": False}
+    up.parked_buy_orders["KRW-U1"] = dict(base, ts=time.time() - 7300)
+    up.parked_buy_orders["KRW-U2"] = dict(base, ts=time.time() - 60)     # 아직 2시간 미만
+    up.save_state(up.today_kst_str())
+    out = capture_stdout(up.reconcile_parked_buy_orders)
+    assert "[보존만료해제] KRW-U1" in out, out[-600:]
+    assert "KRW-U1" not in up.parked_buy_orders, "만료된 보존 추적이 슬롯을 계속 점유"
+    assert "KRW-U2" in up.parked_buy_orders, "2시간 미만 추적을 해제함"
+    data = read_state()
+    assert "KRW-U1" not in (data.get("parked_buy_orders") or {}), "만료 해제가 상태 파일에 저장되지 않음"
+
+
 if __name__ == "__main__":
     tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
         ("⑬ cancel_wait을 잔량 0으로 보지 않음", test_cancel_wait_is_not_zero_remaining),
@@ -2271,6 +2696,19 @@ if __name__ == "__main__":
         ("⑮ 활성 pending 덮어쓰기 차단 가드", test_guard_pending_overwrite_blocks_active_order_upbit),
         ("⑮ 잔고 파싱 오류 → 포지션·트레일링 보존", test_balance_parse_error_preserves_position_state),
         ("⑮ 일일정산 파일 저장·SMTP 미호출", test_daily_summary_written_to_file_without_smtp_upbit),
+        ("⑰ 트랙 A/B 연패·승률 분리 계산", test_track_outcomes_isolated),
+        ("⑰ 트랙 성과·BTC 쿨다운 상태 저장·재시작 복원", test_track_state_saved_and_restored),
+        ("⑰ 전량 청산 [청산요약] 1줄(Track·보유분·순손익)", test_exit_summary_has_track_and_net_pnl),
+        ("⑰ 100만 시드·리스크 상한 125,000원·3번째 62,500원", test_seed_1m_risk_budget_and_third_entry_discount),
+        ("⑰ 동시위험 0.875% 상한 차단·손절은 정상", test_concurrent_risk_cap_blocks_new_buys),
+        ("⑰ BTC 15분 -1.5% → 20분 쿨다운(매수만 차단)", test_btc_crash_cooldown_20min_blocks_buys_only),
+        ("⑰ 진입 지표 [-2] 확정봉 통일", test_entry_indicators_use_confirmed_bar),
+        ("⑱ #324 잔고 파싱 실패 코인은 잔고 0 확정 아님", test_balance_parse_error_not_marked_seen_upbit),
+        ("⑱ #324 보존 매수 대사 즉시 저장", test_parked_buy_reconcile_persists_state_upbit),
+        ("⑱ #324 매도 중복 차단 side 정규화(bid·빈 값)", test_sell_duplicate_guard_side_normalized_upbit),
+        ("⑱ #324 보존 매수 경고 스팸 방지(10분 1회)", test_parked_buy_warning_not_spammed_upbit),
+        ("⑲ #327 빈·불완전 잔고 응답 → 누락 연속 카운트 초기화", test_empty_or_partial_balance_resets_missing_streak_upbit),
+        ("⑲ #331 uncertain 보존 매수 2시간 후 슬롯 자동 반환", test_parked_uncertain_expires_after_2h_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

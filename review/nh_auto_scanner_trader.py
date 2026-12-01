@@ -161,6 +161,8 @@ ORDER_FILL_WAIT_SEC = 2.0            # 주문 접수 후 첫 체결조회까지 
 ORDER_FILL_RETRIES = 3               # 체결조회 재시도 횟수
 ORDER_FILL_RETRY_INTERVAL_SEC = 1.5  # 재시도 간격 (초)
 PENDING_STALE_SEC = 900              # 이 시간이 지나도 미체결이면 계좌 미체결 목록으로 정리 시도 (초)
+RECONCILE_WARN_INTERVAL_SEC = 600    # 보존 매수 추적 '수동 대사 필요' 경고 최소 간격(초) — 매 순회 반복 방지
+PARKED_UNCERTAIN_MAX_SEC = 7200      # uncertain 보존 매수 추적 자동 해제(슬롯 반환) 기준 — 2시간
 
 # DRY_RUN 모의 계좌 (실제 계좌에 접근하지 않고 로직만 검증)
 DRY_RUN_START_CASH = 1_000_000
@@ -706,7 +708,7 @@ def is_sell_order_pending(code: str) -> bool:
     info = pending_orders.get(code)
     if not info:
         return False
-    if info.get("side") != "sell":
+    if normalize_order_side(info.get("side")) != "sell":
         return False
     if float(info.get("remaining_qty", 0) or 0) > 0:
         return True
@@ -728,6 +730,19 @@ def is_order_pending(code: str) -> bool:
     return False
 
 
+def normalize_order_side(side) -> str:
+    """주문 방향을 'buy'/'sell'/''(분류 불가)로 정규화한다(부이 #324).
+
+    pending·parked 기록에 'bid'/'ask'가 섞여 있어도 매수/매도를 헷갈리지 않게 한다.
+    """
+    s = str(side or "").strip().lower()
+    if s in ("buy", "bid"):
+        return "buy"
+    if s in ("sell", "ask"):
+        return "sell"
+    return ""
+
+
 def has_live_buy_pending(code: str) -> bool:
     """같은 종목에 '살아있는 매수' 미체결/잠금이 있는지.
 
@@ -735,7 +750,7 @@ def has_live_buy_pending(code: str) -> bool:
     나중에 체결된 매수가 미관리 포지션으로 남는다.
     """
     info = pending_orders.get(code)
-    if not isinstance(info, dict) or info.get("side") != "buy":
+    if not isinstance(info, dict) or normalize_order_side(info.get("side")) != "buy":
         return False
     if float(info.get("remaining_qty", 0) or 0) > 0:
         return True
@@ -766,9 +781,11 @@ def park_buy_pending(code: str, info=None) -> bool:
     """
     if info is None:
         info = pending_orders.get(code)
-    if not isinstance(info, dict) or str(info.get("side") or "") != "buy":
+    if not isinstance(info, dict) or normalize_order_side(info.get("side")) != "buy":
         return False
-    parked_buy_orders[code] = dict(info)
+    info = dict(info)
+    info["side"] = "buy"   # bid 등으로 기록된 매수도 내부 표기(buy)로 통일(부이 #324)
+    parked_buy_orders[code] = info
     pending_orders.pop(code, None)
     print(f"[매수추적보존] {code} 매도 진행을 위해 매수 추적을 보존 목록으로 이동"
           f"(order_no={info.get('order_no') or '미확인'}, 잔량={info.get('remaining_qty')}, "
@@ -793,17 +810,22 @@ def guard_pending_overwrite(code: str, side: str, intent_id: str) -> bool:
     prev_intent = str(info.get("intent_id") or "")
     if prev_intent and intent_id and prev_intent == intent_id:
         return True
-    prev_side = str(info.get("side") or "")
+    prev_side = normalize_order_side(info.get("side"))
     if side == "sell":
         if prev_side == "buy":
             # 살아있는 매수 추적은 보존 목록으로 옮겨 체결 대사를 잃지 않게 하고 매도는 진행한다.
             park_buy_pending(code, info)
             print(f"[매도진행] {code} 활성 매수 추적은 보존 → 매도 주문 계속")
             return True
-        print(f"[매도중복차단] {code} 이미 살아있는 매도 추적이 있습니다"
-              f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
-              f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) → 중복 매도 주문을 보내지 않음")
-        return False
+        if prev_side == "sell":
+            print(f"[매도중복차단] {code} 이미 살아있는 매도 추적이 있습니다"
+                  f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
+                  f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) → 중복 매도 주문을 보내지 않음")
+            return False
+        # 부이 #324: side가 bid/빈 값/알 수 없는 값이면 '매도'로 단정하지 않는다 → 매도 차단 대상 아님
+        print(f"[매도진행-방향미분류] {code} 기존 주문의 side={info.get('side')!r}를 매도로 단정하지 않음 "
+              f"(order_no={info.get('order_no') or '미확인'}, 잔량={info.get('remaining_qty')}) → 매도 진행·기존 추적은 수동 대사")
+        return True
     print(f"[주문차단-덮어쓰기방지] {code} 이미 활성 {info.get('side')} 주문 추적이 있습니다"
           f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
           f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) "
@@ -842,6 +864,9 @@ def reconcile_parked_buy_orders() -> int:
                     record_fill(code, "buy", new_fill, float(fill_px), source="보존 매수추적 대사")
                 parked_buy_orders.pop(code, None)
                 done += 1
+                # 부이 #324: 체결을 반영(또는 추적을 정리)한 직후 바로 저장해
+                # 재시작 시 같은 체결을 다시 반영(이중 집계)하지 않게 한다.
+                save_state(today_str_now())
                 how = f"거부·취소 확정({reject})" if (reject and filled_total == 0) else "잔량 0 확인"
                 print(f"[보존매수대사] {code} 매수 주문 종료({how}, 추가 체결 {new_fill}주) → 보존 추적 정리")
                 continue
@@ -849,6 +874,7 @@ def reconcile_parked_buy_orders() -> int:
                 print(f"[보존매수대사] {code} 매수 미체결 {float(remain):.0f}주가 아직 살아 있음 → 보존 유지(다음 순회 재확인)")
                 continue
         rows = fetch_unfilled_rows()
+        still_open = None
         if rows is not None:
             still_open = any(
                 str(r.get("iem_cd", "") or "").strip() == code
@@ -862,13 +888,32 @@ def reconcile_parked_buy_orders() -> int:
             if ok:
                 parked_buy_orders.pop(code, None)
                 done += 1
+                # 부이 #324: 잔고 대사로 체결을 확정한 경우도 즉시 저장(재시작 이중 반영 방지)
+                save_state(today_str_now())
                 print(f"[보존매수대사] {code} 계좌 미체결 없음 + 잔고 대사로 종료 확인(추가 체결 {applied}주) "
                       f"→ 보존 추적 정리")
                 continue
         age = time.time() - float(info.get("ts", 0) or 0)
+        # 부이 #327: uncertain 보존 추적이 2시간 넘도록 계좌 미체결에도 없으면 슬롯을 자동 반환한다.
+        if (str(info.get("status") or "") == ORDER_STATUS_UNCERTAIN and age > PARKED_UNCERTAIN_MAX_SEC
+                and rows is not None and still_open is False):
+            parked_buy_orders.pop(code, None)
+            done += 1
+            save_state(today_str_now())
+            print(f"⚠️ [보존만료해제] {code} 보존 매수 추적이 status=uncertain {age / 3600.0:.1f}시간 경과·"
+                  f"계좌 미체결 없음 → 슬롯 자동 반환(무한 점유 방지, 주문번호={order_no or '미확인'}, "
+                  f"잔량={info.get('remaining_qty')}) → 거래소 주문내역 수동 확인 필요")
+            continue
         if age > PENDING_STALE_SEC * 2:
-            print(f"⚠️ [수동대사필요] {code} 보존한 매수 주문의 체결 여부를 확정할 수 없음"
-                  f"(주문번호={order_no or '미확인'}, {int(age / 60)}분 경과) → 거래소 주문내역 확인 필요")
+            # 부이 #324: 30분 경과 경고가 순회마다 반복되지 않게 10분에 1회만 출력
+            last_warn = float(info.get("warned_uncertain_ts", 0) or 0)
+            if time.time() - last_warn >= RECONCILE_WARN_INTERVAL_SEC:
+                info["warned_uncertain_ts"] = time.time()
+                print(f"⚠️ [수동대사필요] {code} 보존한 매수 주문의 체결 여부를 확정할 수 없음"
+                      f"(주문번호={order_no or '미확인'}, {int(age / 60)}분 경과) → 거래소 주문내역 확인 필요"
+                      f"({int(RECONCILE_WARN_INTERVAL_SEC // 60)}분마다 1회 경고)")
+            else:
+                print(f"[보존매수대사] {code} 수동 대사 대기 중(체결 미확정·{int(age / 60)}분 경과) → 보존 유지")
         else:
             print(f"[보존매수대사] {code} 체결 여부 확인 불가 → 보존 유지(다음 순회 재대사)")
     return done

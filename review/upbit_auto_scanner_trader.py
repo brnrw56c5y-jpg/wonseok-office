@@ -77,6 +77,18 @@
  34) 같은 코인에 활성 pending_orders가 있으면 신규 주문을 차단하고 기존 추적을 덮어쓰지 않는다.
  35) 잔고 파싱에 실패한 코인의 포지션·trailing_state를 지우지 않고 경고 로그를 남긴다(기존 상태 보존).
      시세 조회 실패 시에도 손절·트레일링 판단을 조용히 건너뛰지 않고 경고·실패 집계를 남긴다.
+- 개선 우선순위 1~3순위 반영(2026-12-01 사용자 확정):
+ 36) 트랙 A(주도눌림)·B(하락반등) 성과 분리: recent_outcomes_a/recent_outcomes_b로 승패를 따로 쌓고
+     연패·승률 기반 비중 축소(50%)도 트랙별로 독립 계산한다(한 트랙의 2연패가 다른 트랙 진입을 줄이지 않음).
+     trailing_state[ticker]["track"]에 A/B를 기록하고, 전량 청산 시 [청산요약] 1줄(진입·청산·보유분·사유·순손익)을 남긴다.
+ 37) 100만 원 시드 정렬: UPBIT_SEED_KRW 기본 1,000,000원. 거래당 허용손실 0.35%(3,500원),
+     총 위험률 2.8%(손절 2.5% + 왕복수수료 0.1% + 슬리피지 0.2%) → 1회 진입 상한 int(시드×0.0035/0.028)=125,000원.
+ 38) 동시위험 B안: 보유+미체결 매수 2개 이상에서 3번째 신규 진입은 50% 할인(62,500원),
+     보유+미체결 포지션의 총 예상손실이 계좌의 0.875%(8,750원)를 채우면 추가 신규 매수를 차단한다.
+ 39) BTC 15분봉 -1.5% 이하 급락 확인 시 20분 쿨다운(btc_cooldown_until, 상태 파일 저장) 동안 알트 신규 매수 차단.
+     보유 포지션의 손절·익절·시간청산 매도는 쿨다운과 무관하게 정상 동작한다.
+ 40) 진입 지표 확정봉 통일(B안): 15분봉 RSI·2시간 고점·눌림률·반등 양봉·직전봉 고가 회복·거래량·ATR·15분 급등은
+     진행 중인 봉(iloc[-1])이 아니라 직전 확정봉(iloc[-2]) 기준으로 계산한다(현재가·호가·예수금·미체결만 실시간).
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -167,13 +179,25 @@ ORDER_FILL_WAIT_SEC = 1.0            # 주문 접수 후 첫 체결조회까지 
 ORDER_FILL_RETRIES = 5               # 체결조회 재시도 횟수
 ORDER_FILL_RETRY_INTERVAL_SEC = 1.5  # 재시도 간격 (초)
 PENDING_STALE_SEC = 900              # 이 시간이 지나도 미체결이면 계좌 미체결 목록으로 정리 시도 (초)
+RECONCILE_WARN_INTERVAL_SEC = 600    # 보존 매수 추적 '수동 대사 필요' 경고 최소 간격(초) — 매 순회 반복 방지
+PARKED_UNCERTAIN_MAX_SEC = 7200      # uncertain 보존 매수 추적 자동 해제(슬롯 반환) 기준 — 2시간
 ORDER_MATCH_TS_SLACK_SEC = 5         # 불확실 주문 후보 매칭 시 생성시각 허용 오차 (초, 거래소 초 단위 표기 대비)
 KST = ZoneInfo("Asia/Seoul")   # 지시서 1: 모든 날짜 경계를 KST로 명시(서버 TZ와 무관)
 KST_TZ = KST
 # 매수금액 산정 (최종본 지시서 4-1)
-UPBIT_SEED_KRW = int(os.getenv("UPBIT_SEED_KRW", "450000") or 450_000)   # 실계좌 운용 시드(원)
-RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.8") or 0.8)  # 거래당 허용 손실(% of 시드)
+UPBIT_SEED_KRW = int(os.getenv("UPBIT_SEED_KRW", "1000000") or 1_000_000)   # 실계좌 운용 시드(원)
+RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.35") or 0.35)  # 거래당 허용 손실(% of 시드)
 MIN_ENTRY_BUDGET_KRW = 12_000   # 절반 익절 후 잔량 6,000원 이상을 보장하는 최소 진입 금액
+# 총 위험률(포지션 금액 대비 예상손실) = 손절 2.5% + 왕복 수수료 0.1% + 예상 슬리피지 0.2% = 2.8%
+SLIPPAGE_ASSUMED_PCT = 0.2
+TOTAL_RISK_PCT = abs(float(STOP_LOSS_PCT)) + UPBIT_ROUND_TRIP_FEE_RATE * 100.0 + SLIPPAGE_ASSUMED_PCT
+# 동시위험 B안: 3코인 최대(125,000+125,000+62,500=312,500원) × 2.8% = 8,750원 = 계좌의 0.875%
+CONCURRENT_RISK_PCT = 0.875
+CONCURRENT_POSITION_THRESHOLD = 2      # 보유+미체결 매수가 이 수 이상이면 다음 진입은 50% 할인
+CONCURRENT_POSITION_DISCOUNT = 0.5
+# BTC 급락 후 쿨다운(3순위): 15분봉 -1.5% 이하 급락 확인 → 20분간 알트 신규 매수 차단
+BTC_CRASH_COOLDOWN_PCT = -1.5
+BTC_COOLDOWN_SEC = 1200
 
 # DRY_RUN 모의 계좌 (실계좌 접근 없이 로직만 검증)
 DRY_RUN_START_KRW = 300_000.0
@@ -218,7 +242,11 @@ stop_loss_cooldown = {}  # {ticker: float} 손절 코인 재매수 금지용
 # 지시서 2-1: 손절 코인은 24시간 재진입 금지(원상 복구). 짧은 쿨다운으로 같은 코인을
 # 반복 손절하는 자금 사고를 막는다.
 STOP_LOSS_COOLDOWN_SEC = 86400
-recent_outcomes = []     # 최근 매매 결과 (+1: 익절, -1: 손절, 최대 10건) -> 자동 적응용
+recent_outcomes = []     # 최근 매매 결과 전체(+1: 익절, -1: 손절, 최대 10건) -> 참고/하위호환용
+# 트랙별 성과 분리(1순위): A(주도눌림)·B(하락반등)의 연패·승률을 각자 계산해 서로의 비중에 영향을 주지 않는다
+recent_outcomes_a = []
+recent_outcomes_b = []
+btc_cooldown_until = 0.0  # BTC 급락 쿨다운 만료 시각(epoch sec, 상태 파일 저장)
 dry_run_positions = {}   # {ticker: {"qty": float, "avg_price": float}} DRY_RUN 모의 보유
 dry_run_cash = float(DRY_RUN_START_KRW)  # DRY_RUN 모의 원화 잔고
 daily_trades = []
@@ -336,6 +364,9 @@ def save_state(last_day_str: str):
         "last_order_ts": last_order_ts,
         "stop_loss_cooldown": stop_loss_cooldown,
         "recent_outcomes": recent_outcomes[-10:],
+        "recent_outcomes_a": recent_outcomes_a[-10:],
+        "recent_outcomes_b": recent_outcomes_b[-10:],
+        "btc_cooldown_until": float(btc_cooldown_until or 0.0),
         "dry_run_positions": dry_run_positions,
         "dry_run_cash": dry_run_cash,
     }
@@ -416,12 +447,25 @@ def floor_to_upbit_tick(price: float) -> float:
 # =========================================================================
 # 미체결(pending) 추적
 # =========================================================================
+def normalize_order_side(side) -> str:
+    """주문 방향을 'buy'/'sell'/''(분류 불가)로 정규화한다(부이 #324).
+
+    pending·parked 기록에 'bid'/'ask'가 섞여 있어도 매수/매도를 헷갈리지 않게 한다.
+    """
+    s = str(side or "").strip().lower()
+    if s in ("buy", "bid"):
+        return "buy"
+    if s in ("sell", "ask"):
+        return "sell"
+    return ""
+
+
 def has_active_pending_order(ticker: str, side: str = None) -> bool:
     """실제 미체결/잠금 주문 존재 여부 (side='sell' 지정 시 매도 잠금만 확인해 매수 미체결이 손절을 막지 않도록 함)."""
     info = pending_orders.get(ticker)
     if not info:
         return False
-    if side and info.get("side") != side:
+    if side and normalize_order_side(info.get("side")) != normalize_order_side(side):
         return False
     if float(info.get("remaining_qty", 0) or 0) > 0:
         return True
@@ -476,16 +520,123 @@ def get_effective_daily_stop_losses() -> int:
 
 
 def risk_budget_cap(seed: int = None, risk_pct: float = None) -> int:
-    """리스크 기반 매수 금액 상한: 시드×허용손실% ÷ (손절폭 + 왕복비용%).
+    """리스크 기반 매수 금액 상한: 시드×허용손실% ÷ 총위험률%.
 
-    45만 × 0.8% = 3,600원 ÷ 2.6% ≒ 138,461원 → 종목당 10만원 한도가 그대로 적용된다.
+    100만 × 0.35% = 3,500원 ÷ 2.8%(손절 2.5 + 수수료 0.1 + 슬리피지 0.2) ≒ 125,000원.
+    실제 진입은 min(BUDGET_PER_COIN, 이 값)이며, 여기에 변동성·트랙·적응 배수가 다시 붙는다.
     """
     s_ = float(UPBIT_SEED_KRW if seed is None else seed)
     r = float(RISK_PER_TRADE_PCT if risk_pct is None else risk_pct)
-    loss_pct = abs(float(STOP_LOSS_PCT)) + UPBIT_ROUND_TRIP_FEE_RATE * 100.0   # 2.5 + 0.1 = 2.6%
+    loss_pct = float(TOTAL_RISK_PCT)
     if loss_pct <= 0:
         return int(BUDGET_PER_COIN)
-    return int(s_ * (r / 100.0) / (loss_pct / 100.0))
+    return int(round(s_ * (r / 100.0) / (loss_pct / 100.0)))
+
+
+def seed_krw() -> float:
+    """현재 설정된 운용 시드(원)."""
+    try:
+        return float(UPBIT_SEED_KRW)
+    except Exception:
+        return 1_000_000.0
+
+
+def risk_entry_floor_krw() -> int:
+    """신규 진입을 시도할 수 있는 최소 예수금 = min(코인당 한도, 리스크 상한)."""
+    return int(min(float(BUDGET_PER_COIN), float(risk_budget_cap())))
+
+
+def position_risk_krw(amount_krw) -> float:
+    """포지션 금액의 예상 최대손실(원) = 금액 × 총위험률(2.8%)."""
+    try:
+        amt = float(amount_krw)
+    except Exception:
+        return 0.0
+    if not is_finite_number(amt) or amt <= 0:
+        return 0.0
+    return amt * float(TOTAL_RISK_PCT) / 100.0
+
+
+def concurrent_risk_cap_krw(seed: float = None) -> float:
+    """동시위험 상한(원) = 시드 × 0.875% (100만원 → 8,750원)."""
+    s_ = seed_krw() if seed is None else float(seed)
+    return s_ * CONCURRENT_RISK_PCT / 100.0
+
+
+def open_risk_snapshot(managed_positions: dict) -> dict:
+    """보유+미체결 매수 포지션의 금액·예상손실 합계(동시위험 B안 판정용).
+
+    금액은 진입 시 고정한 entry_krw → 평단×수량 → (모르면) 진입 하한 순으로 보수적으로 잡는다.
+    매도 pending은 위험을 새로 늘리지 않으므로 세지 않는다.
+    """
+    managed_positions = dict(managed_positions or {})
+
+    def _amount_of(ticker: str, qty=None) -> float:
+        st = trailing_state.get(ticker) if isinstance(trailing_state.get(ticker), dict) else {}
+        try:
+            entry_krw = float(st.get("entry_krw") or 0)
+        except Exception:
+            entry_krw = 0.0
+        if entry_krw > 0:
+            return entry_krw
+        pos = managed_positions.get(ticker) if isinstance(managed_positions.get(ticker), dict) else {}
+        try:
+            amount = float(pos.get("qty", 0) or 0) * float(pos.get("avg_price", 0) or 0)
+        except Exception:
+            amount = 0.0
+        if amount > 0:
+            return amount
+        try:
+            return float(qty or 0) * float(pos.get("avg_price", 0) or 0)
+        except Exception:
+            return 0.0
+
+    amounts = {}
+    for t, q in dict(bot_managed_qty).items():
+        if t in dust_tickers:
+            continue
+        try:
+            qty = float(q or 0)
+        except Exception:
+            qty = 0.0
+        if qty <= 0:
+            continue
+        amount = _amount_of(t, qty)
+        amounts[t] = amount if amount > 0 else float(risk_entry_floor_krw())
+    for t, p in managed_positions.items():
+        if t in amounts or t in dust_tickers or not isinstance(p, dict):
+            continue
+        amount = _amount_of(t)
+        if amount > 0:
+            amounts[t] = amount
+    for store in (pending_orders, parked_buy_orders):
+        for t, o in dict(store).items():
+            if t in amounts or not isinstance(o, dict):
+                continue
+            if str(o.get("side") or "buy") != "buy":
+                continue
+            remaining = 0.0
+            try:
+                remaining = float(o.get("remaining_qty", 0) or 0)
+            except Exception:
+                remaining = 0.0
+            if remaining <= 0 and str(o.get("status") or "") not in LOCKED_STATUSES:
+                continue
+            try:
+                entry_krw = float(o.get("entry_krw") or 0)
+            except Exception:
+                entry_krw = 0.0
+            if entry_krw <= 0:
+                try:
+                    entry_krw = float(o.get("price_ref", 0) or 0) * remaining
+                except Exception:
+                    entry_krw = 0.0
+            if entry_krw <= 0:
+                entry_krw = float(risk_entry_floor_krw())
+            amounts[t] = entry_krw
+    total_risk = sum(position_risk_krw(a) for a in amounts.values())
+    return {"count": len(amounts), "amount_krw": float(sum(amounts.values())),
+            "risk_krw": float(total_risk), "cap_krw": float(concurrent_risk_cap_krw())}
 
 
 def sync_manual_liquidations(positions: dict) -> int:
@@ -617,6 +768,7 @@ def restore_pending_orders(saved_pending: dict):
             # 지연 체결 일관 갱신용 플래그(1차 익절 절반 매도 / 매수 1회 집계)
             "is_half_tp": bool(info.get("is_half_tp", False)),
             "daily_buy_counted": bool(info.get("daily_buy_counted", False)),
+            "entry_krw": float(info.get("entry_krw", 0) or 0),
         }
         restored += 1
         if status in LOCKED_STATUSES:
@@ -811,7 +963,8 @@ def reconcile_closed_order_with_balance(ticker: str, info: dict) -> tuple:
         print(f"[잔고대사-보류] {ticker} {side} 주문 수량 상한 미상 → 체결 확정 보류(pending 유지)")
         return False, 0.0
     applied = record_fill(ticker, side, new_fill, fill_px,
-                          avg_price=float(info.get("avg_price", 0) or 0), source="잔고대사") if new_fill > 0 else 0.0
+                          avg_price=float(info.get("avg_price", 0) or 0), source="잔고대사",
+                          reason=str(info.get("reason") or "")) if new_fill > 0 else 0.0
     if applied > 0:
         info["filled_qty"] = already + applied
         count_stop_loss_once(info, ticker, applied)
@@ -900,20 +1053,73 @@ def identifier_marks_stop_loss(identifier: str) -> bool:
     return any(tok in txt for tok in STOP_LOSS_IDENTIFIER_TOKENS)
 
 
-def record_learning_outcome(ticker: str, outcome: int, reason: str = "") -> None:
-    """최근 매매 승패(+1/-1)를 누적하고 학습 로그(logs/upbit_learning_log.jsonl)에 기록한다."""
-    recent_outcomes.append(1 if outcome > 0 else -1)
+TRACK_A = "A"   # 주도눌림(1시간 상승추세 + 15분 눌림 반등) — 100% 비중
+TRACK_B = "B"   # 하락반등(RSI 35 이하 상승 전환) — 50% 비중
+TRACK_LABELS = {TRACK_A: "주도눌림", TRACK_B: "하락반등"}
+
+
+def normalize_track(track) -> str:
+    """'A'/'B'만 트랙으로 인정(그 외는 빈 문자열 = 모름)."""
+    t = str(track or "").strip().upper()
+    return t if t in (TRACK_A, TRACK_B) else ""
+
+
+def track_of_ticker(ticker: str, track=None) -> str:
+    """포지션의 트랙(A/B). 명시값 → trailing_state[ticker]['track'] 순으로 찾고 모르면 ''."""
+    t = normalize_track(track)
+    if t:
+        return t
+    st = trailing_state.get(ticker)
+    if isinstance(st, dict):
+        return normalize_track(st.get("track"))
+    return ""
+
+
+def _track_outcomes(track: str) -> list:
+    """트랙별 승패 리스트(모르는 트랙이면 전체 리스트 = 하위호환)."""
+    t = normalize_track(track)
+    if t == TRACK_A:
+        return recent_outcomes_a
+    if t == TRACK_B:
+        return recent_outcomes_b
+    return recent_outcomes
+
+
+def _restore_outcome_list(saved) -> list:
+    """저장된 승패 목록을 +1/-1 정수 리스트로 복원(최근 10건)."""
+    out = []
+    for x in list(saved or [])[-10:]:
+        try:
+            out.append(1 if int(x) > 0 else -1)
+        except Exception:
+            continue
+    return out
+
+
+def record_learning_outcome(ticker: str, outcome: int, reason: str = "", track=None) -> None:
+    """최근 매매 승패(+1/-1)를 트랙별·전체에 누적하고 학습 로그(logs/upbit_learning_log.jsonl)에 기록한다."""
+    val = 1 if outcome > 0 else -1
+    resolved = track_of_ticker(ticker, track)
+    recent_outcomes.append(val)
     if len(recent_outcomes) > 10:
         del recent_outcomes[:-10]
+    if resolved in (TRACK_A, TRACK_B):
+        seq = _track_outcomes(resolved)
+        seq.append(val)
+        if len(seq) > 10:
+            del seq[:-10]
     try:
         log_dir = LOG_DIR
         log_dir.mkdir(parents=True, exist_ok=True)
         entry = {
             "ts": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
             "ticker": ticker,
-            "outcome": 1 if outcome > 0 else -1,
+            "track": resolved or "?",
+            "outcome": val,
             "reason": reason,
             "recent_outcomes": recent_outcomes[-10:],
+            "recent_outcomes_a": recent_outcomes_a[-10:],
+            "recent_outcomes_b": recent_outcomes_b[-10:],
         }
         with open(log_dir / "upbit_learning_log.jsonl", "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -921,15 +1127,24 @@ def record_learning_outcome(ticker: str, outcome: int, reason: str = "") -> None
         pass
 
 
-def get_adaptive_scale() -> tuple[float, str]:
-    """최근 성적 기반 자동 적응 비중(2연패 또는 최근 5건 승률 40% 미만 시 50% 방어)."""
-    if len(recent_outcomes) >= 2 and recent_outcomes[-1] == -1 and recent_outcomes[-2] == -1:
-        return 0.5, "방어50%(2연속손절)"
-    if len(recent_outcomes) >= 5:
-        win_rate = sum(1 for x in recent_outcomes[-5:] if x > 0) / 5.0
+def get_adaptive_scale(track: str = None) -> tuple[float, str]:
+    """최근 성적 기반 자동 적응 비중(2연패 또는 최근 5건 승률 40% 미만 시 50% 방어).
+
+    track을 주면 그 트랙의 기록만 본다 — A의 2연패가 B의 진입 비중을 낙추지 않는다(1순위).
+    해당 트랙 기록이 아직 없으면 정상 100%로 시작한다(다른 트랙 기록을 빌려오지 않는다).
+    """
+    t = normalize_track(track)
+    seq = _track_outcomes(t)
+    prefix = f"{t}트랙 " if t else ""
+    if not seq:
+        return 1.0, f"{prefix}정상100%(기록없음)" if t else "정상100%"
+    if len(seq) >= 2 and seq[-1] == -1 and seq[-2] == -1:
+        return 0.5, f"{prefix}방어50%(2연속손절)"
+    if len(seq) >= 5:
+        win_rate = sum(1 for x in seq[-5:] if x > 0) / 5.0
         if win_rate < 0.40:
-            return 0.5, f"방어50%(승률{win_rate*100:.0f}%)"
-    return 1.0, "정상100%"
+            return 0.5, f"{prefix}방어50%(승률{win_rate*100:.0f}%)"
+    return 1.0, f"{prefix}정상100%"
 
 
 def count_stop_loss_once(info: dict, ticker: str, applied_qty: float = 0.0) -> bool:
@@ -947,7 +1162,7 @@ def count_stop_loss_once(info: dict, ticker: str, applied_qty: float = 0.0) -> b
     info["stop_loss_counted"] = True
     daily_stop_losses += 1
     stop_loss_cooldown[ticker] = time.time() + STOP_LOSS_COOLDOWN_SEC
-    record_learning_outcome(ticker, -1, str(info.get("reason", "손절")))
+    record_learning_outcome(ticker, -1, str(info.get("reason", "손절")), track=track_of_ticker(ticker))
     daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [손절집계] {ticker} "
                        f"{float(applied_qty):.8f} 체결 → 오늘 손절 {daily_stop_losses}회")
     print(f"[손절카운트] {ticker} 손절 첫 체결 확인 → 오늘 손절 {daily_stop_losses}회 "
@@ -984,7 +1199,7 @@ def mark_half_sold(ticker: str, info: dict = None) -> None:
         return
     st["half_sold"] = True
     lock_breakeven_floor(st)      # 본절 잠금(최소 +0.3%)
-    record_learning_outcome(ticker, 1, "1차익절확정")
+    record_learning_outcome(ticker, 1, "1차익절확정", track=track_of_ticker(ticker))
     print(f"[1차익절확정] {ticker} 절반 매도 체결 확인 → 트레일링 스탑 추적 시작(본절 잠금 +{BEP_LOCK_PCT}%)")
     daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [1차익절확정] {ticker} 절반 매도 체결 → 트레일링 추적")
 
@@ -1351,7 +1566,82 @@ def balance_based_fill(ticker: str, side: str, before_qty):
     return None
 
 
-def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float = 0.0, source: str = "") -> float:
+def _write_exit_log(entry: dict) -> None:
+    """청산 요약을 logs/upbit_exit_log.jsonl에 1줄 추가(부이·키링 분석용). 실패는 거래를 막지 않는다."""
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_DIR / "upbit_exit_log.jsonl", "a", encoding="utf-8") as lf:
+            lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def log_exit_summary(ticker: str, reason: str, exit_price, qty, avg_price) -> str:
+    """전량 청산 1줄 상세 로그([청산요약])를 만들고 출력·일일기록·jsonl에 남긴다(1순위).
+
+    형식: [청산요약] KRW-X [Track=A] 진입 1,000.0 → 청산 1,030.0 | 보유 42분 |
+          사유=트레일링 +3.00% | 순손익 +1,470원 (+2.90%)
+    순손익은 이번 청산 체결분의 평가손익에서 왕복 수수료(0.10%)를 뺈다.
+    """
+    st = trailing_state.get(ticker) if isinstance(trailing_state.get(ticker), dict) else {}
+    track = normalize_track(st.get("track")) or "?"
+    try:
+        entry_px = float(avg_price or 0)
+    except Exception:
+        entry_px = 0.0
+    try:
+        exit_px = float(exit_price or 0)
+    except Exception:
+        exit_px = 0.0
+    try:
+        sold = float(qty or 0)
+    except Exception:
+        sold = 0.0
+    try:
+        entered_at = float(st.get("entered_at") or 0)
+    except Exception:
+        entered_at = 0.0
+    hold_min = max(0.0, (time.time() - entered_at) / 60.0) if entered_at > 0 else 0.0
+    net_krw = 0.0
+    net_pct = 0.0
+    if entry_px > 0 and exit_px > 0 and sold > 0:
+        gross = (exit_px - entry_px) * sold
+        fees = sold * (entry_px + exit_px) * UPBIT_FEE_RATE_PER_SIDE
+        net_krw = gross - fees
+        base = entry_px * sold
+        net_pct = (net_krw / base) * 100.0 if base > 0 else 0.0
+        if not is_finite_number(net_krw):
+            net_krw = 0.0
+        if not is_finite_number(net_pct):
+            net_pct = 0.0
+    note = " (평단미상)" if entry_px <= 0 else ""
+    line = (f"[청산요약] {ticker} [Track={track}] 진입 {entry_px:,.1f} → 청산 {exit_px:,.1f} | "
+            f"보유 {hold_min:.0f}분 | 사유={reason or '미상'} | "
+            f"순손익 {net_krw:+,.0f}원 ({net_pct:+.2f}%){note}")
+    print(line)
+    try:
+        daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} {line}")
+    except Exception:
+        pass
+    _write_exit_log({
+        "ts": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
+        "ticker": ticker,
+        "track": track,
+        "entry": entry_px,
+        "exit": exit_px,
+        "qty": sold,
+        "hold_min": round(hold_min, 1),
+        "reason": reason or "",
+        "net_krw": round(net_krw, 2),
+        "net_pct": round(net_pct, 4),
+        "half_sold": bool(st.get("half_sold")),
+        "peak_pnl": st.get("peak_pnl"),
+    })
+    return line
+
+
+def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float = 0.0, source: str = "",
+                reason: str = "") -> float:
     """'실제 체결'된 수량만 보유 수량·실현손익에 반영한다. 체결 0이면 아무것도 바꾸지 않는다."""
     global daily_realized_pnl_krw, dry_run_cash
     try:
@@ -1400,6 +1690,16 @@ def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float
         bot_managed_qty[ticker] = 0.0
     print(f"[체결반영] {ticker} {side.upper()} {filled_qty:.8f} @{fill_price:,.1f}원 "
           f"(근거={source or '확인'}) → 봇관리 {float(bot_managed_qty.get(ticker, 0.0)):.8f}")
+    if side == "sell" and prev > 1e-9 and float(bot_managed_qty.get(ticker, 0.0)) <= 1e-9:
+        # 전량 청산 확정: 트랙·진입/청산가·보유분·순손익을 1줄로 남긴다(부이/키링 분석용)
+        if not reason:
+            info = pending_orders.get(ticker)
+            if isinstance(info, dict):
+                reason = str(info.get("reason") or "")
+        try:
+            log_exit_summary(ticker, reason, fill_price, filled_qty, avg_price)
+        except Exception as e:   # 요약 작성 실패가 청산 기록을 막지 않는다
+            print(f"[청산요약-오류] {ticker}: {type(e).__name__}: {e}")
     return filled_qty
 
 
@@ -1517,7 +1817,8 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
         filled_now = float(capped[0])
     fill_price = float(q.get("fill_price") or 0) or float(info.get("price_ref", 0) or 0)
     applied = record_fill(ticker, side, filled_now, fill_price,
-                          avg_price=float(info.get("avg_price", 0) or 0), source=str(q.get("source", "")))
+                          avg_price=float(info.get("avg_price", 0) or 0), source=str(q.get("source", "")),
+                          reason=str(info.get("reason") or ""))
     # 손절 주문은 '첫 확인 체결'에서만 1회 집계(즉시·지연·부분 체결 모두 이 지점을 지난다)
     if applied > 0:
         count_stop_loss_once(info, ticker, applied)
@@ -1730,6 +2031,18 @@ def balance_zero_confirmed(ticker: str) -> bool:
     return int(BALANCE_MISSING_STREAK.get(ticker, 0)) >= BALANCE_ZERO_CONFIRM
 
 
+def _reset_balance_missing_streaks(reason: str = "") -> None:
+    """빈·불완전 잔고 응답에서는 '누락 연속'이 끊긴 것으로 본다(부이 #327).
+
+    누락 → 빈 응답 → 누락을 연속 2회로 합산하면 API 일시 장애만으로 수동청산(bot_managed_qty·
+    trailing_state 정리)이 일어나 손절 감시가 끊긴다. 빈/불완전 응답을 만나면 카운트를 0으로 되돌린다.
+    """
+    if BALANCE_MISSING_STREAK:
+        BALANCE_MISSING_STREAK.clear()
+        print(f"[잔고연속누락리셋] {reason or '응답 불완전'} → 누락 연속 카운트 초기화"
+              f"(수동청산은 연속 {BALANCE_ZERO_CONFIRM}회 확인 필요)")
+
+
 def get_all_positions() -> dict:
     """보유 코인. DRY_RUN에서는 실계좌 조회(get_balances) 없이 모의 잔고를 돌려준다.
 
@@ -1753,23 +2066,22 @@ def get_all_positions() -> dict:
     # 잔고 응답 방어(부이 #310): 빈 응답·코인 누락은 '잔고 0'이 아니라 '모름'이다.
     # 그대로 수동청산으로 보면 bot_managed_qty·trailing_state가 사라져 손절 감시가 끊긴다.
     rows_valid = [b for b in balances if isinstance(b, dict)]
-    BALANCE_SNAPSHOT_OK = bool(rows_valid)
     BALANCE_SEEN_TICKERS.clear()
     if not rows_valid:
+        BALANCE_SNAPSHOT_OK = False
+        _reset_balance_missing_streaks("빈 잔고 응답")
         print("[잔고경고] get_balances 빈 응답 → 이번 순회 수동청산 동기화·보유 정리를 건너됨(포지션·추적 보존)")
         return dict(positions)
+    incomplete = False   # 통화 누락·파싱 실패 행이 섞인 응답(부이 #327)
     for b in rows_valid:
-        if not isinstance(b, dict):
-            print(f"[잔고경고] 잔고 항목이 객체가 아님({b!r}) → 이 행은 건넌다(기존 상태 보존)")
-            continue
         cur = str(b.get("currency") or "")
         if cur == "KRW":
             continue
         if not cur:
             print(f"[잔고경고] 통화(currency) 누락 잔고 행({b!r}) → 파싱 실패로 기록·기존 상태 보존")
+            incomplete = True
             continue
         ticker = f"KRW-{cur}"
-        BALANCE_SEEN_TICKERS.add(ticker)   # 이번 응답에 실제로 있었던 코인(수량 0 포함)
         try:
             qty = float(b["balance"]) + float(b["locked"])
             avg = float(b["avg_buy_price"])
@@ -1778,15 +2090,25 @@ def get_all_positions() -> dict:
             print(f"[잔고경고] {ticker} 잔고·평단 파싱 실패({type(e).__name__}: {e}) "
                   f"→ 이 코인은 보유 계산에서 건너뛰고 기존 포지션·트레일링 상태를 보존")
             BALANCE_PARSE_ERROR_TICKERS.add(ticker)
+            incomplete = True
             continue
         if not (is_finite_number(qty) and is_finite_price(avg)):
             # NaN·inf 잔고·평단으로 손익/한도를 계산하지 않는다(fail-closed)
             print(f"[잔고경고] {ticker} 잔고·평단 비정상(balance={b.get('balance')!r}, "
                   f"avg={b.get('avg_buy_price')!r}) → 보유 계산에서 제외·기존 상태 보존")
             BALANCE_PARSE_ERROR_TICKERS.add(ticker)
+            incomplete = True
             continue
+        # 부이 #324: 파싱이 '성공한' 행만 응답에 실제로 있던 코인으로 기록한다.
+        # 파싱 실패 코인을 여기에 넣으면 balance_zero_confirmed가 True가 돼 보유 0으로 오인된다(손절 감시 끊김).
+        BALANCE_SEEN_TICKERS.add(ticker)
         if qty > 0 and avg > 0:
             positions[ticker] = {"qty": qty, "avg_price": avg}
+    # 부이 #327: 한 행이라도 비었거나 불완전하면 이번 응답으로 '잔고 0'을 확정하지 않는다.
+    BALANCE_SNAPSHOT_OK = not incomplete
+    if incomplete:
+        _reset_balance_missing_streaks("불완전 잔고 응답")
+        print("[잔고경고] 이번 응답에 파싱 실패 행이 섞임 → 수동청산 동기화 생략(기존 포지션·추적 보존)")
     prices = _current_prices(list(positions.keys()))
     dust = set()
     for tk, p in positions.items():
@@ -2030,6 +2352,7 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
         "avg_price": 0.0, "before_qty": before_qty, "reason": reason,
         "status": ORDER_STATUS_SUBMITTING, "intent_id": intent_id,
         "is_stop_loss": False, "stop_loss_counted": False, "daily_buy_counted": False,
+        "entry_krw": float(krw),   # 동시위험 B안 계산용 진입 금액 고정
     }
     last_order_ts[ticker] = time.time()
     save_state(today_str_now())
@@ -2135,7 +2458,8 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
     if DRY_RUN:
         fill_price = float(ref_price or avg_price or 0)
         print(f"[DRY_RUN] SELL {ticker} {qty:.8f} @{fill_price:,.1f} 가상체결 (실제 주문·계좌조회 없음)")
-        applied = record_fill(ticker, "sell", qty, fill_price, avg_price=avg_price, source="DRY_RUN 가상체결")
+        applied = record_fill(ticker, "sell", qty, fill_price, avg_price=avg_price, source="DRY_RUN 가상체결",
+                              reason=reason)
         if applied > 0 and stop_loss_flag:
             count_stop_loss_once({"is_stop_loss": True, "stop_loss_counted": False, "reason": reason},
                                  ticker, applied)
@@ -2394,8 +2718,10 @@ def atr_take_profit_pct(bars, entry_price):
 def upbit_entry_strategy_check(df, entry_price) -> tuple[bool, float, str]:
     """매정 전략 필터(업비트 15분봉): (진입 허용, 1차 익절 %, 사유).
 
-    - 봉 부족·계산 불가 → 기존 로직 폴백(진입 허용) — df 조회 자체의 실패는 호출부에서 이미 fail-closed
+    - 봉 부족·계산 불가 → 기존 로직으로 폴백(진입 허용) — df 조회 자체의 실패는 호출부에서 이미 fail-closed
     - ATR 계산 불가 → 1차 익절 3.0% 폴백
+    - 확정봉 통일(B안): ATR(14)은 진행 중인 봉(iloc[-1])을 빼고 확정봉까지만으로 계산한다.
+      Zero Lag MACD는 hist[-2]/macd[-2] = 확정봉 값을 쓴다(지표가 causal이라 -1봉에 영향받지 않음).
     """
     fallback_tp1 = float(FIRST_TAKE_PROFIT_PCT)
     try:
@@ -2407,7 +2733,7 @@ def upbit_entry_strategy_check(df, entry_price) -> tuple[bool, float, str]:
     if not ok:
         print(f"[진입제외-ZLMACD] 확정봉 모멘텀 미충족({reason}) → 떨어지는 칼날 회피로 매수 보류")
         return False, fallback_tp1, "ZLMACD미충족"
-    bars = [{"high": h, "low": l, "close": c} for h, l, c in zip(highs, lows, closes)]
+    bars = [{"high": h, "low": l, "close": c} for h, l, c in zip(highs[:-1], lows[:-1], closes[:-1])]
     tp1 = atr_take_profit_pct(bars, entry_price)
     if tp1 is None:
         tp1 = fallback_tp1
@@ -2486,7 +2812,7 @@ def has_live_buy_pending(ticker: str) -> bool:
     나중에 체결된 매수가 미관리 포지션으로 남는다(부이 지적 1).
     """
     info = pending_orders.get(ticker)
-    if not isinstance(info, dict) or info.get("side") != "buy":
+    if not isinstance(info, dict) or normalize_order_side(info.get("side")) != "buy":
         return False
     if float(info.get("remaining_qty", 0) or 0) > 0:
         return True
@@ -2517,9 +2843,11 @@ def park_buy_pending(ticker: str, info=None) -> bool:
     """
     if info is None:
         info = pending_orders.get(ticker)
-    if not isinstance(info, dict) or str(info.get("side") or "") != "buy":
+    if not isinstance(info, dict) or normalize_order_side(info.get("side")) != "buy":
         return False
-    parked_buy_orders[ticker] = dict(info)
+    info = dict(info)
+    info["side"] = "buy"   # bid 등으로 기록된 매수도 내부 표기(sell)로 통일(부이 #324)
+    parked_buy_orders[ticker] = info
     pending_orders.pop(ticker, None)
     print(f"[매수추적보존] {ticker} 매도 진행을 위해 매수 추적을 보존 목록으로 이동"
           f"(uuid={info.get('order_no') or '미확인'}, 잔량={info.get('remaining_qty')}, "
@@ -2544,16 +2872,21 @@ def guard_pending_overwrite(ticker: str, side: str, intent_id: str) -> bool:
     prev_intent = str(info.get("intent_id") or "")
     if prev_intent and intent_id and prev_intent == intent_id:
         return True
-    prev_side = str(info.get("side") or "")
+    prev_side = normalize_order_side(info.get("side"))
     if side == "sell":
         if prev_side == "buy":
             park_buy_pending(ticker, info)
             print(f"[매도진행] {ticker} 활성 매수 추적은 보존 → 매도 주문 계속")
             return True
-        print(f"[매도중복차단] {ticker} 이미 살아있는 매도 추적이 있습니다"
-              f"(uuid={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
-              f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) → 중복 매도 주문을 보내지 않음")
-        return False
+        if prev_side == "sell":
+            print(f"[매도중복차단] {ticker} 이미 살아있는 매도 추적이 있습니다"
+                  f"(uuid={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
+                  f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) → 중복 매도 주문을 보내지 않음")
+            return False
+        # 부이 #324: side가 bid/빈 값/알 수 없는 값이면 '매도'로 단정하지 않는다 → 매도 차단 대상 아님
+        print(f"[매도진행-방향미분류] {ticker} 기존 주문의 side={info.get('side')!r}를 매도로 단정하지 않음 "
+              f"(uuid={info.get('order_no') or '미확인'}, 잔량={info.get('remaining_qty')}) → 매도 진행·기존 추적은 수동 대사")
+        return True
     print(f"[주문차단-덮어쓰기방지] {ticker} 이미 활성 {info.get('side')} 주문 추적이 있습니다"
           f"(uuid={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
           f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) "
@@ -2592,6 +2925,9 @@ def reconcile_parked_buy_orders() -> int:
                     record_fill(ticker, "buy", new_fill, float(fill_px), source="보존 매수추적 대사")
                 parked_buy_orders.pop(ticker, None)
                 done += 1
+                # 부이 #324: 체결을 반영(또는 추적을 정리)한 직후 바로 저장해
+                # 재시작 시 같은 체결을 다시 반영(이중 집계)하지 않게 한다.
+                save_state(today_str_now())
                 print(f"[보존매수대사] {ticker} 매수 주문 종료(state={state or '잔량 0'}, 추가 체결 {new_fill:.8f}) "
                       f"→ 보존 추적 정리")
                 continue
@@ -2600,6 +2936,7 @@ def reconcile_parked_buy_orders() -> int:
                       f"→ 보존 유지(다음 순회 재확인)")
                 continue
         rows = fetch_open_orders()
+        still_open = None
         if rows is not None:
             still_open = any(str(r.get("uuid", "") or "").strip() == order_no
                              for r in rows if isinstance(r, dict))
@@ -2610,13 +2947,32 @@ def reconcile_parked_buy_orders() -> int:
             if ok:
                 parked_buy_orders.pop(ticker, None)
                 done += 1
+                # 부이 #324: 잔고 대사로 체결을 확정한 경우도 즉시 저장(재시작 이중 반영 방지)
+                save_state(today_str_now())
                 print(f"[보존매수대사] {ticker} 계좌 미체결 없음 + 잔고 대사로 종료 확인(추가 체결 {applied:.8f}) "
                       f"→ 보존 추적 정리")
                 continue
         age = time.time() - float(info.get("ts", 0) or 0)
+        # 부이 #327: uncertain 보존 추적이 2시간 넘도록 계좌 미체결에도 없으면 슬롯을 자동 반환한다.
+        if (str(info.get("status") or "") == ORDER_STATUS_UNCERTAIN and age > PARKED_UNCERTAIN_MAX_SEC
+                and rows is not None and still_open is False):
+            parked_buy_orders.pop(ticker, None)
+            done += 1
+            save_state(today_str_now())
+            print(f"⚠️ [보존만료해제] {ticker} 보존 매수 추적이 status=uncertain {age / 3600.0:.1f}시간 경과·"
+                  f"계좌 미체결 없음 → 슬롯 자동 반환(무한 점유 방지, uuid={order_no or '미확인'}, "
+                  f"잔량={info.get('remaining_qty')}) → 거래소 주문내역 수동 확인 필요")
+            continue
         if age > PENDING_STALE_SEC * 2:
-            print(f"⚠️ [수동대사필요] {ticker} 보존한 매수 주문의 체결 여부를 확정할 수 없음"
-                  f"(uuid={order_no or '미확인'}, {int(age / 60)}분 경과) → 거래소 주문내역 확인 필요")
+            # 부이 #324: 30분 경과 경고가 30초 순회마다 반복되지 않게 10분에 1회만 출력
+            last_warn = float(info.get("warned_uncertain_ts", 0) or 0)
+            if time.time() - last_warn >= RECONCILE_WARN_INTERVAL_SEC:
+                info["warned_uncertain_ts"] = time.time()
+                print(f"⚠️ [수동대사필요] {ticker} 보존한 매수 주문의 체결 여부를 확정할 수 없음"
+                      f"(uuid={order_no or '미확인'}, {int(age / 60)}분 경과) → 거래소 주문내역 확인 필요"
+                      f"({int(RECONCILE_WARN_INTERVAL_SEC // 60)}분마다 1회 경고)")
+            else:
+                print(f"[보존매수대사] {ticker} 수동 대사 대기 중(체결 미확정·{int(age / 60)}분 경과) → 보존 유지")
         else:
             print(f"[보존매수대사] {ticker} 체결 여부 확인 불가 → 보존 유지(다음 순회 재대사)")
     return done
@@ -2909,6 +3265,78 @@ def is_us_open_volatility_window(now_kst: datetime | None = None) -> bool:
     return now.hour == 23 or (now.hour == 0 and now.minute < 30)
 
 
+def btc_cooldown_remaining(now_ts: float = None) -> float:
+    """BTC 급락 쿨다운 남은 시간(초). 0이면 쿨다운 아님."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    try:
+        until = float(btc_cooldown_until or 0.0)
+    except Exception:
+        return 0.0
+    if not is_finite_number(until):
+        return 0.0
+    return max(0.0, until - now_ts)
+
+
+def btc_cooldown_active(now_ts: float = None) -> bool:
+    """지금이 BTC 급락 쿨다운 구간인지(알트 신규 매수 차단)."""
+    return btc_cooldown_remaining(now_ts) > 0
+
+
+def _btc_15m_change_pct(df) -> float | None:
+    """BTC 15분봉 변화율(%). 진행봉과 직전 확정봉 중 더 낙폭이 큰 값을 돌려준다(급락 방어 우선).
+
+    데이터가 부족하거나 비정상이면 None(쿨다운 판단 보류 — 기존 is_btc_panic의 fail-closed 차단은 따로 동작).
+    """
+    try:
+        if df is None or len(df) < 1:
+            return None
+        pcts = []
+        for idx in (-1, -2):
+            if len(df) < abs(idx):
+                continue
+            try:
+                o = float(df["open"].iloc[idx])
+                c = float(df["close"].iloc[idx])
+            except Exception:
+                continue
+            if not (is_finite_price(o) and is_finite_price(c)):
+                continue
+            pcts.append(((c - o) / o) * 100.0)
+        return min(pcts) if pcts else None
+    except Exception:
+        return None
+
+
+def check_btc_crash_cooldown(now_ts: float = None) -> float:
+    """BTC 15분봉이 -1.5% 이하로 급락한 것이 확인되면 20분 쿨다운을 걸고 남은 시간(초)을 돌려준다(3순위).
+
+    쿨다운 중에도 보유 포지션의 손절·익절·시간청산 매도는 monitor_positions 경로라 그대로 허용된다.
+    """
+    global btc_cooldown_until
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    remaining = btc_cooldown_remaining(now_ts)
+    if remaining > 0:
+        return remaining
+    try:
+        df15 = pyupbit.get_ohlcv("KRW-BTC", interval="minute15", count=3)
+    except Exception as e:
+        print(f"[BTC쿨다운] BTC 15분봉 조회 실패({type(e).__name__}: {e}) → 쿨다운 판단 보류")
+        return 0.0
+    pct = _btc_15m_change_pct(df15)
+    if pct is None:
+        return 0.0
+    if pct <= BTC_CRASH_COOLDOWN_PCT:
+        btc_cooldown_until = now_ts + BTC_COOLDOWN_SEC
+        print(f"[BTC쿨다운] BTC 15분봉 {pct:+.2f}% ≤ {BTC_CRASH_COOLDOWN_PCT:.1f}% 급락 확인 → "
+              f"{BTC_COOLDOWN_SEC // 60}분간 알트 신규 매수 차단(보유 손절·익절 매도는 정상)")
+        try:
+            save_state(today_str_now())
+        except StateSaveError:
+            raise
+        return float(BTC_COOLDOWN_SEC)
+    return 0.0
+
+
 def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
     """KRW-BTC 1시간봉 또는 15분봉이 급락 중이면 True 반환."""
     try:
@@ -2965,29 +3393,36 @@ def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
 
 
 def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
-    """하락장 보조 트랙: 15분봉 RSI 35 이하→상승 전환 + 직전 15분봉 고가 회복 + 거래량 동반 시만 50% 소액 진입."""
+    """하락장 보조 트랙(B): 확정봉 15분봉 RSI 35 이하→상승 전환 + 직전 확정봉 고가 회복 + 거래량 동반 시만 50% 소액 진입.
+
+    rsi_now는 호출부에서 확정봉(iloc[-2])까지로 계산한 RSI다. 진행 중인 봉(iloc[-1])은 보지 않는다(3순위 B안).
+    """
     if len(df_15m) < 27:
         return False
-    rsi_prev = calc_wilder_rsi(df_15m["close"].iloc[:-2], 14)
+    rsi_prev = calc_wilder_rsi(df_15m["close"].iloc[:-2], 14)   # 확정봉(-2) 바로 전 봉(-3)의 RSI
     if not (rsi_prev <= 35.0 and rsi_now > rsi_prev):
         return False
-    prev_high = float(df_15m["high"].iloc[-2])
-    cur_price = float(df_15m["close"].iloc[-1])
+    prev_high = float(df_15m["high"].iloc[-2])      # 확정봉 고가
+    cur_price = float(df_15m["close"].iloc[-2])     # 확정봉 종가(직전봉 고가 회복 확인)
     if prev_high <= 0 or cur_price < prev_high:
         return False
-    vol_avg = float(df_15m["volume"].iloc[-6:-1].mean())
-    cur_vol = float(df_15m["volume"].iloc[-1])
-    prev_vol = float(df_15m["volume"].iloc[-2])
+    vol_avg = float(df_15m["volume"].iloc[-7:-2].mean())   # 확정봉 이전 5봉 평균
+    cur_vol = float(df_15m["volume"].iloc[-2])              # 확정봉 거래량
+    prev_vol = float(df_15m["volume"].iloc[-3])
     return vol_avg <= 0 or max(cur_vol, prev_vol) >= vol_avg
 
 
 def is_uptrend_pullback_ready(df_15m, rsi_now: float) -> tuple[bool, float]:
-    """상승 주도 코인의 건강한 눌림 반등 확인: 2시간 고점 대비 -0.8%~-3.5% 눌림 + 직전 15분봉 대비 하락 멈춤 + RSI 62 이하."""
+    """상승 주도 코인(A)의 건강한 눌림 반등 확인(확정봉 기준).
+
+    직전 확정봉(iloc[-2]) 종가가 최근 2시간(확정봉 포함 8봉, iloc[-9:-1]) 고점 대비 -0.8%~-3.5% 눌림 +
+    그 전 봉보다 하락 멈춤 + RSI 62 이하. 진행 중인 봉(iloc[-1])은 계산에서 뺀다(3순위 B안).
+    """
     if len(df_15m) < 10 or rsi_now > RSI_PULLBACK_MAX:
         return False, 0.0
-    recent_high = float(df_15m["high"].iloc[-8:].max())
-    cur_price = float(df_15m["close"].iloc[-1])
-    prev_close = float(df_15m["close"].iloc[-2])
+    recent_high = float(df_15m["high"].iloc[-9:-1].max())
+    cur_price = float(df_15m["close"].iloc[-2])
+    prev_close = float(df_15m["close"].iloc[-3])
     if recent_high <= 0 or cur_price <= 0:
         return False, 0.0
     pullback_pct = ((cur_price - recent_high) / recent_high) * 100.0
@@ -3033,10 +3468,17 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         daily_buys < MAX_DAILY_BUYS
         and eff_stop_losses < MAX_DAILY_STOP_LOSSES
         and daily_realized_pnl_krw > MAX_DAILY_LOSS_KRW
-        and krw_cash >= BUDGET_PER_COIN
+        and krw_cash >= risk_entry_floor_krw()
     ):
         return 0
     if count_open_positions(managed_positions) >= MAX_HOLDINGS:
+        return 0
+    # 3순위: BTC 15분봉 -1.5% 이하 급락 후 20분 쿨다운이면 알트 신규 매수 전면 차단
+    cooldown_left = btc_cooldown_remaining()
+    if cooldown_left <= 0:
+        cooldown_left = check_btc_crash_cooldown()
+    if cooldown_left > 0:
+        print(f"[BTC쿨다운] 남은 {cooldown_left / 60.0:.1f}분 → 알트 신규 매수 차단(보유 손절·익절 매도는 정상)")
         return 0
 
     if tickers is None:
@@ -3045,7 +3487,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
     btc_threshold = US_OPEN_BTC_PANIC_1H_PCT if is_us_open_volatility_window() else BTC_PANIC_1H_PCT
     btc_panic, btc_pct = is_btc_panic(btc_threshold)
     spread_limit = MAX_SPREAD_PCT
-    adaptive_scale, adaptive_label = get_adaptive_scale()
+    adaptive_cache = {}
 
     bought = 0
     for ticker in tickers:
@@ -3062,7 +3504,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             continue
         if time.time() < float(stop_loss_cooldown.get(ticker, 0)):
             continue
-        if krw_cash < BUDGET_PER_COIN:
+        if krw_cash < risk_entry_floor_krw():
             break
         t0 = time.monotonic()
         df = pyupbit.get_ohlcv(ticker, interval="minute15", count=60)
@@ -3074,10 +3516,10 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             if quote_failure_should_stop(ticker, "OHLCV 없음"):
                 break
             continue
-        # 최근 15분봉 +3% 초과 급등 추격 금지
+        # 최근 15분봉 +3% 초과 급등 추격 금지 (확정봉 [-2] 기준 — 진행 중인 봉은 쓰지 않는다)
         try:
-            prev_open = float(df["open"].iloc[-1])
-            prev_close = float(df["close"].iloc[-1])
+            prev_open = float(df["open"].iloc[-2])
+            prev_close = float(df["close"].iloc[-2])
         except Exception:
             if quote_failure_should_stop(ticker, "OHLCV 파싱 실패"):
                 break
@@ -3094,7 +3536,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         spread = get_orderbook_spread_pct(ticker)
         if spread is None or spread > spread_limit:
             continue
-        rsi = calc_wilder_rsi(df["close"].iloc[:-1], 14)
+        rsi = calc_wilder_rsi(df["close"].iloc[:-1], 14)   # 확정봉(-2)까지로 계산(진행봉 제외)
         if not (is_finite_number(rsi) and 0.0 <= float(rsi) <= 100.0):
             if quote_failure_should_stop(ticker, "RSI 비정상"):
                 break
@@ -3104,26 +3546,44 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             continue
         pullback_ok, pullback_pct = (is_uptrend_pullback_ready(df, rsi) if uptrend_1h else (False, 0.0))
         if uptrend_1h and pullback_ok:
+            track = TRACK_A
             track_scale = 1.0
-            track_label = f"주도눌림 {pullback_pct:.2f}% · {adaptive_label}"
             reason_tag = f"주도눌림 {pullback_pct:.2f}%"
         elif is_downtrend_bounce_ready(df, rsi):
+            track = TRACK_B
             track_scale = 0.5
-            track_label = f"하락반등·50% RSI {rsi:.1f} · {adaptive_label}"
             reason_tag = f"하락반등 RSI {rsi:.1f}"
         else:
             continue
+        # 적응 비중은 트랙별로 따로(1순위): A의 2연패가 B의 진입 비중을 낙추지 않는다.
+        if track not in adaptive_cache:
+            adaptive_cache[track] = get_adaptive_scale(track)
+        adaptive_scale, adaptive_label = adaptive_cache[track]
+        track_label = f"{track}·{reason_tag} · {adaptive_label}"
         # 지시서 4-1: base/리스크 한도 중 작은 값에 (변동성·적응) 배수를 '한 번만' 적용해 이중 축소를 막는다.
         base_budget = BUDGET_PER_COIN * track_scale
         effective_budget = int(min(base_budget, risk_budget_cap()) * min(vol_scale, adaptive_scale))
+        # 2순위 동시위험 B안: 보유+미체결 매수가 2개 이상이면 이번 진입은 50% 할인(125,000 → 62,500원)
+        risk_snap = open_risk_snapshot(managed_positions)
+        discount_note = ""
+        if count_open_positions(managed_positions) >= CONCURRENT_POSITION_THRESHOLD:
+            discounted = int(effective_budget * CONCURRENT_POSITION_DISCOUNT)
+            discount_note = (f" · 동시보유 {count_open_positions(managed_positions)}개 → "
+                             f"50% 할인 {discounted:,}원")
+            effective_budget = discounted
         if effective_budget < MIN_ENTRY_BUDGET_KRW:
             print(f"[최소진입] {ticker} 예산 {effective_budget:,}원 < {MIN_ENTRY_BUDGET_KRW:,}원 "
                   f"(절반 익절 후 잔량 {MIN_HALF_TP_REMAINDER_KRW:,}원 보장 불가) → 스킵")
             continue
+        risk_add = position_risk_krw(effective_budget)
+        if risk_snap["risk_krw"] + risk_add > risk_snap["cap_krw"] + 1e-6:
+            print(f"[동시위험한도] 보유+미체결 예상손실 {risk_snap['risk_krw']:,.0f}원 + 신규 {risk_add:,.0f}원 > "
+                  f"계좌 {CONCURRENT_RISK_PCT:.3f}% 상한 {risk_snap['cap_krw']:,.0f}원 → 신규 매수 차단")
+            break
         order_budget = effective_budget
         if krw_cash < order_budget:
             continue
-        print(f"⚡ [{now_kst().strftime('%H:%M:%S')}] [{track_label}] {ticker} "
+        print(f"⚡ [{now_kst().strftime('%H:%M:%S')}] [{track_label}{discount_note}] {ticker} "
               f"(1h 20EMA{'↑' if uptrend_1h else '↓'}, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
         est_price = float(df["close"].iloc[-1])
         if not is_finite_price(est_price):
@@ -3137,7 +3597,9 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         st = trailing_state.setdefault(ticker, {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time()})
         st["tp1_pct"] = float(tp1_pct)
         st["entered_at"] = time.time()
-        print(f"[ZLMACD] {ticker} 진입 통과({zl_note}) · 1차 익절 {tp1_pct:.2f}%(ATR)")
+        st["track"] = track                 # A/B 트랙 기록(청산요약·성과 분리용)
+        st["entry_krw"] = float(order_budget)   # 동시위험 계산용 실제 진입 금액
+        print(f"[ZLMACD] {ticker} 진입 통과({zl_note}) · 1차 익절 {tp1_pct:.2f}%(ATR) · Track={track}")
         res = execute_buy(ticker, order_budget, reason=reason_tag, est_price=est_price,
                           before_qty=float((all_positions.get(ticker) or {}).get("qty", 0) or 0))
         if res["accepted"]:
@@ -3226,6 +3688,7 @@ def run_bot():
 def _run_bot_inner():
     global summary_sent_date, ignored_tickers, bot_managed_qty, trailing_state, daily_trades
     global daily_buys, daily_stop_losses, daily_realized_pnl_krw, dry_run_positions, dry_run_cash
+    global recent_outcomes_a, recent_outcomes_b, btc_cooldown_until
     today_str = today_kst_str()   # 지시서 1: KST 기준 날짜
     print(f"[상태파일] 모드={current_mode_tag()} 파일={state_file_path()}")
     try:
@@ -3267,6 +3730,15 @@ def _run_bot_inner():
                 recent_outcomes.append(1 if int(x) > 0 else -1)
             except Exception:
                 pass
+        # 트랙별 성과(1순위) 복원 — 한 트랙의 연패가 다른 트랙 비중에 번지지 않게 각자 유지한다
+        recent_outcomes_a = _restore_outcome_list(saved.get("recent_outcomes_a"))
+        recent_outcomes_b = _restore_outcome_list(saved.get("recent_outcomes_b"))
+        try:
+            btc_cooldown_until = float(saved.get("btc_cooldown_until") or 0.0)
+        except Exception:
+            btc_cooldown_until = 0.0
+        if btc_cooldown_active():
+            print(f"[BTC쿨다운] 재시작: 남은 {btc_cooldown_remaining() / 60.0:.1f}분 동안 알트 신규 매수 차단 유지")
         for k, v in dict(saved.get("stop_loss_cooldown", {})).items():
             try:
                 if float(v) > time.time():
@@ -3288,6 +3760,9 @@ def _run_bot_inner():
         trailing_state = {}
         pending_orders.clear()
         last_order_ts.clear()
+        recent_outcomes_a = []
+        recent_outcomes_b = []
+        btc_cooldown_until = 0.0
     if DRY_RUN:
         dry_run_positions = {
             k: {"qty": float(v.get("qty", 0)), "avg_price": float(v.get("avg_price", 0))}

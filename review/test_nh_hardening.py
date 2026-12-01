@@ -1783,6 +1783,48 @@ class NhSwingModeTest(unittest.TestCase):
         self.assertEqual(len(self.sold), 1, f"다음 날 본절 잠금이 작동하지 않음: {self.sold}")
         self.assertIn("트레일링", self.sold[0][3])
 
+    def test_swing_keep_exits_on_stop_loss(self):
+        """스윙 유지(keep_for_swing) 종목도 -2.5%면 장마감정리가 아니라 손절로 전량 매도된다."""
+        nh.is_eod_close_window = lambda: True
+        orig = nh.select_swing_overnight_codes
+        nh.select_swing_overnight_codes = lambda holdings: {"A": 1.0}
+        try:
+            self._quotes({"A": 9_740})      # -2.60%
+            nh.monitor_positions({"A": {"qty": 2, "avg_price": 10_000.0}})
+        finally:
+            nh.select_swing_overnight_codes = orig
+        self.assertEqual(len(self.sold), 1, f"스윙 유지 종목 손절이 나가지 않음: {self.sold}")
+        self.assertIn("손절", self.sold[0][3])
+        self.assertNotIn("장마감정리", self.sold[0][3])
+
+    def test_swing_keep_exits_on_breakeven_floor(self):
+        """스윙 유지 종목도 1차 익절 후 본절 바닥(+0.3%)을 이틀하면 트레일링으로 전량 매도된다."""
+        nh.is_eod_close_window = lambda: True
+        orig = nh.select_swing_overnight_codes
+        nh.select_swing_overnight_codes = lambda holdings: {"A": 1.0}
+        nh.trailing_state["A"] = {"half_sold": True, "trailing_active": True, "peak_pnl": 4.0,
+                                  "tp1_pct": 3.0, "trail_floor": 0.3}
+        try:
+            self._quotes({"A": 10_020})     # +0.20% < 본절 바닥 +0.3%
+            nh.monitor_positions({"A": {"qty": 1, "avg_price": 10_000.0}})
+        finally:
+            nh.select_swing_overnight_codes = orig
+        self.assertEqual(len(self.sold), 1, f"본절 바닥 이틀인데 매도 없음: {self.sold}")
+        self.assertIn("트레일링", self.sold[0][3])
+
+    def test_swing_keep_exits_on_final_take_profit(self):
+        """스윙 유지 종목도 +15% 최종 익절 목표에 닿으면 전량 매도된다."""
+        nh.is_eod_close_window = lambda: True
+        orig = nh.select_swing_overnight_codes
+        nh.select_swing_overnight_codes = lambda holdings: {"A": 1.0}
+        try:
+            self._quotes({"A": 11_600})     # +16.00%
+            nh.monitor_positions({"A": {"qty": 2, "avg_price": 10_000.0}})
+        finally:
+            nh.select_swing_overnight_codes = orig
+        self.assertEqual(len(self.sold), 1, f"스윙 유지 종목 최종 익절이 나가지 않음: {self.sold}")
+        self.assertIn("목표익절", self.sold[0][3])
+
     def test_swing_state_persisted_across_restart(self):
         nh.trailing_state["A"] = {"half_sold": True, "trailing_active": True, "peak_pnl": 3.2,
                                   "tp1_pct": 2.8, "trail_floor": 0.3}
@@ -1793,6 +1835,135 @@ class NhSwingModeTest(unittest.TestCase):
         self.assertTrue(saved["trailing_state"]["A"]["half_sold"])
         self.assertEqual(saved["bot_managed_qty"]["A"], 2)
 
+
+
+class NhBui324Test(unittest.TestCase):
+    """부이 #324: 보존 매수 대사 즉시 저장 / 매도 중복 차단 side 정규화 / 경고 스팸 방지."""
+
+    def setUp(self):
+        self.orig = {"STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
+                     "LOCK_FILE": nh.LOCK_FILE}
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_324_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.LOCK_FILE = os.path.join(self.tmpdir, "locks", "nh_bot.lock")
+        nh.DRY_RUN = True
+        nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.daily_trades.clear()
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+
+    def test_parked_buy_reconcile_persists_state(self):
+        """보존 매수 체결 반영·정리 직후 상태 파일에 즉시 저장(재시작 이중 반영 방지)."""
+        nh.parked_buy_orders["005930"] = {
+            "side": "buy", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+            "ts": time.time(), "order_no": "B9", "price_ref": 10_000.0, "avg_price": 0.0,
+            "before_qty": None, "reason": "t", "status": nh.ORDER_STATUS_ACCEPTED,
+            "intent_id": "SUB-BUY-9", "is_stop_loss": False, "stop_loss_counted": False,
+        }
+        nh.save_state("2026-12-01")
+        orig = nh.query_order_fill
+        nh.query_order_fill = lambda code, order_no, qty: {
+            "filled_qty": 5, "fill_price": 10_000.0, "remaining_qty": 0, "source": "테스트"}
+        try:
+            done = nh.reconcile_parked_buy_orders()
+        finally:
+            nh.query_order_fill = orig
+        self.assertEqual(done, 1)
+        with open(nh.STATE_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved.get("bot_managed_qty", {}).get("005930"), 5,
+                         "체결 반영이 상태 파일에 즉시 저장되지 않음(재시작 이중 반영 위험)")
+        self.assertNotIn("005930", saved.get("parked_buy_orders") or {}, "종료된 보존 추적이 상태에 남음")
+
+    def test_sell_duplicate_guard_side_normalized(self):
+        """매도 중복 차단은 side가 sell/ask일 때만. bid·빈 값은 매도로 오인하지 않는다."""
+        def seed(side):
+            nh.pending_orders.clear()
+            nh.parked_buy_orders.clear()
+            nh.pending_orders["005930"] = {
+                "side": side, "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+                "ts": time.time(), "order_no": "S9", "price_ref": 10_000.0, "avg_price": 0.0,
+                "before_qty": None, "reason": "x", "status": nh.ORDER_STATUS_ACCEPTED,
+                "intent_id": "SUB-OLD-9", "is_stop_loss": False, "stop_loss_counted": False,
+            }
+
+        seed("ask")
+        self.assertTrue(nh.is_sell_order_pending("005930"), "ask 매도 추적을 매도로 못 봄")
+        self.assertFalse(nh.guard_pending_overwrite("005930", "sell", "SUB-NEW"),
+                         "ask 매도 추적을 중복 매도로 못 막음")
+        seed("sell")
+        self.assertFalse(nh.guard_pending_overwrite("005930", "sell", "SUB-NEW"), "sell 매도 중복 차단 실패")
+        seed("bid")
+        self.assertTrue(nh.guard_pending_overwrite("005930", "sell", "SUB-NEW"),
+                        "bid(매수)를 매도로 오인해 손절을 막음")
+        self.assertEqual((nh.parked_buy_orders.get("005930") or {}).get("side"), "buy",
+                         "bid 매수 추적이 보존되지 않음")
+        seed("")
+        self.assertTrue(nh.guard_pending_overwrite("005930", "sell", "SUB-NEW"),
+                        "빈 side를 매도로 오인해 손절을 막음")
+
+    def test_parked_buy_warning_not_spammed(self):
+        """30분 경과 [수동대사필요] 경고는 매 순회가 아니라 10분에 1회만."""
+        nh.parked_buy_orders["005930"] = {
+            "side": "buy", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+            "ts": time.time() - nh.PENDING_STALE_SEC * 3, "order_no": "", "price_ref": 10_000.0,
+            "avg_price": 0.0, "before_qty": None, "reason": "t", "status": nh.ORDER_STATUS_ACCEPTED,
+            "intent_id": "SUB-BUY-W", "is_stop_loss": False, "stop_loss_counted": False,
+        }
+        orig = (nh.query_order_fill, nh.fetch_unfilled_rows)
+        nh.query_order_fill = lambda *a, **k: None
+        nh.fetch_unfilled_rows = lambda: None
+        import io
+        import contextlib
+        try:
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                nh.reconcile_parked_buy_orders()
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                nh.reconcile_parked_buy_orders()
+        finally:
+            nh.query_order_fill, nh.fetch_unfilled_rows = orig
+        self.assertEqual(buf1.getvalue().count("[수동대사필요]"), 1, buf1.getvalue()[-500:])
+        self.assertEqual(buf2.getvalue().count("[수동대사필요]"), 0,
+                         f"같은 경고가 순회마다 반복됨: {buf2.getvalue()[-500:]}")
+        self.assertIn("수동 대사 대기", buf2.getvalue())
+
+
+
+    def test_parked_uncertain_expires_after_2h(self):
+        """부이 #331: uncertain 보존 매수 추적이 2시간 넘고 계좌 미체결에도 없으면 슬롯 자동 반환."""
+        base = {"side": "buy", "qty": 5, "remaining_qty": 5, "filled_qty": 0,
+                "order_no": "", "price_ref": 10_000.0, "avg_price": 0.0, "before_qty": None,
+                "reason": "t", "status": nh.ORDER_STATUS_UNCERTAIN,
+                "intent_id": "SUB-BUY-U", "is_stop_loss": False, "stop_loss_counted": False}
+        nh.parked_buy_orders["005930"] = dict(base, ts=time.time() - 7300)
+        nh.parked_buy_orders["000660"] = dict(base, ts=time.time() - 60)
+        nh.save_state("2026-12-01")
+        orig = (nh.query_order_fill, nh.fetch_unfilled_rows)
+        nh.query_order_fill = lambda *a, **k: None
+        nh.fetch_unfilled_rows = lambda: []
+        import io
+        import contextlib
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                nh.reconcile_parked_buy_orders()
+        finally:
+            nh.query_order_fill, nh.fetch_unfilled_rows = orig
+        self.assertIn("[보존만료해제] 005930", buf.getvalue())
+        self.assertNotIn("005930", nh.parked_buy_orders, "만료된 보존 추적이 슬롯을 계속 점유")
+        self.assertIn("000660", nh.parked_buy_orders, "2시간 미만 추적을 해제함")
+        with open(nh.STATE_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertNotIn("005930", saved.get("parked_buy_orders") or {},
+                         "만료 해제가 상태 파일에 저장되지 않음")
 
 
 if __name__ == "__main__":
