@@ -756,11 +756,14 @@ def is_market_panic() -> tuple[bool, str]:
     return False, ""
 
 
-def scan_leading_stocks(limit: int = 30) -> list[dict]:
-    """네이버 금융 상승 상위(코스피+코스닥)에서 후보 스캔 (공개 시세 - DRY_RUN에서도 허용)"""
+def scan_leading_stocks(limit: int = 50) -> list[dict]:
+    """네이버 금융 거래대금 상위 + 상승 상위(코스피+코스닥)에서 후보 스캔 (공개 시세 - DRY_RUN에서도 허용)"""
     candidates = []
+    seen_codes = set()
     headers = {"User-Agent": "Mozilla/5.0"}
     urls = [
+        f"https://m.stock.naver.com/api/stocks/quantTop/KOSPI?page=1&pageSize={limit}",
+        f"https://m.stock.naver.com/api/stocks/quantTop/KOSDAQ?page=1&pageSize={limit}",
         f"https://m.stock.naver.com/api/stocks/up/KOSPI?page=1&pageSize={limit}",
         f"https://m.stock.naver.com/api/stocks/up/KOSDAQ?page=1&pageSize={limit}",
     ]
@@ -771,7 +774,7 @@ def scan_leading_stocks(limit: int = 30) -> list[dict]:
             for s in data.get("stocks", []):
                 code = str(s.get("itemCode") or "").strip()
                 name = str(s.get("stockName") or "").strip()
-                if not code or not code.isdigit() or len(code) != 6:
+                if not code or not code.isdigit() or len(code) != 6 or code in seen_codes:
                     continue
                 # ETN·스팩·인버스·선물·채권만 제외 (5천원 이상 중소형주 및 레버리지 ETF 허용)
                 if any(kw in name.upper() for kw in ("ETN", "인버스", "스팩", "선물", "채권")):
@@ -785,6 +788,7 @@ def scan_leading_stocks(limit: int = 30) -> list[dict]:
                     continue
                 if not (MIN_CHANGE_PCT <= chg <= MAX_CHANGE_PCT):
                     continue
+                seen_codes.add(code)
                 candidates.append({"code": code, "name": name, "price": price, "chg": chg, "tval": tval})
         except Exception:
             continue
@@ -1200,7 +1204,7 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
         if panic:
             print(f"[급락방어] 지수 급락({panic_msg} <= {MARKET_PANIC_PCT}%) → 신규 매수 중단")
             return 0
-        candidates = scan_leading_stocks(limit=25)
+        candidates = scan_leading_stocks(limit=50)
 
     bought = 0
     for c in candidates:
