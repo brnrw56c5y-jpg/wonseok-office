@@ -11,7 +11,7 @@
   "queue": {
     "kind": "mate",
     "left": 20.2,
-    "top": 31.2,
+    "top": 30.4,
     "label": "큐",
     "tag": "코드검증",
     "ava": "🧩",
@@ -20,7 +20,7 @@
   "kiring": {
     "kind": "mate",
     "left": 50.5,
-    "top": 23.8,
+    "top": 25.0,
     "label": "키링",
     "tag": "문서",
     "ava": "🔑",
