@@ -1377,6 +1377,19 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
     if (has_active_pending_order(ticker, side="sell") if stop_loss_flag else is_order_pending(ticker)):
         print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
+    if stop_loss_flag and has_active_pending_order(ticker, side="buy"):
+        buy_info = pending_orders.get(ticker) or {}
+        buy_uuid = str(buy_info.get("order_no") or "").strip()
+        if buy_uuid and not DRY_RUN:
+            try:
+                u = get_upbit()
+                if u is not None:
+                    u.cancel_order(buy_uuid)
+                    print(f"[손절우선] {ticker} 기존 매수 미체결({buy_uuid}) 취소 요청 후 손절 진행")
+            except Exception as ce:
+                print(f"[손절우선] {ticker} 매수 미체결 취소 실패({ce}) → 손절 계속 진행")
+        elif buy_info:
+            print(f"[손절우선] {ticker} 기존 매수 미체결 잠금 정리 후 손절 진행")
     now_str = datetime.now().strftime("%H:%M:%S")
 
     if DRY_RUN:
@@ -1556,11 +1569,13 @@ def is_us_open_volatility_window(now_kst: datetime | None = None) -> bool:
 def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
     """KRW-BTC 1시간봉 또는 15분봉이 급락 중이면 True 반환."""
     try:
+        has_valid_btc_data = False
         df = pyupbit.get_ohlcv("KRW-BTC", interval="minute60", count=2)
         if df is not None and len(df) >= 1:
             o = float(df["open"].iloc[-1])
             c = float(df["close"].iloc[-1])
             if o > 0:
+                has_valid_btc_data = True
                 pct_1h = ((c - o) / o) * 100.0
                 if pct_1h <= threshold_pct:
                     return True, pct_1h
@@ -1569,9 +1584,13 @@ def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
             o15 = float(df15["open"].iloc[-1])
             c15 = float(df15["close"].iloc[-1])
             if o15 > 0:
+                has_valid_btc_data = True
                 pct_15m = ((c15 - o15) / o15) * 100.0
                 if pct_15m <= BTC_PANIC_15M_PCT:
                     return True, pct_15m
+        if not has_valid_btc_data:
+            print("[BTC방어] BTC 시세 데이터 없음 → fail-closed 신규 매수 보류")
+            return True, 0.0
         return False, 0.0
     except Exception:
         return True, 0.0
