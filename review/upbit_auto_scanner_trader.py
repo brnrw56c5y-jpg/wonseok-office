@@ -1587,14 +1587,15 @@ def monitor_positions(managed_positions: dict):
             continue
 
         if not st["half_sold"] and (time.time() - float(st["entered_at"])) >= TIME_EXIT_SEC:
-            if st["peak_pnl"] < TIME_EXIT_MIN_PEAK_PCT and pnl < 0.5:
+            if pnl < 0.5:
                 print(f"⏱️ {ticker} 시간청산 (60분 경과, 고점 {st['peak_pnl']:+.2f}% / 현재 {pnl:+.2f}%) -> 자금 회전 매도")
                 _sell(qty, f"시간청산 {pnl:+.2f}%")
                 continue
 
         drop_limit = TRAILING_DROP_WIDE_PCT if st["peak_pnl"] >= 6.0 else TRAILING_DROP_PCT
-        if st["half_sold"] and (st["peak_pnl"] - pnl) >= drop_limit:
-            print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, 기준 -{drop_limit}%) -> 잔여 전량 매도")
+        trail_floor = max(st["peak_pnl"] - drop_limit, 4.5 if st["peak_pnl"] >= 6.0 else -999.0)
+        if st["half_sold"] and pnl <= trail_floor:
+            print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, 하한 {trail_floor:+.2f}%) -> 잔여 전량 매도")
             _sell(qty, f"트레일링 {pnl:+.2f}%")
 
 
@@ -1664,7 +1665,7 @@ def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
 
 
 def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
-    """하락장 보조 트랙: 15분봉 RSI 35 이하→상승 전환 + 직전 15분봉 고가 회복(양봉 반등) 시만 50% 소액 진입."""
+    """하락장 보조 트랙: 15분봉 RSI 35 이하→상승 전환 + 직전 15분봉 고가 회복 + 거래량 동반 시만 50% 소액 진입."""
     if len(df_15m) < 27:
         return False
     rsi_prev = calc_wilder_rsi(df_15m["close"].iloc[:-2], 14)
@@ -1672,7 +1673,12 @@ def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
         return False
     prev_high = float(df_15m["high"].iloc[-2])
     cur_price = float(df_15m["close"].iloc[-1])
-    return prev_high > 0 and cur_price >= prev_high
+    if prev_high <= 0 or cur_price < prev_high:
+        return False
+    vol_avg = float(df_15m["volume"].iloc[-6:-1].mean())
+    cur_vol = float(df_15m["volume"].iloc[-1])
+    prev_vol = float(df_15m["volume"].iloc[-2])
+    return vol_avg <= 0 or max(cur_vol, prev_vol) >= vol_avg
 
 
 def is_uptrend_pullback_ready(df_15m, rsi_now: float) -> tuple[bool, float]:
