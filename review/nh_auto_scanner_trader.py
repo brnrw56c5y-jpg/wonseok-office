@@ -117,6 +117,7 @@ daily_stop_losses = 0
 daily_stop_loss_codes = set()
 daily_realized_pnl_krw = 0.0
 summary_sent_today = False
+recent_outcomes = []  # 최근 매매 결과 (+1: 익절, -1: 손절, 최대 10건) -> 자동 적응용
 ignored_codes = set()    # 기존 장기 보유 종목 보호 목록
 
 NAVER_EMAIL = os.getenv("NAVER_EMAIL", "")
@@ -159,6 +160,7 @@ def save_state(last_day_str: str):
         "daily_stop_loss_codes": sorted(daily_stop_loss_codes),
         "daily_realized_pnl_krw": daily_realized_pnl_krw,
         "summary_sent_today": summary_sent_today,
+        "recent_outcomes": recent_outcomes[-10:],
         "ignored_codes": sorted(ignored_codes),
         "bot_managed_qty": bot_managed_qty,
         "trailing_state": trailing_state,
@@ -469,6 +471,38 @@ def balance_based_fill(code: str, side: str, before_qty):
     return None
 
 
+def record_learning_outcome(code: str, outcome: int, reason: str = "") -> None:
+    """최근 매매 승패(+1/-1)를 누적하고 학습 로그(logs/nh_learning_log.jsonl)에 기록한다."""
+    recent_outcomes.append(1 if outcome > 0 else -1)
+    if len(recent_outcomes) > 10:
+        del recent_outcomes[:-10]
+    try:
+        log_dir = BASE_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "code": code,
+            "outcome": 1 if outcome > 0 else -1,
+            "reason": reason,
+            "recent_outcomes": recent_outcomes[-10:],
+        }
+        with open(log_dir / "nh_learning_log.jsonl", "a", encoding="utf-8") as lf:
+            lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def get_adaptive_scale() -> tuple[float, str]:
+    """최근 성적 기반 자동 적응 비중(2연패 또는 최근 5건 승률 40% 미만 시 50% 방어)."""
+    if len(recent_outcomes) >= 2 and recent_outcomes[-1] == -1 and recent_outcomes[-2] == -1:
+        return 0.5, "방어50%(2연속손절)"
+    if len(recent_outcomes) >= 5:
+        win_rate = sum(1 for x in recent_outcomes[-5:] if x > 0) / 5.0
+        if win_rate < 0.40:
+            return 0.5, f"방어50%(승률{win_rate*100:.0f}%)"
+    return 1.0, "정상100%"
+
+
 def record_fill(code: str, side: str, filled_qty, fill_price, avg_price: float = 0.0, source: str = "") -> int:
     """'실제 체결'된 수량만 보유 수량·실현손익에 반영한다. 체결 0주면 아무것도 바꾸지 않는다."""
     global daily_realized_pnl_krw, dry_run_cash
@@ -630,6 +664,7 @@ def confirm_pending_order(code: str, before_qty=None, out: dict = None) -> dict:
         daily_stop_losses += 1
         daily_stop_loss_codes.add(code)
         info["stop_loss_counted"] = True
+        record_learning_outcome(code, -1, str(info.get("reason", "손절")))
         print(f"[손절카운트] {code} 손절 체결 확인 → 오늘 손절 {daily_stop_losses}회")
     info["filled_qty"] = already + applied
     remain = q.get("remaining_qty")
@@ -1156,6 +1191,7 @@ def monitor_positions(managed_holdings: dict):
                 res = _sell(sell_qty, f"1차익절 {pnl:+.2f}%")
                 if res["filled_qty"] > 0:
                     st["half_sold"] = True
+                    record_learning_outcome(code, 1, "1차익절확정")
                     st["trailing_active"] = True
             else:
                 print(f"🎯 {code} +4.5% 도달 (1주 보유라 절반매도 생략, 트레일링 추적 시작)")
@@ -1256,6 +1292,9 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             budget = min(MAX_BUDGET_PER_STOCK, max(0, available_cash - MIN_CASH_RESERVE_KRW))
             tag_desc = f"고점대비 {from_high_pct:.2f}% 눌림"
             reason_tag = f"눌림 {from_high_pct:.2f}%"
+        adaptive_scale, adaptive_label = get_adaptive_scale()
+        budget = int(budget * adaptive_scale)
+        tag_desc = f"{tag_desc} · {adaptive_label}"
         qty = int(budget // cur)
         if qty < 1:
             continue
@@ -1297,6 +1336,12 @@ def run_bot():
         daily_realized_pnl_krw = float(saved.get("daily_realized_pnl_krw", saved.get("daily_realized_loss_krw", 0.0)))
         summary_sent_today = bool(saved.get("summary_sent_today", False))
         daily_trades = list(saved.get("daily_trades", []))
+        recent_outcomes.clear()
+        for x in list(saved.get("recent_outcomes", []))[-10:]:
+            try:
+                recent_outcomes.append(1 if int(x) > 0 else -1)
+            except Exception:
+                pass
     else:
         daily_buys = 0
         daily_stop_losses = 0
