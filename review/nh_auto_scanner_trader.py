@@ -902,7 +902,8 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
         return out
     if qty <= 0:
         return out
-    if is_order_pending(code):
+    is_urgent_sell = (side == "sell") and ("손절" in reason or "장마감" in reason)
+    if (is_sell_order_pending(code) if is_urgent_sell else is_order_pending(code)):
         print(f"[중복방지] {code} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
 
