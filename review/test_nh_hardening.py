@@ -3034,6 +3034,64 @@ class NhReferencePatchTest(unittest.TestCase):
         out, exc = self._quiet_exc(nh.get_holdings_and_cash)
         self.assertIsInstance(exc, RuntimeError, f"종목코드 없는 보유 행을 통과시킴(출력: {out[-300:]})")
 
+    def test_balance_empty_code_row_qty_must_be_valid_zero(self):
+        """종목코드가 빈 행은 '수량 필드가 실제로 존재하고 유효한 0'일 때만 건너뛴다(셋톡 키링 #375)."""
+        nh.DRY_RUN = False
+        nh.status_of = lambda res: (res.get("rsp_cd"), res.get("rsp_msg"))
+
+        def _stub(rows):
+            res = {"Output_0": {"orr_pbl_amt2": 100_000}, "Output_1": rows,
+                   "rsp_cd": "00166", "rsp_msg": "조회가 완료되었습니다."}
+            nh.call = (lambda endpoint, params, *a, **k:
+                       (res, self._Meta(None, "N", False)) if k.get("want_meta") else res)
+
+        live_row = {"iem_cd": "005930", "rsdl_qty": "3", "itg_bnc_qty": "3", "phs_pr": "10,000"}
+
+        # ① VM 실응답과 같은 정상 0수량 빈 코드 행(rsdl_qty=itg_bnc_qty=0)은 계속 건너뛴다
+        for zero in ("0", 0, 0.0, "0.0", "0.00", " 0 "):
+            _stub([live_row, {"iem_nm": "", "iem_cd": "", "rsdl_qty": zero, "itg_bnc_qty": zero,
+                              "phs_pr": 0, "ny_stl_qty": -22.0}])
+            holdings, cash = nh.get_holdings_and_cash()
+            self.assertEqual(sorted(holdings), ["005930"], f"정상 0수량 빈 코드 행({zero!r})을 거부함: {holdings}")
+            self.assertEqual(holdings["005930"]["qty"], 3)
+            self.assertEqual(cash, 100_000)
+
+        # ② 수량 필드가 비었거나 아예 없으면 0수량으로 단정할 수 없어 보류
+        for extra, label in (
+            ({"rsdl_qty": "", "itg_bnc_qty": None}, "수량 필드 비움"),
+            ({"iem_cd": ""}, "수량 필드 없음"),
+        ):
+            row = {"iem_nm": "", "iem_cd": ""}
+            row.update(extra)
+            _stub([live_row, row])
+            out, exc = self._quiet_exc(nh.get_holdings_and_cash)
+            self.assertIsInstance(exc, RuntimeError, f"빈 코드 행 {label}을 통과시킴(출력: {out[-300:]})")
+
+        # ③ 수량 필드가 비숫자·NaN·Inf·음수면 파싱 실패(None·음수)로 보아 보류한다
+        bad_qty_cases = [
+            ({"rsdl_qty": "abc"}, "비숫자"),
+            ({"rsdl_qty": "nan"}, "NaN"),
+            ({"rsdl_qty": "NaN"}, "NaN 대문자"),
+            ({"rsdl_qty": "inf"}, "Inf"),
+            ({"rsdl_qty": "-inf"}, "-Inf"),
+            ({"rsdl_qty": -1}, "음수"),
+            ({"rsdl_qty": "-0.5"}, "음수 문자열"),
+            ({"rsdl_qty": True}, "bool"),
+            ({"rsdl_qty": "0", "itg_bnc_qty": "nan"}, "다른 수량 필드 NaN"),
+            ({"rsdl_qty": "0", "itg_bnc_qty": "-2"}, "다른 수량 필드 음수"),
+        ]
+        for extra, label in bad_qty_cases:
+            row = {"iem_nm": "", "iem_cd": "", "phs_pr": 0}
+            row.update(extra)
+            _stub([live_row, row])
+            out, exc = self._quiet_exc(nh.get_holdings_and_cash)
+            self.assertIsInstance(exc, RuntimeError, f"빈 코드 행 {label} 수량을 통과시킴(출력: {out[-300:]})")
+
+        # ④ 식별된 종목 행의 수량 파싱 실패도 종전대로 보류(같은 경계가 두 경로에서 일관되게 적용되는지 확인)
+        _stub([{"iem_cd": "005930", "rsdl_qty": "nan", "phs_pr": 10_000}])
+        out, exc = self._quiet_exc(nh.get_holdings_and_cash)
+        self.assertIsInstance(exc, RuntimeError, f"종목코드 있는 NaN 수량 행을 통과시킴(출력: {out[-300:]})")
+
     def _quiet_exc(self, fn, *a, **k):
         """출력을 모으며 호출하고 (output, 예외 혹은 None)을 돌린다."""
         import io

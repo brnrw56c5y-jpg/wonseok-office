@@ -2834,10 +2834,22 @@ def get_holdings_and_cash() -> tuple[dict, int]:
         code = str(item.get("iem_cd") or item.get("pdno") or "").strip()
         if not code:
             # VM 실응답(2026-12-02)에는 종목명·코드가 빈 0수량 대응 행이 정상적으로 섞여 온다.
-            #  수량이 0인 그런 행은 건너뛰고, 수량이 살아 있는데 종목을 식별할 수 없는 행만 보류한다.
-            for f in NH_QTY_FIELDS:
+            #  수량 필드가 '실제로 존재하고 유효한 0'인 그런 행만 건너뛴다.
+            #  수량 필드가 비숫자·NaN·Inf·음수(_parse_nh_number → None·음수)이거나 값이 살아 있으면
+            #  0수량으로 단정할 수 없어(숨은 보유를 놓칠 수 있어) 종목을 식별할 수 없는 행으로 보고 보류한다(셋톡 키링 #375).
+            present_qty_fields = [f for f in NH_QTY_FIELDS
+                                  if f in item and item.get(f) is not None and str(item.get(f)).strip() != ""]
+            if not present_qty_fields:
+                print(f"[잔고불완전] 종목코드가 비어 있는 행에 수량 필드({', '.join(NH_QTY_FIELDS)})가 하나도 없음 "
+                      f"→ 0수량을 확인할 수 없어 이번 순회 보류")
+                raise RuntimeError("잔고 행 종목코드 누락·수량 필드 없음")
+            for f in present_qty_fields:
                 v = _parse_nh_number(item.get(f))
-                if v and v > 0:
+                if v is None or v < 0:
+                    print(f"[잔고불완전] 종목코드가 비어 있는 행의 보유수량 {f}={item.get(f)!r} "
+                          f"→ 유한한 0 이상 수치가 아님 → 이번 순회 보류")
+                    raise RuntimeError(f"잔고 행 종목코드 누락·수량 비정상({f}={item.get(f)!r})")
+                if v > 0:
                     print(f"[잔고불완전] 종목코드가 비어 있는 행에 보유수량({f}={item.get(f)!r})이 있음 "
                           f"→ 종목을 식별할 수 없어 이번 순회 보류")
                     raise RuntimeError(f"잔고 행 종목코드 누락(수량 {f}={item.get(f)!r})")
