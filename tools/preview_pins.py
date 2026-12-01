@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """오피스 배경(office_bg_5ai.png) 위에 핀 9개를 실제 크기로 합성해 겹침을 눈으로 확인한다.
 
-실제 페이지의 .map 은 1195x1316(세로 110.1%) 비율이고, 핀 글자 크기는 화면 폭에
+실제 페이지의 .map 은 1402x1122(가로 80.0%) 비율이고, 핀 글자 크기는 화면 폭에
 따라 달라진다(모바일 10px / 데스크톱 13px). 그래서 SVG 가 아니라 배경 PNG 위에
 실제 비율로 그린 뒤, 라벨 박스가 서로 겹치는지 계산한다.
 
@@ -25,7 +25,7 @@ FONT_R = os.path.join(FONT_DIR, "NanumGothic-Regular.ttf")
 EMOJI = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
 OUT_DIR = os.path.join(ROOT, "..", "tmp", "svgtest")
 
-ASPECT = 1316 / 1195  # .map::after padding-top:110.1%
+ASPECT = 1122 / 1402  # .map::after padding-top:80.0%
 
 
 def load_pins():
