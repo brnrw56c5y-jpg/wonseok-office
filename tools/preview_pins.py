@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""오피스 배경(office_bg_5ai.png) 위에 핀 9개를 실제 크기로 합성해 겹침을 눈으로 확인한다.
+"""오피스 배경(office_bg_studio.png) 위에 핀 9개를 실제 크기로 합성해 겹침을 눈으로 확인한다.
 
 실제 페이지의 .map 은 1402x1122(가로 80.0%) 비율이고, 핀 글자 크기는 화면 폭에
 따라 달라진다(모바일 10px / 데스크톱 13px). 그래서 SVG 가 아니라 배경 PNG 위에
@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, ".."))
-BG = os.path.join(ROOT, "assets", "office_bg_5ai.png")
+BG = os.path.join(ROOT, "assets", "office_bg_studio.png")
 PINS = os.path.join(HERE, "pin_positions.json")
 FONT_DIR = os.path.join(ROOT, "..", "fonts")
 FONT_B = os.path.join(FONT_DIR, "NanumGothic-Bold.ttf")

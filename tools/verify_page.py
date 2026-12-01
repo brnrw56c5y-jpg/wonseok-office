@@ -28,7 +28,7 @@ from lxml import html as LH
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, ".."))
 PATH = os.path.join(ROOT, "index.html")
-BG_REL = "assets/office_bg_5ai.png"
+BG_REL = "assets/office_bg_studio.png"
 
 MATE_KEYS = {"hq", "queue", "kiring", "gemini", "bui"}
 ROOM_KEYS = {"gayang", "kmong", "trading", "lounge"}

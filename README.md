@@ -11,7 +11,7 @@
 wonseok-office/
 ├─ index.html                 ← 이 파일 하나로 완결 (열어서 사용)
 ├─ assets/
-│  ├─ office_bg_5ai.png       ← 지금 화면에 쓰는 3D 스튜디오 오피스 그림 (1402×1122)
+│  ├─ office_bg_studio.png       ← 지금 화면에 쓰는 3D 스튜디오 오피스 그림 (1402×1122)
 │  └─ office_bg.png           ← 이전 3D 오피스 그림 (백업, 지금은 안 씀)
 ├─ tools/                     ← 다시 만들 때 쓰는 스크립트
 │  ├─ index.template.html     · 화면 템플릿(HTML/CSS/JS 원본)
@@ -36,7 +36,7 @@ wonseok-office/
 
 ## 오피스 그림을 바꾸고 싶을 때
 
-`assets/office_bg_5ai.png` 파일을 바꾸면 페이지가 그 그림을 씁니다(다른 파일명을 쓰면
+`assets/office_bg_studio.png` 파일을 바꾸면 페이지가 그 그림을 씁니다(다른 파일명을 쓰면
 `tools/build_page.py`의 `BG_REL`을 고칩니다). 좌표가 그림 기준 %라서, 새 그림의 캐릭터·가구
 위치가 많이 다르면 아래 한 파일만 조정하면 됩니다.
 

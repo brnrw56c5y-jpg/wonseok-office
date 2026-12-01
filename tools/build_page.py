@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""index.html 빌드: 템플릿 + 3D 클레이 오피스 그림 + 핀 9개 좌표를 합쳐 단일 파일로 만든다.
+"""index.html 빌드: 템플릿 + 3D 와이드 스튜디오 오피스 그림 + 핀 9개 좌표를 합쳐 단일 파일로 만든다.
 
-- 배경: assets/office_bg_5ai.png (1402×1122, 3D 와이드 스튜디오 오피스)
+- 배경: assets/office_bg_studio.png (1402×1122, 3D 와이드 스튜디오 오피스)
 - 핀  : tools/pin_positions.json — AI 비서실 자리 5개(mate) + 업무 공간 4개(room)
 - 캐릭터 SVG·애니메이션·회의실 모이기·모션 토글은 넣지 않는다(정적 화면).
 
@@ -18,7 +18,7 @@ TEMPLATE = os.path.join(HERE, "index.template.html")
 PINS = os.path.join(HERE, "pin_positions.json")
 OUT = os.path.join(ROOT, "index.html")
 
-BG_REL = "assets/office_bg_5ai.png"
+BG_REL = "assets/office_bg_studio.png"
 BG_W, BG_H = 1402, 1122
 
 DEFAULT_DETAIL = """<div class="detail-head">
