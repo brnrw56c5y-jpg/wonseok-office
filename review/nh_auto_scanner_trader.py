@@ -56,6 +56,10 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
   23) Zero Lag MACD(12/26/12) + 확정봉([-2]) 모멘텀 필터: zerolag_ema(2·EMA−EMA(EMA)) 기반 MACD를
      직전 확정 일봉(hist[-2] vs hist[-3], macd[-2])으로 판정해 떨어지는 칼날 진입을 줄인다.
      데이터 부족은 기존 로직으로 안전 폴백, 일봉 조회 실패는 진입 보류(fail-closed).
+- 단타+스윙 겸용(2026-12-01):
+  24) 15:14~15:18 장 마감 정리에서 수익 중(pnl >= 0%) 종목은 오버나잇 스윙으로 유지하고,
+     손실 종목(pnl < 0%)만 정리 매도한다. 스윙 보유 상태(trailing_state·bot_managed_qty·peak_pnl)는
+     KST 00:00 일일 리셋에서 절대 초기화하지 않는다(다음 날 손절·본절 잠금·트레일링 그대로 적용).
 - 일일정산(2026-12-01 지시):
   25) 이메일 발송을 중지하고 logs/daily_summary_nh_YYYY-MM-DD.md 파일로 정산 내역을 남긴다(UTF-8 명시).
      (발송 코드는 EMAIL_SENDING_ENABLED=True일 때만 동작하도록 보존)
@@ -103,6 +107,7 @@ NH_SEED_KRW = int(os.getenv("NH_SEED_KRW", "1200000") or 1_200_000)   # 실계�
 RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.8") or 0.8)  # 거래당 허용 손실(% of 시드)
 MIN_SHARES_PER_TRADE = 2          # 산출 예산으로 2주 미만이면 절반 익절이 불가해 스킵
 MAX_HOLDINGS = 5                 # 동시 최대 보유 종목 수 — '수동 장기 보유주(ignored_codes) 제외 순수 봇 단타 관리 종목' 기준
+MAX_SWING_OVERNIGHT = 2          # 장 마감(15:14~15:18)에 오버나잇 스윙으로 유지하는 최대 종목 수(나머지는 정리)
 MAX_DAILY_BUYS = 10              # 하루 최대 신규 매수 횟수 (익절 후 회전 포함, 손절2회/-5만원 시 중단)
 MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 매수 자동 중단
 # 일일 손실 한도 검토(2026-12-01 지시서 3-3): -50,000원은 종목당 35만원·손절 -2.5%(약 8,750원) 기준
@@ -1630,7 +1635,7 @@ def send_daily_summary(holdings: dict):
     lines.append("")
     lines.append("## 4. 오늘 집계")
     lines.append(f"- 매수 {daily_buys}회 / 손절 {daily_stop_losses}회 / 실현 순손익 {daily_realized_pnl_krw:+,.0f}원")
-    lines.append(f"- 1차 익절은 ATR 기반 동적 기준 · 1차 익절 후 본절 잠금 +{BEP_LOCK_PCT}%")
+    lines.append(f"- 오버나잇 스윙 유지 최대 {MAX_SWING_OVERNIGHT}종목(수익 중 상위) · 1차 익절은 ATR 기반 동적 기준")
 
     # UnicodeEncodeError 방지: 파일은 항상 UTF-8로 명시 기록
     body = "\n".join(lines)
@@ -2214,9 +2219,52 @@ def _tp1_pct_of(st: dict) -> float:
     return max(float(TP1_MIN_PCT), min(float(TP1_MAX_PCT), val))
 
 
+def select_swing_overnight_codes(managed_holdings: dict, max_swing: int = None) -> dict:
+    """장 마감(15:14~15:18)에 오버나잇 스윙으로 남길 종목을 고른다(단타+스윙 겸용).
+
+    - 수익 중(pnl >= 0%) 종목만 후보로 두고 **수익률 내림차순**으로 최대 MAX_SWING_OVERNIGHT(2)종목 유지
+    - 나머지(손실 종목 + 수익이어도 상위 2개에 못 든 종목)는 정리 매도해 다음 날 단타 자리(최소 3칸)를 비운다
+    - 시세를 확인할 수 없는 종목은 후보에서 제외한다(모르는 채로 고르지 않음)
+
+    반환: {code: pnl} — 오버나잇으로 유지할 종목
+    """
+    limit = MAX_SWING_OVERNIGHT if max_swing is None else int(max_swing)
+    limit = max(0, limit)
+    scored = []
+    for code, pos in (managed_holdings or {}).items():
+        try:
+            avg = float(pos.get("avg_price") or 0)
+        except Exception:
+            avg = 0.0
+        if not is_valid_price(avg):
+            print(f"[스윙선별] {code} 평단가 비정상({pos.get('avg_price')!r}) → 오버나잇 후보 제외")
+            continue
+        try:
+            cur, _ = get_nh_quote(code)
+        except Exception as e:
+            print(f"[스윙선별] {code} 시세 조회 실패({type(e).__name__}: {e}) → 오버나잇 후보 제외")
+            continue
+        if not is_valid_price(cur):
+            print(f"[스윙선별] {code} 현재가 비정상({cur!r}) → 오버나잇 후보 제외")
+            continue
+        pnl = ((cur - avg) / avg) * 100.0
+        if not is_finite_number(pnl):
+            continue
+        if pnl >= 0.0:
+            scored.append((pnl, code))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    keep = {code: pnl for pnl, code in scored[:limit]}
+    total = len(managed_holdings or {})
+    print(f"[스윙선별] 수익 중 후보 {len(scored)}종목 → 수익률 상위 {len(keep)}종목만 오버나잇 유지"
+          f"(최대 {limit}종목), 나머지 {max(0, total - len(keep))}종목은 장 마감 정리 → 다음 날 단타 자리 확보")
+    return keep
+
+
 def monitor_positions(managed_holdings: dict):
     """봇이 실제로 산 수량만 분할 익절 / 트레일링 스탑 / 손절 감시"""
     global daily_stop_losses
+    eod_window = is_eod_close_window()
+    swing_keep = select_swing_overnight_codes(managed_holdings) if eod_window else {}
     for code, pos in list(managed_holdings.items()):
         if is_sell_order_pending(code):
             continue
@@ -2260,10 +2308,17 @@ def monitor_positions(managed_holdings: dict):
             return place_order("sell", code, sell_qty, price=0, reason=why,
                                ref_price=cur, avg_price=avg, before_qty=pos["qty"])
 
-        # 장 마감 전(15:14~15:18) 당일 단타 전량 정리 (오버나이트 갭 리스크 차단)
-        if is_eod_close_window():
-            print(f"🔔 {code} 장 마감 전 당일 단타 전량 정리 ({pnl:+.2f}%) -> {qty}주 전량 매도")
-            _sell(qty, f"장마감전량정리 {pnl:+.2f}%")
+        # 장 마감 전(15:14~15:18) 당일 단타 정리 — 단타+스윙 겸용(2026-12-01)
+        #  수익 중 상위 최대 2종목은 오버나잇 스윙으로 유지하고, 나머지(손실·하위 수익)는 정리해
+        #  다음 날 단타 자리(최소 3칸)를 비운다.
+        if eod_window:
+            if code in swing_keep:
+                print(f"[스윙유지] {code} {pnl:+.2f}% >= 0% → 오버나잇 보유"
+                      f"(수익 상위 최대 {MAX_SWING_OVERNIGHT}종목 · 다음 날 손절 {STOP_LOSS_PCT}%·"
+                      f"본절잠금 +{BEP_LOCK_PCT}%·트레일링 그대로 적용)")
+                continue
+            print(f"🔔 [장마감정리] {code} {pnl:+.2f}% → 장 마감 전 정리 매도(다음 날 단타 자리 확보)")
+            _sell(qty, f"장마감정리 {pnl:+.2f}%")
             continue
 
         # 손절
@@ -2707,6 +2762,26 @@ def run_bot():
         release_single_instance_lock()
 
 
+def reset_daily_counters_for_new_day() -> None:
+    """날짜(KST)가 바뀔 때 '일일 집계'만 초기화한다(단타+스윙 겸용).
+
+    스윙 보유 상태(trailing_state: half_sold·peak_pnl·trail_floor·tp1_pct·trailing_stop_price)와
+    bot_managed_qty는 절대 초기화하지 않는다 — 오버나잇 스윙 종목에 다음 날에도
+    손절(-2.5%)·본절 잠금(+0.3%)·트레일링이 그대로 적용돼야 한다.
+    """
+    global daily_buys, daily_stop_losses, daily_realized_pnl_krw, daily_manual_realized_pnl_krw
+    global summary_sent_today, daily_trades
+    daily_buys = 0
+    daily_stop_losses = 0
+    daily_stop_loss_codes.clear()
+    daily_realized_pnl_krw = 0.0
+    daily_manual_realized_pnl_krw = 0.0
+    daily_trades.clear()
+    summary_sent_today = False
+    print(f"[일일리셋] 일일 집계 초기화(매수·손절·실현손익) — 스윙 보유 상태·봇 관리 수량은 유지"
+          f"(현재 스윙 감시 {len(trailing_state)}종목)")
+
+
 def _run_bot_inner():
     global summary_sent_today, ignored_codes, bot_managed_qty, trailing_state, daily_trades
     global daily_buys, daily_stop_losses, daily_stop_loss_codes, daily_realized_pnl_krw, dry_run_positions, dry_run_cash
@@ -2810,13 +2885,8 @@ def _run_bot_inner():
             today = now.date()
             today_str = today.strftime("%Y-%m-%d")
             if today != last_day:
-                daily_buys = 0
-                daily_stop_losses = 0
-                daily_stop_loss_codes.clear()
-                daily_realized_pnl_krw = 0.0
-                daily_manual_realized_pnl_krw = 0.0
-                daily_trades.clear()
-                summary_sent_today = False
+                # 일일 집계만 초기화 — 스윙 보유 상태(trailing_state)·봇 관리 수량은 유지한다
+                reset_daily_counters_for_new_day()
                 last_day = today
                 save_state(today_str)
 

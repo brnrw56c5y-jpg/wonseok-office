@@ -1549,5 +1549,129 @@ class NhSafetyPatchTest(unittest.TestCase):
         self.assertIn("오늘 집계", text)
 
 
+class NhSwingModeTest(unittest.TestCase):
+    """단타+스윙 겸용: 15:14~15:18 수익 상위 최대 2종목만 오버나잇 유지, 나머지 정리."""
+
+    def setUp(self):
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
+            "get_nh_quote": nh.get_nh_quote, "place_order": nh.place_order,
+            "is_eod_close_window": nh.is_eod_close_window,
+        }
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_swing_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.DRY_RUN = True
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.last_order_ts.clear()
+        nh.daily_trades.clear()
+        nh.daily_buys = 0
+        nh.daily_stop_losses = 0
+        nh.daily_stop_loss_codes.clear()
+        nh.daily_realized_pnl_krw = 0.0
+        nh.daily_manual_realized_pnl_krw = 0.0
+        nh.summary_sent_today = False
+        self.sold = []
+        nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
+            self.sold.append((side, code, qty, reason))
+            or {"accepted": True, "filled_qty": qty, "fill_price": float(kw.get("ref_price") or 0),
+                "pending_qty": 0})
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.daily_trades.clear()
+
+    def _quotes(self, prices):
+        nh.get_nh_quote = lambda code: (prices.get(code, 0), prices.get(code, 0))
+
+    def test_eod_keeps_only_top_two_swing_candidates(self):
+        import io
+        from contextlib import redirect_stdout
+
+        nh.is_eod_close_window = lambda: True
+        self._quotes({"A": 10_500, "B": 10_300, "C": 10_100, "D": 9_900})
+        holdings = {c: {"qty": 2, "avg_price": 10_000.0} for c in ("A", "B", "C", "D")}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            nh.monitor_positions(holdings)
+        log = buf.getvalue()
+        sold_codes = {c for _, c, _, _ in self.sold}
+        self.assertEqual(sold_codes, {"C", "D"}, f"수익 상위 2종목 외 정리가 안 됨: {self.sold}")
+        self.assertTrue(all("장마감정리" in r for _, _, _, r in self.sold))
+        self.assertIn("[스윙유지] A", log, f"1위 종목 스윙 유지 로그 없음: {log!r}")
+        self.assertIn("[스윙유지] B", log, "2위 종목 스윙 유지 로그 없음")
+        self.assertIn("[장마감정리] C", log, "3위(수익이지만 상위 2개 밖) 정리 로그 없음")
+
+    def test_eod_keeps_positive_positions_when_two_or_fewer(self):
+        nh.is_eod_close_window = lambda: True
+        self._quotes({"A": 10_200, "B": 10_050})
+        holdings = {c: {"qty": 2, "avg_price": 10_000.0} for c in ("A", "B")}
+        nh.monitor_positions(holdings)
+        self.assertEqual(self.sold, [], f"2종목 이하인데 정리 매도함: {self.sold}")
+
+    def test_eod_sells_negative_even_if_few(self):
+        nh.is_eod_close_window = lambda: True
+        self._quotes({"A": 10_200, "B": 9_900})
+        nh.monitor_positions({c: {"qty": 2, "avg_price": 10_000.0} for c in ("A", "B")})
+        self.assertEqual([c for _, c, _, _ in self.sold], ["B"], f"손실 종목이 정리되지 않음: {self.sold}")
+
+    def test_daily_reset_keeps_swing_state(self):
+        nh.trailing_state["A"] = {"half_sold": True, "trailing_active": True, "peak_pnl": 3.2,
+                                  "tp1_pct": 2.8, "trail_floor": 0.3, "trailing_stop_price": 10_300}
+        nh.bot_managed_qty["A"] = 2
+        nh.daily_buys = 7
+        nh.daily_stop_losses = 2
+        nh.daily_stop_loss_codes.add("A")
+        nh.daily_realized_pnl_krw = -1234.0
+        nh.daily_trades.append("어제 체결")
+        nh.summary_sent_today = True
+        nh.reset_daily_counters_for_new_day()
+        self.assertEqual(nh.daily_buys, 0)
+        self.assertEqual(nh.daily_stop_losses, 0)
+        self.assertEqual(nh.daily_stop_loss_codes, set())
+        self.assertEqual(nh.daily_realized_pnl_krw, 0.0)
+        self.assertEqual(nh.daily_trades, [])
+        self.assertFalse(nh.summary_sent_today)
+        # 스윙 상태·봇 관리 수량은 그대로
+        self.assertEqual(nh.trailing_state["A"]["peak_pnl"], 3.2, "일일 리셋이 peak_pnl을 지움")
+        self.assertTrue(nh.trailing_state["A"]["half_sold"])
+        self.assertEqual(nh.trailing_state["A"]["tp1_pct"], 2.8)
+        self.assertEqual(nh.bot_managed_qty["A"], 2, "일일 리셋이 봇 관리 수량을 지움")
+
+    def test_next_day_swing_applies_stop_loss_and_bep(self):
+        nh.reset_daily_counters_for_new_day()
+        # ① 다음 날 손절선(-2.5%) 그대로 적용
+        nh.trailing_state["A"] = {"half_sold": False, "trailing_active": False, "peak_pnl": 1.0, "tp1_pct": 3.0}
+        self._quotes({"A": 9_700})
+        nh.monitor_positions({"A": {"qty": 2, "avg_price": 10_000.0}})
+        self.assertEqual([c for _, c, _, r in self.sold if "손절" in r], ["A"],
+                         f"다음 날 스윙 손절 미적용: {self.sold}")
+        # ② 1차 익절 후 본절 잠금(+0.3%)도 그대로 적용
+        self.sold.clear()
+        nh.trailing_state["B"] = {"half_sold": True, "trailing_active": True, "peak_pnl": 4.0,
+                                  "tp1_pct": 3.0, "trail_floor": 0.3}
+        self._quotes({"B": 10_020})
+        nh.monitor_positions({"B": {"qty": 1, "avg_price": 10_000.0}})
+        self.assertEqual(len(self.sold), 1, f"다음 날 본절 잠금이 작동하지 않음: {self.sold}")
+        self.assertIn("트레일링", self.sold[0][3])
+
+    def test_swing_state_persisted_across_restart(self):
+        nh.trailing_state["A"] = {"half_sold": True, "trailing_active": True, "peak_pnl": 3.2,
+                                  "tp1_pct": 2.8, "trail_floor": 0.3}
+        nh.bot_managed_qty["A"] = 2
+        nh.save_state("2026-12-01")
+        saved = nh.load_state()
+        self.assertEqual(saved["trailing_state"]["A"]["tp1_pct"], 2.8)
+        self.assertTrue(saved["trailing_state"]["A"]["half_sold"])
+        self.assertEqual(saved["bot_managed_qty"]["A"], 2)
+
+
+
 if __name__ == "__main__":
     unittest.main()
