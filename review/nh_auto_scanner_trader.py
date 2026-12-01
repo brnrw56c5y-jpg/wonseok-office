@@ -113,6 +113,14 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
      부분 목록을 그대로 쓰면 페이지에 없는 동봇 보유주가 `장외 매도`로 오인돼 trailing_state·bot_managed_qty가 삭제될 수 있다.
   49) 미체결 조회 최상위 성공 확인: `Output_0`이 빈 배열이어도 rsp_msg/rsp_cd가 실패(예: 13642 ‘일자가 정합성에 맞지 않습니다’)면
      None(알 수 없음)을 돌려 '미체결 없음'으로 통과시키지 않는다. VM 실응답의 정상 0건은 rsp_cd 11512 ‘데이터가 존재하지 않습니다.’이다.
+- 정적 검토 마무리(2026-12-01 셋톡 부이 #361·키링 #362):
+  50) 빈 응답(`_ok_empty_response`) 판정을 **rsp_cd 화이트리스트(11512·00000·00166·00218)만** 정상으로 본다.
+     ‘존재하지 않습니다’ 같은 메시지 문구만으로 통과시키지 않아, 오류 코드 + ‘계좌가 존재하지 않습니다’ 응답이
+     ‘미체결 없음·보유 0건’으로 새는 것을 막는다(회귀 테스트 `test_empty_response_rejects_error_code_with_not_found_message`).
+  51) 잔고 연속조회에서 `has_next=True`(또는 `cts_flag='Y'`)인데 `cts`가 비어 있으면 완료로 보지 않고
+     `[잔고불완전]`으로 이번 순회를 보류한다(`RuntimeError`) — 1페이지 목록만 전체 잔고로 쓰지 않는다(셋톡 키링 #362-1).
+  52) `RISK_PER_TRADE_PCT` 모듈 초기 대입은 `env_risk_per_trade_pct()`를 거친다. 공용 `RISK_PER_TRADE_PCT`가
+     비숫자여도 import 단계에서 ValueError 없이 기본값(0.6)으로 폴백한다(키링 #362-2 회귀 테스트로 고정).
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
@@ -1312,20 +1320,26 @@ def restore_pending_orders(saved_pending: dict):
         print(f"[재시작] 저장된 미체결 주문 {restored}건을 보유 한도 계산에 반영합니다.")
 
 
+OK_EMPTY_RSP_CODES = frozenset(("11512", "00000", "00166", "00218"))
+
+
 def _ok_empty_response(rsp_cd, rsp_msg) -> bool:
     """'조회 결과 0건'을 뜻하는 정상 응답인지 판단한다(2026-12-01 VM 실응답 근거).
 
     실응답으로 확인한 정상 빈 응답:
       - `rsp_cd 11512` / `rsp_msg '데이터가 존재하지 않습니다.'` … 미체결 조회 0건
       - `rsp_cd 00000` / `00166` / `00218` … ‘조회가 완료되었습니다’·‘계속 조회…’
-    실패 응답도 `Output_0`이 비어 올 수 있으므로(예: 13642 ‘일자가 정합성에 맞지 않습니다’) 메시지를 함께 본다.
-    판단이 서지 않는 코드는 None(모름)으로 돌리도록 호출부가 처리한다.
+    판정은 **rsp_cd 화이트리스트만** 본다(셋톡 부이 #361-1). 이전에는 메시지에 ‘존재하지 않습니다’ 같은 문구가
+    있으면 무조건 정상 0건으로 통과시켜, `rsp_cd`가 오류 코드인데 문구가 ‘계좌가 존재하지 않습니다’인 응답도
+    ‘미체결 없음·잔고 0건’으로 새어 나갈 수 있었다. 메시지는 로그용으로만 쓰고 판단 근거로 쓰지 않는다.
+    판단이 서지 않는 코드는 False(모름)로 돌리도록 호출부가 처리한다.
     """
     code = str(rsp_cd or "").strip()
-    msg = str(rsp_msg or "").strip()
-    if any(k in msg for k in ("완료", "존재하지 않습니다", "데이터가 없습니다")):
+    if code in OK_EMPTY_RSP_CODES:
         return True
-    return code in ("00000", "00166", "00218", "11512")
+    if code:
+        print(f"[빈응답판정] 허용되지 않은 응답 코드([{code}] {str(rsp_msg or '').strip()}) → 정상 0건으로 보지 않음")
+    return False
 
 
 def fetch_unfilled_rows():
@@ -2736,8 +2750,15 @@ def get_holdings_and_cash() -> tuple[dict, int]:
         cts_flag = getattr(meta, "cts_flag", None) if meta is not None else None
         has_next = bool(getattr(meta, "has_next", False)) if meta is not None else False
         more = (str(cts_flag) == "Y") or has_next
-        if not more or not cts:
+        if not more:
             complete = True
+            break
+        if not cts:
+            # 다음 페이지가 있다고 응답했는데 연속조회 키가 없으면, 남은 페이지를 받을 방법이 없다.
+            # 여기서 complete=True로 끝내면 1페이지 목록만 '전체 잔고'로 취급돼 페이지에 없는 동봇 보유주가
+            # 장외 매도로 오인 삭제된다 → 정상 완료로 보지 않고 이번 순회를 보류한다(셋톡 키링 #362-1).
+            print(f"[잔고불완전] {_page + 1}페이지가 다음 페이지 있음(cts_flag={cts_flag!r}, has_next={has_next})인데 "
+                  f"연속조회 키(cts)가 비어 있음 → 부분 목록으로 판단하지 않고 이번 순회 보류")
             break
         if prev_cts is not None and str(cts) == str(prev_cts):
             print(f"[잔고불완전] 연속조회 키(cts)가 {_page + 1}페이지에서 반복됨 → 무한루프 방지 중단·부분 목록 무시")

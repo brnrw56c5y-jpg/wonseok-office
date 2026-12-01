@@ -2887,6 +2887,84 @@ class NhReferencePatchTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             nh.get_holdings_and_cash()
 
+    def test_empty_response_rejects_error_code_with_not_found_message(self):
+        """오류 코드 + '계좌가 존재하지 않습니다' 문구를 정상 0건으로 통과시키지 않는다(셋톡 부이 #361-1)"""
+        nh.DRY_RUN = False
+        # 판정 함수: 화이트리스트 코드만 True
+        self.assertFalse(nh._ok_empty_response("13642", "계좌가 존재하지 않습니다."),
+                         "오류 코드(13642)를 '존재하지 않습니다' 문구만으로 정상 0건 처리함")
+        self.assertFalse(nh._ok_empty_response("99999", "데이터가 없습니다."),
+                         "허용되지 않은 코드를 메시지 문구만으로 통과시킴")
+        self.assertTrue(nh._ok_empty_response("11512", "데이터가 존재하지 않습니다."),
+                        "정상 0건(11512)을 거부함")
+        self.assertTrue(nh._ok_empty_response("00166", "조회가 완료되었습니다."), "정상 코드(00166) 거부")
+
+        def _stub(payload):
+            return lambda *a, **k: payload
+
+        # 미체결 조회: 실패 코드 + '계좌가 존재하지 않습니다' → '미체결 없음'으로 단정하지 않는다
+        nh.call = _stub({"Output_0": [], "rsp_cd": "13642", "rsp_msg": "계좌가 존재하지 않습니다."})
+        self.assertIsNone(nh.fetch_unfilled_rows(),
+                          "오류 코드 + '계좌가 존재하지 않습니다' 응답을 미체결 0건으로 통과시킴")
+        nh.call = _stub({"rsp_cd": "99999", "rsp_msg": "계좌가 존재하지 않습니다."})
+        self.assertIsNone(nh.fetch_unfilled_rows(), "응답 블록 없는 오류를 0건으로 통과시킴")
+        # 정상 0건은 그대로 통과
+        nh.call = _stub({"Output_0": [], "rsp_cd": "11512", "rsp_msg": "데이터가 존재하지 않습니다."})
+        self.assertEqual(nh.fetch_unfilled_rows(), [], "정상 0건(11512)을 거부함")
+
+    def test_balance_has_next_without_cts_is_incomplete(self):
+        """has_next=True(또는 cts_flag=Y)인데 cts가 비면 완료로 보지 않고 잔고불완전으로 보류한다(셋톡 키링 #362-1)"""
+        nh.DRY_RUN = False
+        nh.status_of = lambda res: (res.get("rsp_cd"), res.get("rsp_msg"))
+
+        def _row(code):
+            return {"iem_cd": code, "rsdl_qty": 1, "itg_bnc_qty": 1, "phs_pr": 10_000}
+
+        ok_res = {"Output_0": {"orr_pbl_amt2": 100_000}, "Output_1": [_row("005930")],
+                  "rsp_cd": "00218", "rsp_msg": "계속 조회시 다음(연속조회) 버튼을 누르시기 바랍니다."}
+
+        # ① has_next=True + cts 없음 → 1페이지 목록을 전체 잔고로 쓰지 않고 보류
+        nh.call = lambda endpoint, params, *a, **k: (ok_res, self._Meta(None, None, True)) \
+            if k.get("want_meta") else ok_res
+        with self.assertRaises(RuntimeError):
+            nh.get_holdings_and_cash()
+
+        # ② cts_flag='Y' + cts 없음 → 동일하게 보류
+        nh.call = lambda endpoint, params, *a, **k: (ok_res, self._Meta(None, "Y", False)) \
+            if k.get("want_meta") else ok_res
+        with self.assertRaises(RuntimeError):
+            nh.get_holdings_and_cash()
+
+        # ③ 다음 페이지가 없다고 응답(has_next=False·cts_flag='N'·cts 없음)하면 1페이지로 정상 완료
+        single = {"Output_0": {"orr_pbl_amt2": 100_000}, "Output_1": [_row("005930")],
+                  "rsp_cd": "00166", "rsp_msg": "조회가 완료되었습니다."}
+        nh.call = lambda endpoint, params, *a, **k: (single, self._Meta(None, "N", False)) \
+            if k.get("want_meta") else single
+        holdings, cash = nh.get_holdings_and_cash()
+        self.assertEqual(sorted(holdings), ["005930"], f"1페이지 정상 완료를 거부함: {holdings}")
+        self.assertEqual(cash, 100_000)
+
+    def test_module_import_survives_non_numeric_common_risk_env(self):
+        """공용 RISK_PER_TRADE_PCT가 비숫자여도 import 단계에서 죽지 않고 기본 0.6으로 폴백(셋톡 키링 #362-2)"""
+        import subprocess
+        code = (
+            "import sys, types\n"
+            "sys.modules['requests'] = types.ModuleType('requests')\n"
+            "dm = types.ModuleType('dotenv'); dm.load_dotenv = lambda *a, **k: None; sys.modules['dotenv'] = dm\n"
+            "nm = types.ModuleType('nhplug'); nm.NhplugError = RuntimeError; "
+            "nm.call = lambda *a, **k: {}; nm.status_of = lambda *a, **k: '0'; sys.modules['nhplug'] = nm\n"
+            "import nh_auto_scanner_trader as m\n"
+            "print('RISK=%s' % m.RISK_PER_TRADE_PCT)\n"
+        )
+        env = dict(os.environ)
+        env["RISK_PER_TRADE_PCT"] = "abc"          # 같은 .env에 비숫자 공용 값
+        env.pop("NH_RISK_PER_TRADE_PCT", None)
+        proc = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)),
+                              env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0,
+                         f"비숫자 공용 값에서 모듈 import가 죽었습니다: {(proc.stderr or '')[-400:]}")
+        self.assertIn("RISK=0.6", proc.stdout, f"기본값(0.6) 폴백 실패: {proc.stdout}")
+
     def test_unfilled_empty_list_with_failure_is_unknown(self):
         """미체결 조회가 실패해도 Output_0=[]로 오면 '미체결 없음'으로 통과시키지 않는다(VM 실응답 근거)"""
         nh.DRY_RUN = False

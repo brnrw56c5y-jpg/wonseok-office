@@ -3087,6 +3087,61 @@ def test_rotation_exit_sets_profit_reentry_cooldown_upbit():
     assert up.profit_reentry_blocked("KRW-RT", now_ts=time.time() + 1801) is False, "30분 뒤에도 잠김"
 
 
+def test_rotation_delayed_fill_sets_profit_reentry_cooldown_upbit():
+    """회전 청산이 pending으로 남았다가 (부분) 체결로 확정될 때도 30분 재진입 잠금(셋톡 부이 #361-2)"""
+    reset()
+    assert up.profit_reentry_blocked("KRW-RD") is False
+    fake = FakeUpbit(cash=0.0, balances={"RD": [100.0, 1_000.0]}, price=1_012.0)   # +1.2%
+    fake.sell_behavior = "none"    # 회전 매도가 즉시 체결되지 않는 상황
+    up.upbit = fake
+    quotes({"KRW-RD": 1_012.0})
+    up.bot_managed_qty["KRW-RD"] = 100.0
+    up.trailing_state["KRW-RD"] = _rot_state(46)
+    pos = {"KRW-RD": {"qty": 100.0, "avg_price": 1_000.0}}
+    out = capture_stdout(lambda: up.monitor_positions(pos))
+    info = up.pending_orders.get("KRW-RD")
+    assert info is not None, f"회전 청산 주문이 pending에 남지 않음: {out[-300:]}"
+    assert up.is_rotation_exit_reason(info.get("reason")), f"회전 사유가 아님: {info.get('reason')}"
+    assert up.profit_reentry_blocked("KRW-RD") is False, "아직 미체결인데 잠금이 먼저 걸렸습니다"
+
+    # 부분 체결 → 이후 순회의 주문 대사에서 확정
+    fake.fill_order(info["order_no"], float(info["qty"]) / 2.0)
+    out2 = capture_stdout(lambda: up.reconcile_pending_orders(pos))
+    assert up.profit_reentry_blocked("KRW-RD") is True, \
+        f"지연 체결된 회전 청산에 30분 잠금이 안 걸렸습니다: {out2[-300:]}"
+    assert "회전잠금" in out2, f"잠금 기록 로그가 없음: {out2[-300:]}"
+    ts = up.profit_exit_ts["KRW-RD"]
+    # 같은 주문의 추가 체결로 잠금 시각을 계속 밀지 않는다
+    assert up.note_rotation_exit_fill_once("KRW-RD", info) is False, "같은 주문에서 잠금을 반복 기록함"
+    assert up.profit_exit_ts["KRW-RD"] == ts, "부분 체결 반복으로 잠금 시각이 밀렸습니다"
+    # 회전이 아닌 매도(손절 등)에는 잠금을 걸지 않는다
+    assert up.note_rotation_exit_fill_once("KRW-XX", {"side": "sell", "reason": "손절 -3.0%"}) is False
+    assert up.profit_reentry_blocked("KRW-XX") is False, "회전이 아닌 매도에 재진입 잠금이 걸림"
+
+
+def test_module_import_survives_non_numeric_common_risk_env_upbit():
+    """공용 RISK_PER_TRADE_PCT가 비숫자여도 import 단계에서 죽지 않고 기본 0.35로 폴백(셋톡 키링 #362-2)"""
+    import subprocess
+    code = (
+        "import sys, types\n"
+        "sys.modules['requests'] = types.ModuleType('requests')\n"
+        "dm = types.ModuleType('dotenv'); dm.load_dotenv = lambda *a, **k: None; sys.modules['dotenv'] = dm\n"
+        "pu = types.ModuleType('pyupbit')\n"
+        "pu.Upbit = type('U', (), {'__init__': lambda self, *a, **k: None})\n"
+        "pu.get_current_price = lambda *a, **k: None; pu.get_ohlcv = lambda *a, **k: None\n"
+        "sys.modules['pyupbit'] = pu\n"
+        "import upbit_auto_scanner_trader as m\n"
+        "print('RISK=%s' % m.RISK_PER_TRADE_PCT)\n"
+    )
+    env = dict(os.environ)
+    env["RISK_PER_TRADE_PCT"] = "abc"          # 같은 .env에 비숫자 공용 값
+    env.pop("UPBIT_RISK_PER_TRADE_PCT", None)
+    proc = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)),
+                          env=env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, f"비숫자 공용 값에서 모듈 import가 죽었습니다: {(proc.stderr or '')[-400:]}"
+    assert "RISK=0.35" in proc.stdout, f"기본값(0.35) 폴백 실패: {proc.stdout}"
+
+
 def test_orderbook_requires_five_units_upbit():
     """호가 응답이 5호가 미만이면 불완전 응답으로 보고 None(fail-closed)"""
     reset()
@@ -3250,6 +3305,8 @@ if __name__ == "__main__":
         ("㉒ 1시간봉 추세·변동성 확정봉 기준", test_analyze_1h_regime_uses_confirmed_bars_only_upbit),
         ("㉒ RISK_PER_TRADE_PCT 네임스페이스 분리", test_risk_per_trade_pct_env_namespace_upbit),
         ("㉒ 회전 청산 후 30분 재진입 잠금", test_rotation_exit_sets_profit_reentry_cooldown_upbit),
+        ("㉓ 회전 청산 지연·부분 체결도 30분 잠금", test_rotation_delayed_fill_sets_profit_reentry_cooldown_upbit),
+        ("㉓ 공용 RISK_PER_TRADE_PCT 비숫자 import 폴백", test_module_import_survives_non_numeric_common_risk_env_upbit),
         ("㉒ 호가 5호가 미만 불완전 응답 거부", test_orderbook_requires_five_units_upbit),
         ("㉒ VWAP NaN 현재가 진입 보류", test_vwap_nan_current_price_blocks_entry_upbit),
     ]

@@ -125,8 +125,12 @@
  57) `RISK_PER_TRADE_PCT` 네임스페이스 분리: `UPBIT_RISK_PER_TRADE_PCT` → `RISK_PER_TRADE_PCT`(공용·하위 호환) → 0.35 순서로 읽어
      같은 `.env`를 쓰는 NH 봇(0.6%)과 값이 서로 덮지 않게 한다.
  58) 30/45분 기회비용 회전 청산 체결 시에도 `note_profit_exit()`을 기록해 30분 재진입 잠금을 동일하게 적용한다.
+     회전 주문이 pending으로 남았다가 이후 순회의 주문/잔고 대사에서 (부분) 체결로 확정될 때도
+     `note_rotation_exit_fill_once()`가 같은 잠금을 한 번 기록한다(셋톡 부이 #361-2).
  59) 호가 응답이 5호가 미만이면 불완전 응답으로 보고 `get_orderbook_metrics()`가 None(fail-closed)을 돌려준다.
  60) VWAP 비교 현재가가 NaN·0이면 모든 비교가 False로 통과되므로 트랙 A 진입을 보류한다(fail-closed).
+ 61) `RISK_PER_TRADE_PCT` 모듈 초기 대입은 `env_risk_per_trade_pct()`를 거친다. 공용 `RISK_PER_TRADE_PCT`가
+     비숫자여도 import 단계에서 ValueError 없이 기본값(0.35)으로 폴백한다(셋톡 키링 #362-2 회귀 테스트로 고정).
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -1044,6 +1048,9 @@ def reconcile_closed_order_with_balance(ticker: str, info: dict) -> tuple:
             count_daily_buy_once(info, ticker, f"잔고대사 체결 {applied:.8f}")
         elif info.get("is_half_tp"):
             mark_half_sold(ticker, info)
+        if side == "sell":
+            # 주문조회가 안 돼 잔고 대사로 체결을 확정한 회전 청산도 30분 재진입 잠금 대상(부이 #361-2)
+            note_rotation_exit_fill_once(ticker, info)
         print(f"[잔고대사] {ticker} {side} 주문조회 불가 → 잔고 변화로 체결 {applied:.8f} 확인·반영")
     return True, applied
 
@@ -1900,6 +1907,9 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
         elif info.get("is_half_tp"):
             # 1차(절반) 익절이 지연 체결로 확정되면 half_sold=True로 올려 트레일링 추적
             mark_half_sold(ticker, info)
+        if side == "sell":
+            # 30/45분 기회비용 회전 청산이 지연·부분 체결로 확정된 경우도 익절 마감 → 30분 재진입 잠금(부이 #361-2)
+            note_rotation_exit_fill_once(ticker, info)
     info["filled_qty"] = already + applied
     remain = q.get("remaining_qty")
     if remain is None:
@@ -3369,7 +3379,8 @@ def monitor_positions(managed_positions: dict):
                 # 회전 청산도 '익절 마감' → 30분 재진입 잠금을 최종익절·트레일링과 동일하게 적용
                 note_profit_exit(ticker)
             elif res.get("accepted"):
-                print(f"[회전지연] {ticker} 회전 청산 주문 미체결 → 잔량 추적하며 체결 후 30분 잠금 적용")
+                print(f"[회전지연] {ticker} 회전 청산 주문 미체결 → 잔량 추적하며 체결 후 30분 잠금 적용"
+                      f"(confirm_pending_order·잔고 대사에서 note_rotation_exit_fill_once로 연결)")
             continue
         te = evaluate_time_exit(st, pnl, elapsed)
         if not st["half_sold"] and te["log"] and not st.get("time_exit_logged"):
@@ -3707,6 +3718,31 @@ def is_night_defense_window(now: datetime | None = None) -> bool:
 def note_profit_exit(ticker: str) -> None:
     """익절(1차/최종/트레일링)로 마감한 시각을 기록 → 30분 뒤 재눌림 공략을 허용한다."""
     profit_exit_ts[ticker] = time.time()
+
+
+def is_rotation_exit_reason(reason) -> bool:
+    """매도 사유가 30/45분 기회비용 회전 청산인지(체결 지연 시 잠금 대상을 식별)."""
+    return "기회비용회전" in str(reason or "")
+
+
+def note_rotation_exit_fill_once(ticker: str, info: dict) -> bool:
+    """기회비용 회전 청산이 '지연·부분 체결'로 뒤늦게 확정되면 30분 재진입 잠금을 건다(셋톡 부이 #361-2).
+
+    회전 주문이 즉시 체결되면 monitor_positions가 바로 note_profit_exit()을 부르지만, pending으로 남았다가
+    이후 순회의 주문/잔고 대사에서 체결이 확정되는 경로는 그 호출을 지나치지 않는다. 그 경로에서도
+    익절 마감과 같은 잠금이 걸리게 여기서 한 번만 기록한다(부분 체결이 반복돼도 잠금 시각을 계속 미루지 않음).
+    반환: 이번에 잠금을 기록했으면 True.
+    """
+    if not isinstance(info, dict):
+        return False
+    if str(info.get("side") or "") != "sell" or not is_rotation_exit_reason(info.get("reason")):
+        return False
+    if info.get("rotation_lock_noted"):
+        return False
+    info["rotation_lock_noted"] = True
+    note_profit_exit(ticker)
+    print(f"🔄 [회전잠금] {ticker} 회전 청산 지연 체결 확인 → 30분 재진입 잠금 적용")
+    return True
 
 
 def profit_reentry_blocked(ticker: str, now_ts: float = None) -> bool:
