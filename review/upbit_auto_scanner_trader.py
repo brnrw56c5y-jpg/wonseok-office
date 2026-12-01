@@ -119,6 +119,14 @@
  54) 익절 30분 뒤 재눌림 허용: 1차/최종/트레일링 익절로 마감한 코인은 profit_exit_ts에 시각을 남기고
      30분(PROFIT_REENTRY_COOLDOWN_SEC) 뒤부터 트랙 A 눌림 조건이 다시 뜨면 재진입을 허용한다(손절 24시간 금지는 유지).
  55) KST 02:00~07:00 야간 반비중: 신규 진입 금액에 50% 방어 배수를 곱하고, 최소 진입금액 미달이면 스킵.
+- 레퍼런스 보완·리뷰 반영(2026-12-01: ChatGPT 단타 봇 레퍼런스 · 제미나이 실전 단타 봇 2건 · 셋톡 키링#352·부이#353):
+ 56) 1시간봉 추세·변동성 판정을 **확정봉 기준**으로 계산한다(진행 중인 마지막 봉 `[-1]` 제외).
+     장중에 흔들리는 형성봉이 20EMA·변동폭에 섞여 추세 판정이 뒤집히는 것을 막는다(봉 부족은 fail-closed).
+ 57) `RISK_PER_TRADE_PCT` 네임스페이스 분리: `UPBIT_RISK_PER_TRADE_PCT` → `RISK_PER_TRADE_PCT`(공용·하위 호환) → 0.35 순서로 읽어
+     같은 `.env`를 쓰는 NH 봇(0.6%)과 값이 서로 덮지 않게 한다.
+ 58) 30/45분 기회비용 회전 청산 체결 시에도 `note_profit_exit()`을 기록해 30분 재진입 잠금을 동일하게 적용한다.
+ 59) 호가 응답이 5호가 미만이면 불완전 응답으로 보고 `get_orderbook_metrics()`가 None(fail-closed)을 돌려준다.
+ 60) VWAP 비교 현재가가 NaN·0이면 모든 비교가 False로 통과되므로 트랙 A 진입을 보류한다(fail-closed).
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -231,7 +239,23 @@ KST = ZoneInfo("Asia/Seoul")   # 지시서 1: 모든 날짜 경계를 KST로 명
 KST_TZ = KST
 # 매수금액 산정 (최종본 지시서 4-1)
 UPBIT_SEED_KRW = int(os.getenv("UPBIT_SEED_KRW", "1000000") or 1_000_000)   # 실계좌 운용 시드(원)
-RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.35") or 0.35)  # 거래당 허용 손실(% of 시드)
+def env_risk_per_trade_pct(default: float, specific_key: str = "UPBIT_RISK_PER_TRADE_PCT") -> float:
+    """거래당 허용 손실(%)을 환경변수에서 읽는다 — 봇별 네임스페이스 우선(2026-12-01).
+
+    NH·업비트 봇이 같은 `.env`를 쓰면 `RISK_PER_TRADE_PCT` 하나로는 0.6%(NH)과 0.35%(업비트)가
+    서로 덮어쓴다. 그래서 `UPBIT_RISK_PER_TRADE_PCT` → `RISK_PER_TRADE_PCT`(하위 호환) → 기본값 순으로
+    먼저 읽는다. 값이 비었거나 숫자가 아니면 기본값으로 안전 폴백한다.
+    """
+    raw = os.getenv(specific_key) or os.getenv("RISK_PER_TRADE_PCT") or ""
+    try:
+        val = float(raw) if str(raw).strip() else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+    return val if (math.isfinite(val) and val > 0) else float(default)
+
+
+# 거래당 허용 손실(% of 시드): UPBIT_RISK_PER_TRADE_PCT 우선, 없으면 RISK_PER_TRADE_PCT(공용), 기본 0.35
+RISK_PER_TRADE_PCT = env_risk_per_trade_pct(0.35)
 MIN_ENTRY_BUDGET_KRW = 12_000   # 절반 익절 후 잔량 6,000원 이상을 보장하는 최소 진입 금액
 # 총 위험률(포지션 금액 대비 예상손실) = 손절 2.5% + 왕복 수수료 0.1% + 예상 슬리피지 0.2% = 2.8%
 SLIPPAGE_ASSUMED_PCT = 0.2
@@ -3340,7 +3364,12 @@ def monitor_positions(managed_positions: dict):
         rot = evaluate_time_rotation(st, pnl, elapsed)
         if rot["action"] == "exit":
             print(f"{ticker} {rot['log']}")
-            _sell(qty, rot["reason"])
+            res = _sell(qty, rot["reason"])
+            if res.get("filled_qty", 0) > 0:
+                # 회전 청산도 '익절 마감' → 30분 재진입 잠금을 최종익절·트레일링과 동일하게 적용
+                note_profit_exit(ticker)
+            elif res.get("accepted"):
+                print(f"[회전지연] {ticker} 회전 청산 주문 미체결 → 잔량 추적하며 체결 후 30분 잠금 적용")
             continue
         te = evaluate_time_exit(st, pnl, elapsed)
         if not st["half_sold"] and te["log"] and not st.get("time_exit_logged"):
@@ -3469,16 +3498,35 @@ def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
 
 
 def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
-    """1시간봉을 1회 조회해 (20EMA 위 상승추세 여부, 변동성 기반 주문비율 1.0/0.5/0.0) 반환."""
-    try:
-        df_1h = pyupbit.get_ohlcv(ticker, interval="minute60", count=30)
-        if df_1h is None or len(df_1h) < 20:
-            return False, 0.0
-        ema20 = float(df_1h["close"].ewm(span=20, adjust=False).mean().iloc[-1])
-        uptrend = float(df_1h["close"].iloc[-1]) > ema20
+    """1시간봉을 1회 조회해 (20EMA 위 상승추세 여부, 변동성 기반 주문비율 1.0/0.5/0.0) 반환.
 
-        # 최근 1시간 변동폭 vs 직전 24시간 평균 변동폭
-        ranges = (df_1h["high"] - df_1h["low"]) / df_1h["open"].replace(0, float("nan"))
+    계산은 **확정된 1시간봉만**(마지막 진행 중인 봉 `[-1]` 제외, `[-2]`까지)으로 한다(2026-12-01 보완).
+    진행 중인 봉은 분 단위로 20EMA·변동폭이 흔들려 장중 추세 판정이 뒤집히므로,
+    20EMA·추세·변동성을 모두 확정봉 기준으로 계산한다.
+    데이터가 부족하면 (False, 0.0) = fail-closed(신규 매수 보류)로 처리한다.
+    """
+    try:
+        # 형성 중 봉 1개를 버리고도 확정봉 20개를 확보하기 위해 21봉 이상 조회한다
+        df_1h = pyupbit.get_ohlcv(ticker, interval="minute60", count=31)
+        if df_1h is None:
+            return False, 0.0
+        closes = df_1h["close"]
+        if len(closes) < 21:
+            return False, 0.0
+        closed_close = closes.iloc[:-1]          # 진행 중인 마지막 봉 제외 → 확정봉만
+        if len(closed_close) < 20:
+            return False, 0.0
+        ema20 = float(closed_close.ewm(span=20, adjust=False).mean().iloc[-1])
+        last_confirmed = float(closed_close.iloc[-1])
+        if not (is_finite_price(ema20) and is_finite_price(last_confirmed)):
+            return False, 0.0
+        uptrend = last_confirmed > ema20
+
+        # 최근 확정 1시간 변동폭 vs 직전 24시간 평균 변동폭(모두 확정봉 기준)
+        highs = df_1h["high"].iloc[:-1]
+        lows = df_1h["low"].iloc[:-1]
+        opens = df_1h["open"].iloc[:-1]
+        ranges = (highs - lows) / opens.replace(0, float("nan"))
         cur_range = float(ranges.iloc[-1])
         avg_range = float(ranges.iloc[-25:-1].mean()) if len(ranges) >= 25 else float(ranges.iloc[:-1].mean())
         vol_scale = 1.0
@@ -3549,7 +3597,8 @@ def get_orderbook_metrics(ticker: str) -> dict | None:
         if not isinstance(ob, dict):
             return None
         units = ob.get("orderbook_units") or []
-        if not units:
+        if not isinstance(units, list) or len(units) < 5:
+            # 5호가 미만(불완전 응답)으로는 1~5호가 잔량·3호가 깊이를 오판하므로 fail-closed
             return None
         ask = float(units[0].get("ask_price", 0) or 0)
         bid = float(units[0].get("bid_price", 0) or 0)
@@ -3813,7 +3862,13 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             cur_now = float(df["close"].iloc[-1]) if len(df) else 0.0
             if vwap is None:
                 print(f"[VWAP스킵] {ticker} VWAP 계산 불가(확정봉 부족·거래량 0) → 기존 필터로 진행")
-            elif is_finite_price(cur_now) and cur_now < vwap:
+            elif not is_finite_price(cur_now):
+                # NaN·0 현재가는 모든 비교가 False라 'VWAP 위'로 통과된다 → 트랙 A 진입 보류(fail-closed)
+                print(f"[시세비정상] {ticker} 현재가 {cur_now!r} → VWAP 비교 불가로 트랙 A 진입 보류")
+                if quote_failure_should_stop(ticker, "VWAP 비교 현재가 비정상"):
+                    break
+                continue
+            elif cur_now < vwap:
                 print(f"[VWAP아래] {ticker} 현재 {cur_now:,.4f} < VWAP {vwap:,.4f} "
                       f"({((cur_now - vwap) / vwap) * 100.0:+.2f}%) → 트랙 A 진입 보류")
                 continue

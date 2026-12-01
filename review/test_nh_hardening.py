@@ -2596,5 +2596,343 @@ class NhFinalProPatchTest(unittest.TestCase):
                         "트랙 A 아닌 경우까지 거래량 패턴을 요구함")
 
 
+class NhReferencePatchTest(unittest.TestCase):
+    """2026-12-01 레퍼런스 보완(ChatGPT·제미나이) + 셋톡 키링#352·부이#353: 호가단위·VI제외·환경변수·반등확인·빈 호가."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_ref_")
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
+            "USE_MOCK": nh.USE_MOCK, "ACCOUNT_NO": nh.ACCOUNT_NO, "call": nh.call,
+            "get_nh_quote": nh.get_nh_quote, "get_nh_quote_full": nh.get_nh_quote_full,
+            "place_order": nh.place_order, "is_eod_close_window": nh.is_eod_close_window,
+            "is_opening_gap_window": nh.is_opening_gap_window,
+            "is_opening_early_window": nh.is_opening_early_window,
+            "is_opening_quiet_window": nh.is_opening_quiet_window,
+            "is_buy_window": nh.is_buy_window, "is_market_panic": nh.is_market_panic,
+            "check_5d_trend_and_surge": nh.check_5d_trend_and_surge,
+            "is_bounce_confirmed": nh.is_bounce_confirmed,
+            "entry_strategy_check_nh": nh.entry_strategy_check_nh,
+            "get_intraday_vwap_nh": nh.get_intraday_vwap_nh,
+            "get_minute_bars": nh.get_minute_bars,
+            "status_of": nh.status_of,
+        }
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.DRY_RUN = True
+        for store in (nh.pending_orders, nh.parked_buy_orders, nh.unresolved_side_orders,
+                      nh.bot_managed_qty, nh.trailing_state, nh.last_order_ts,
+                      nh._LAST_QUOTE_DEPTH, nh._MINUTE_BAR_CACHE, nh._VWAP_CACHE,
+                      nh._prev_scan_prices):
+            store.clear()
+        nh.daily_buys = 0
+        nh.daily_stop_losses = 0
+        nh.daily_stop_loss_codes.clear()
+        nh.ignored_codes.clear()
+        nh.daily_realized_pnl_krw = 0.0
+        nh.consecutive_price_failures = 0
+        nh._VI_WARN_TS["ts"] = 0.0
+        nh._OPENING_QUIET_LOGGED["logged"] = False
+        nh.is_eod_close_window = lambda: False
+        nh.is_opening_gap_window = lambda: False
+        nh.is_opening_early_window = lambda: False
+        nh.is_opening_quiet_window = lambda: False
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        self.sold = []
+        nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
+            self.sold.append((side, code, qty, reason))
+            or {"accepted": True, "filled_qty": qty, "fill_price": float(kw.get("ref_price") or 0),
+                "pending_qty": 0})
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+        for store in (nh.pending_orders, nh.parked_buy_orders, nh.unresolved_side_orders,
+                      nh.bot_managed_qty, nh.trailing_state, nh.last_order_ts,
+                      nh._LAST_QUOTE_DEPTH, nh._MINUTE_BAR_CACHE, nh._VWAP_CACHE,
+                      nh._prev_scan_prices):
+            store.clear()
+
+    def _quiet(self, fn, *a, **k):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            out = fn(*a, **k)
+        return out, buf.getvalue()
+
+    # ---------------- KRX 7단계 호가 단위 ----------------
+    def test_krx_tick_size_seven_steps_and_boundaries(self):
+        table = [
+            (1, 1), (1_999, 1), (2_000, 5), (4_999, 5), (5_000, 10), (19_999, 10),
+            (20_000, 50), (49_999, 50), (50_000, 100), (199_999, 100),
+            (200_000, 500), (499_999, 500), (500_000, 1_000), (1_000_000, 1_000),
+        ]
+        for price, expect in table:
+            self.assertEqual(nh.krx_tick_size(price), expect, f"호가단위 오류: {price:,}원 → {expect}원이어야 함")
+        self.assertEqual(nh.krx_tick_size(None), 1, "None 가격은 1원 단위로 안전 처리")
+        self.assertEqual(nh.krx_tick_size(float("nan")), 1, "NaN 가격은 1원 단위로 안전 처리")
+        # 내림 정렬: 호가에 없는 가격이 나가지 않게 한다
+        self.assertEqual(nh.floor_to_krx_tick(2_003), 2_000)
+        self.assertEqual(nh.floor_to_krx_tick(5_019), 5_010)
+        self.assertEqual(nh.floor_to_krx_tick(20_099), 20_050)
+        self.assertEqual(nh.floor_to_krx_tick(499_999), 499_500)
+        self.assertEqual(nh.floor_to_krx_tick(500_999), 500_000)
+        self.assertEqual(nh.floor_to_krx_tick(2_000), 2_000, "경계값 자체가 내림으로 바뀌면 안 된다")
+        self.assertEqual(nh.floor_to_krx_tick(None), 0, "잘못된 가격은 0 → 주문 보류")
+        self.assertEqual(nh.floor_to_krx_tick(float("nan")), 0, "NaN 가격은 0 → 주문 보류")
+
+    def test_place_order_aligns_limit_price_to_tick(self):
+        nh.DRY_RUN = False
+        nh.USE_MOCK = False
+        nh.ACCOUNT_NO = "210-01-000000"
+        sent = {}
+
+        def _call(endpoint, payload, *a, **k):
+            sent["endpoint"] = endpoint
+            sent["payload"] = payload
+            raise RuntimeError("테스트: 주문 전송 직전 캡처 후 중단")
+
+        nh.call = _call
+        real_place_order = self.orig["place_order"]
+        _out, log = self._quiet(real_place_order, "buy", "005930", 2, price=5_003,
+                                reason="호가정렬테스트", before_qty=0)
+        self.assertEqual(sent.get("payload", {}).get("orr_pr"), 5_000,
+                         f"지정가가 KRX 호가 단위로 정렬되지 않음: {sent.get('payload')}")
+        self.assertIn("[호가정렬]", log)
+
+        # 호가로 만들 수 없는 가격(NaN)은 주문 전에 거부
+        sent.clear()
+        res = real_place_order("buy", "005930", 2, price=float("nan"), reason="NaN가격", before_qty=0)
+        self.assertTrue(res.get("blocked"), f"NaN 지정가를 막지 않음: {res}")
+        self.assertEqual(sent, {}, "NaN 가격인데 주문 API를 호출함")
+
+    # ---------------- VI·정리매매 제외 ----------------
+    def test_check_vi_halt_nh_uses_real_fields(self):
+        nh.USE_MOCK = False
+        calls = []
+
+        def _call(endpoint, params, *a, **k):
+            calls.append((endpoint, params))
+            return {"Output_0": {"stck_prpr": 10_000, "sltr_yn": ""},
+                    "Output_2": {"vi_type_code": "0"}, "rsp_cd": "00000", "rsp_msg": "조회가 완료되었습니다."}
+
+        nh.call = _call
+        self.assertFalse(nh.check_vi_halt_nh("005930")["halted"], "정상 종목을 VI로 막음")
+        self.assertEqual(calls[0][1].get("market_cd"), "UNT",
+                         "VI 필드는 UNT 조회에서만 내려온다(실응답 확인)")
+
+        nh.call = lambda *a, **k: {"Output_0": {"stck_prpr": 10_000},
+                                   "Output_2": {"vi_type_code": "1"}, "rsp_cd": "00000"}
+        vi = nh.check_vi_halt_nh("000660")
+        self.assertTrue(vi["halted"], f"VI발동(KRX)을 통과시킴: {vi}")
+        self.assertIn("VI발동(KRX", vi["note"])
+
+        nh.call = lambda *a, **k: {"Output_0": {"stck_prpr": 10_000},
+                                   "Output_2": {"vi_type_code": "2"}, "rsp_cd": "00000"}
+        self.assertIn("VI발동(NXT", nh.check_vi_halt_nh("000660")["note"])
+
+        # 정리매매 종목도 진입 제외
+        nh.call = lambda *a, **k: {"Output_0": {"stck_prpr": 1_000, "sltr_yn": "Y"},
+                                   "Output_2": {"vi_type_code": "0"}, "rsp_cd": "00000"}
+        self.assertTrue(nh.check_vi_halt_nh("123456")["halted"], "정리매매종목을 통과시킴")
+
+        # 필드 없음·조회 실패 → unknown(기존 필터 유지), halted 아님
+        nh.call = lambda *a, **k: {"Output_0": {"stck_prpr": 10_000}, "rsp_cd": "00000"}
+        self.assertTrue(nh.check_vi_halt_nh("035420")["unknown"], "VI 필드 없음을 unknown으로 표시 안 함")
+
+        def _boom(*a, **k):
+            raise RuntimeError("네트워크 오류")
+        nh.call = _boom
+        vi_err = nh.check_vi_halt_nh("035420")
+        self.assertTrue(vi_err["unknown"] and not vi_err["halted"], f"조회 실패 처리 오류: {vi_err}")
+
+        nh.USE_MOCK = True
+        nh.call = _boom
+        self.assertTrue(nh.check_vi_halt_nh("035420")["unknown"], "모의서버는 VI 미확인으로 처리")
+
+    def test_scan_skips_vi_active_stock(self):
+        nh.get_nh_quote_full = lambda code: (9_850, 10_000, 9_800, 9_840, 1_000_000)   # -1.5% 눌림
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
+        nh.is_bounce_confirmed = lambda code, cur, pullback_volume=False: True
+        nh.get_intraday_vwap_nh = lambda code: None
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+        nh.check_vi_halt_nh = lambda code: {"halted": True, "unknown": False,
+                                           "note": "VI발동(KRX, vi_type_code=1)"}
+        bought, log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                  [{"code": "005930", "name": "삼성전자"}])
+        self.assertEqual(bought, 0, "VI 발동 종목을 신규 매수함")
+        self.assertEqual(self.sold, [], f"VI 발동 종목에 주문을 넣음: {self.sold}")
+        self.assertIn("[VI발동제외]", log, f"VI 제외 로그가 없음: {log[-300:]}")
+
+        # VI 미확인은 차단이 아니라 경고 후 기존 필터로 진행
+        nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": True, "note": "vi_type_code 필드 없음"}
+        bought2, log2 = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                    [{"code": "005930", "name": "삼성전자"}])
+        self.assertEqual(bought2, 1, f"VI 미확인을 진입 차단으로 처리함: {log2[-400:]}")
+        self.assertIn("[VI미확인]", log2)
+
+    # ---------------- 트랙 A 반등 확인 우회 버그 ----------------
+    def test_bounce_confirmed_pullback_requires_volume_pattern_even_when_price_rises(self):
+        nh._prev_scan_prices["005930"] = (10_000, time.time())
+        orig = nh._minute_bar_bounce_confirmed
+        try:
+            nh._minute_bar_bounce_confirmed = lambda code, pullback_volume=False: False
+            _out, log = self._quiet(nh.is_bounce_confirmed, "005930", 10_100, pullback_volume=True)
+            self.assertFalse(_out, "가격 상승만으로 트랙 A 거래량 패턴 검사를 건너뜀")
+            self.assertIn("[눌림거래량제외]", log)
+
+            nh._prev_scan_prices["005930"] = (10_000, time.time())
+            self.assertTrue(nh.is_bounce_confirmed("005930", 10_100, pullback_volume=False),
+                            "트랙 B(가격 상승)까지 분봉 확인을 요구함")
+
+            nh._minute_bar_bounce_confirmed = lambda code, pullback_volume=False: pullback_volume
+            nh._prev_scan_prices["005930"] = (10_000, time.time())
+            self.assertTrue(nh.is_bounce_confirmed("005930", 10_100, pullback_volume=True),
+                            "패턴을 통과했는데도 진입을 막음")
+        finally:
+            nh._minute_bar_bounce_confirmed = orig
+
+    # ---------------- 빈 호가 방어 ----------------
+    def test_quote_depth_empty_orderbook_goes_unconfirmed(self):
+        def _quote(ask, bid):
+            o0 = {"stck_prpr": 10_000}
+            for i in range(1, 6):
+                o0[f"askp_rsqn{i}"] = ask
+                o0[f"bidp_rsqn{i}"] = bid
+            return o0
+
+        nh._record_quote_depth("005930", _quote(0, 0))
+        self.assertIsNone(nh.get_nh_depth("005930"), "매수·매도 0 잔량을 호가로 저장함")
+        self.assertIsNone(nh.is_sell_wall_nh("005930"), "빈 호가를 '벽 없음'으로 통과시킴")
+
+        nh._record_quote_depth("000660", _quote("", ""))
+        self.assertIsNone(nh.is_sell_wall_nh("000660"), "빈 문자열 호가를 통과시킴")
+
+        nh._record_quote_depth("035420", _quote(1_000, 0))
+        self.assertTrue(nh.is_sell_wall_nh("035420"), "매수 잔량 0(비교 불가)은 벽으로 봐야 함")
+
+    # ---------------- 잔고 연속조회 완결성 ----------------
+    class _Meta:
+        def __init__(self, cts=None, cts_flag=None, has_next=False):
+            self.cts = cts
+            self.cts_flag = cts_flag
+            self.has_next = has_next
+
+    def test_balance_pagination_must_complete(self):
+        """연속조회 키(cts)가 남아 있는데 끊기면 부분 목록으로 보유를 판단하지 않는다(fail-closed)"""
+        nh.DRY_RUN = False
+        nh.status_of = lambda res: (res.get("rsp_cd"), res.get("rsp_msg"))
+
+        def _row(code):
+            return {"iem_cd": code, "rsdl_qty": 1, "itg_bnc_qty": 1, "phs_pr": 10_000}
+
+        # ① 3페이지 끝까지 받아야 보유 3종목이 모두 잡힌다
+        pages = [
+            ({"Output_0": {"orr_pbl_amt2": 100_000}, "Output_1": [_row("005930")],
+              "rsp_cd": "00218", "rsp_msg": "계속 조회시 다음(연속조회) 버튼을 누르시기 바랍니다."}, self._Meta("C1", "Y", True)),
+            ({"Output_0": {"orr_pbl_amt2": 100_000}, "Output_1": [_row("000660")],
+              "rsp_cd": "00218", "rsp_msg": "계속 조회시 다음(연속조회) 버튼을 누르시기 바랍니다."}, self._Meta("C2", "Y", True)),
+            ({"Output_0": {"orr_pbl_amt2": 100_000}, "Output_1": [_row("281820")],
+              "rsp_cd": "00166", "rsp_msg": "조회가 완료되었습니다."}, self._Meta(None, "N", False)),
+        ]
+        seq = {"i": 0}
+
+        def _call(endpoint, params, *a, **k):
+            res, meta = pages[seq["i"]]
+            seq["i"] += 1
+            return (res, meta) if k.get("want_meta") else res
+
+        nh.call = _call
+        holdings, cash = nh.get_holdings_and_cash()
+        self.assertEqual(sorted(holdings), ["000660", "005930", "281820"],
+                         f"연속조회 페이지 누락: {holdings}")
+        self.assertEqual(cash, 100_000)
+
+        # ② 20페이지를 다 돌아도 cts가 계속 남아 있으면 예외(fail-closed)로 보류
+        def _endless(endpoint, params, *a, **k):
+            res = {"Output_0": {"orr_pbl_amt2": 1}, "Output_1": [_row("005930")], "rsp_cd": "00218",
+                   "rsp_msg": "계속 조회시 다음(연속조회) 버튼을 누르시기 바랍니다."}
+            return (res, self._Meta(f"C{time.time_ns()}", "Y", True)) if k.get("want_meta") else res
+
+        nh.call = _endless
+        with self.assertRaises(RuntimeError):
+            nh.get_holdings_and_cash()
+
+        # ③ cts가 같은 값으로 반복되면 무한루프 대신 중단하고 보류
+        same = {"n": 0}
+
+        def _same(endpoint, params, *a, **k):
+            same["n"] += 1
+            res = {"Output_0": {"orr_pbl_amt2": 1}, "Output_1": [_row("005930")], "rsp_cd": "00218",
+                   "rsp_msg": "계속 조회시 다음(연속조회) 버튼을 누르시기 바랍니다."}
+            return (res, self._Meta("SAME", "Y", True)) if k.get("want_meta") else res
+
+        nh.call = _same
+        with self.assertRaises(RuntimeError):
+            nh.get_holdings_and_cash()
+        self.assertLess(same["n"], 20, "cts 반복을 감지하지 못해 20페이지를 다 돌았습니다")
+
+        # ④ 2페이지 응답 실패 → 부분 목록으로 넘기지 않고 보류
+        def _fail_page2(endpoint, params, *a, **k):
+            if str(k.get("cts") or ""):
+                return ({"rsp_cd": "13642", "rsp_msg": "입력된 일자가 일자 정합성에 맞지 않습니다."}, self._Meta(None, "N", False)) \
+                    if k.get("want_meta") else {"rsp_cd": "13642"}
+            res = {"Output_0": {"orr_pbl_amt2": 1}, "Output_1": [_row("005930")], "rsp_cd": "00218",
+                   "rsp_msg": "계속 조회시 다음(연속조회) 버튼을 누르시기 바랍니다."}
+            return (res, self._Meta("C1", "Y", True)) if k.get("want_meta") else res
+
+        nh.call = _fail_page2
+        with self.assertRaises(RuntimeError):
+            nh.get_holdings_and_cash()
+
+    def test_unfilled_empty_list_with_failure_is_unknown(self):
+        """미체결 조회가 실패해도 Output_0=[]로 오면 '미체결 없음'으로 통과시키지 않는다(VM 실응답 근거)"""
+        nh.DRY_RUN = False
+
+        def _stub(payload):
+            return lambda *a, **k: payload
+
+        nh.call = _stub({"Output_0": [], "rsp_cd": "11512", "rsp_msg": "데이터가 존재하지 않습니다."})
+        self.assertEqual(nh.fetch_unfilled_rows(), [], "실제 정상 0건 응답(11512)을 거부함")
+
+        nh.call = _stub({"Output_0": [], "rsp_cd": "1364", "rsp_msg": "입력된 일자가 일자 정합성에 맞지 않습니다."})
+        self.assertIsNone(nh.fetch_unfilled_rows(), "실패 응답(일자 오류)을 '미체결 없음'으로 통과시킴")
+
+        nh.call = _stub({"rsp_cd": "10006", "rsp_msg": "주문일자 항목을 입력하세요."})
+        self.assertIsNone(nh.fetch_unfilled_rows(), "응답 블록 없는 실패를 '미체결 없음'으로 통과시킴")
+
+        nh.call = _stub({"Output_0": []})
+        self.assertIsNone(nh.fetch_unfilled_rows(), "판정 불가한 빈 응답을 '미체결 없음'으로 통과시킴")
+
+        rows = [{"iem_cd": "005930", "sby_dit_cd_nm": "매수 주문", "orr_qty": 2, "tot_cns_qty": 0, "ny_cns_qty": 2}]
+        nh.call = _stub({"Output_0": rows, "rsp_cd": "00166", "rsp_msg": "조회가 완료되었습니다."})
+        self.assertEqual(nh.fetch_unfilled_rows(), rows, "정상 미체결 목록을 거부함")
+
+    # ---------------- 환경변수 네임스페이스 ----------------
+    def test_risk_per_trade_pct_env_namespace_nh(self):
+        keep = {k: os.environ.get(k) for k in ("NH_RISK_PER_TRADE_PCT", "RISK_PER_TRADE_PCT")}
+        try:
+            for k in keep:
+                os.environ.pop(k, None)
+            self.assertAlmostEqual(nh.env_risk_per_trade_pct(0.6), 0.6)
+            os.environ["RISK_PER_TRADE_PCT"] = "0.35"           # 같은 .env의 업비트 값
+            self.assertAlmostEqual(nh.env_risk_per_trade_pct(0.6), 0.35)
+            os.environ["NH_RISK_PER_TRADE_PCT"] = "0.6"        # NH 전용 값이 우선
+            self.assertAlmostEqual(nh.env_risk_per_trade_pct(0.6), 0.6,
+                                   msg="업비트 값(0.35)이 NH(0.6)를 덮어씀")
+            os.environ["NH_RISK_PER_TRADE_PCT"] = "not-a-number"
+            self.assertAlmostEqual(nh.env_risk_per_trade_pct(0.6), 0.6)
+            self.assertAlmostEqual(nh.RISK_PER_TRADE_PCT, 0.6,
+                                   msg=f"NH 기본 허용손실이 0.6%가 아님: {nh.RISK_PER_TRADE_PCT}")
+        finally:
+            for k, v in keep.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 if __name__ == "__main__":
     unittest.main()

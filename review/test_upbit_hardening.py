@@ -247,6 +247,40 @@ class FakeClose(list):
     def mean(self):
         return (sum(list(self)) / float(len(self))) if len(self) else 0.0
 
+    # 1시간봉 20EMA·변동폭 계산 테스트용 pandas Series 흉내(2026-12-01)
+    def ewm(self, span=20, adjust=False):
+        return _Ewm(self, span)
+
+    def replace(self, old, new):
+        return FakeClose([new if v == old else v for v in list(self)])
+
+    def __sub__(self, other):
+        return FakeClose([a - b for a, b in zip(list(self), list(other))])
+
+    def __truediv__(self, other):
+        out = []
+        for a, b in zip(list(self), list(other)):
+            try:
+                out.append(float(a) / float(b))
+            except ZeroDivisionError:
+                out.append(float("nan"))
+        return FakeClose(out)
+
+
+class _Ewm:
+    """pandas `Series.ewm(...).mean()`처럼 'EMA 시리즈'를 돌려주는 테스트 스텁."""
+
+    def __init__(self, values, span):
+        alpha = 2.0 / (float(span) + 1.0)
+        prev = None
+        self._out = []
+        for v in list(values):
+            prev = float(v) if prev is None else prev + alpha * (float(v) - prev)
+            self._out.append(prev)
+
+    def mean(self):
+        return FakeClose(self._out)
+
 
 class FakeDF:
     def __init__(self, price):
@@ -2953,6 +2987,146 @@ def test_night_defense_halves_entry_upbit():
     assert "[최소진입]" in out2, out2[-400:]
 
 
+# =====================================================================
+# 2026-12-01 레퍼런스 보완(ChatGPT·제미나이) + 셋톡 키링#352·부이#353
+# =====================================================================
+def _ohlcv_df(closes, highs=None, lows=None, opens=None):
+    """1시간봉 스텁: ewm·iloc·사칙연산을 지원하는 FakeClose로 OHLCV 프레임을 만든다."""
+    closes = [float(c) for c in closes]
+    return {
+        "open": FakeClose(list(opens) if opens else list(closes)),
+        "high": FakeClose(list(highs) if highs else [c + 1.0 for c in closes]),
+        "low": FakeClose(list(lows) if lows else [c - 1.0 for c in closes]),
+        "close": FakeClose(list(closes)),
+        "volume": FakeClose([1000.0] * len(closes)),
+    }
+
+
+def test_analyze_1h_regime_uses_confirmed_bars_only_upbit():
+    """1시간봉 추세·변동성 판정은 확정봉([:-1])만 쓴다 — 형성 중 봉이 판정을 흔들지 않는다"""
+    reset()
+    orig_ohlcv = _pyupbit.get_ohlcv
+    try:
+        # ① 형성 중 마지막 봉이 폭락해도 확정봉은 상승추세 → True
+        rising = [90.0 + i for i in range(30)] + [5.0]      # 확정 30봉 우상향 + 형성봉 5
+        _pyupbit.get_ohlcv = lambda t, interval="minute60", count=31: _ohlcv_df(rising)
+        uptrend, vol_scale = up.analyze_1h_regime("KRW-A")
+        assert uptrend is True, "형성 중 봉(폭락)을 20EMA·추세에 섞어 확정 상승추세를 놓쳤음"
+        assert vol_scale == 1.0, f"변동성 배율이 1.0이 아님: {vol_scale}"
+
+        # ② 형성 중 마지막 봉이 폭등해도 확정봉은 하락추세 → False
+        falling = [130.0 - i for i in range(30)] + [999.0]
+        _pyupbit.get_ohlcv = lambda t, interval="minute60", count=31: _ohlcv_df(falling)
+        uptrend2, _ = up.analyze_1h_regime("KRW-B")
+        assert uptrend2 is False, "형성 중 봉(폭등)을 보고 하락추세를 상승추세로 판정함"
+
+        # ③ 확정봉이 20개 미만이면 fail-closed (판정 불가 → 신규 매수 보류)
+        _pyupbit.get_ohlcv = lambda t, interval="minute60", count=31: _ohlcv_df([100.0] * 20)
+        assert up.analyze_1h_regime("KRW-C") == (False, 0.0), "확정봉 부족인데 판정을 돌려줌"
+        _pyupbit.get_ohlcv = lambda t, interval="minute60", count=31: None
+        assert up.analyze_1h_regime("KRW-D") == (False, 0.0), "시세 없음인데 판정을 돌려줌"
+
+        # ④ 변동성: 확정 마지막 봉 변동폭이 평균의 3배 초과면 주문비율 0(진입 보류)
+        closes = [100.0] * 29 + [102.0, 101.0]          # 확정 30봉(마지막 확정봉 102) + 형성봉
+        highs = [100.5] * 29 + [142.0, 102.0]
+        lows = [99.5] * 29 + [62.0, 100.0]
+        _pyupbit.get_ohlcv = lambda t, interval="minute60", count=31: _ohlcv_df(
+            closes, highs=highs, lows=lows, opens=closes)
+        _trend, vol_scale2 = up.analyze_1h_regime("KRW-E")
+        assert vol_scale2 == 0.0, f"확정봉 변동폭 급등(3배 초과)을 걸러내지 못함: {vol_scale2}"
+        # 형성 중인 마지막 봉만 큰 변동이면 확정 변동성은 그대로다(진행봉은 제외)
+        closes2 = [100.0] * 30 + [101.0]
+        highs2 = [100.5] * 30 + [200.0]
+        lows2 = [99.5] * 30 + [20.0]
+        _pyupbit.get_ohlcv = lambda t, interval="minute60", count=31: _ohlcv_df(
+            closes2, highs=highs2, lows=lows2, opens=closes2)
+        _trend2, vol_scale3 = up.analyze_1h_regime("KRW-F")
+        assert vol_scale3 == 1.0, f"형성봉 변동폭을 확정 변동성에 섞음: {vol_scale3}"
+    finally:
+        _pyupbit.get_ohlcv = orig_ohlcv
+
+
+def test_risk_per_trade_pct_env_namespace_upbit():
+    """업비트는 UPBIT_RISK_PER_TRADE_PCT 우선(0.35) → 공용 RISK_PER_TRADE_PCT → 기본값 순으로 읽는다"""
+    import os as _os
+    keep = {k: _os.environ.get(k) for k in ("UPBIT_RISK_PER_TRADE_PCT", "RISK_PER_TRADE_PCT")}
+    try:
+        for k in keep:
+            _os.environ.pop(k, None)
+        assert up.env_risk_per_trade_pct(0.35) == 0.35, "기본값이 0.35가 아님"
+        _os.environ["RISK_PER_TRADE_PCT"] = "0.6"            # 같은 .env에 NH 값이 있어도
+        assert up.env_risk_per_trade_pct(0.35) == 0.6, "공용 값(하위 호환)을 읽지 않음"
+        _os.environ["UPBIT_RISK_PER_TRADE_PCT"] = "0.35"     # 업비트 전용 값이 우선
+        assert up.env_risk_per_trade_pct(0.35) == 0.35, "NH 값(0.6)이 업비트(0.35)를 덮어씀"
+        _os.environ["UPBIT_RISK_PER_TRADE_PCT"] = ""          # 빈 값이면 공용 값으로 폴백
+        assert up.env_risk_per_trade_pct(0.35) == 0.6, "빈 전용 값에서 공용 값 폴백 실패"
+        _os.environ["UPBIT_RISK_PER_TRADE_PCT"] = "abc"       # 숫자 아님 → 기본값
+        assert up.env_risk_per_trade_pct(0.35) == 0.35, "잘못된 값에서 기본값 폴백 실패"
+        assert up.RISK_PER_TRADE_PCT == 0.35, f"업비트 기본 허용손실이 0.35%가 아님: {up.RISK_PER_TRADE_PCT}"
+    finally:
+        for k, v in keep.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+
+
+def test_rotation_exit_sets_profit_reentry_cooldown_upbit():
+    """30/45분 기회비용 회전 청산도 익절 마감 → 30분 재진입 잠금 적용"""
+    reset()
+    assert up.profit_reentry_blocked("KRW-RT") is False
+    fake = FakeUpbit(cash=0.0, balances={"RT": [100.0, 1_000.0]}, price=1_012.0)   # +1.2%
+    up.upbit = fake
+    quotes({"KRW-RT": 1_012.0})
+    up.bot_managed_qty["KRW-RT"] = 100.0
+    up.trailing_state["KRW-RT"] = _rot_state(46)
+    out = capture_stdout(lambda: up.monitor_positions({"KRW-RT": {"qty": 100.0, "avg_price": 1_000.0}}))
+    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert sells, f"46분 +1.2%인데 회전 청산이 없음: {out[-300:]}"
+    assert up.profit_reentry_blocked("KRW-RT") is True, "회전 청산 후 30분 재진입 잠금이 걸리지 않음"
+    assert up.profit_reentry_blocked("KRW-RT", now_ts=time.time() + 1801) is False, "30분 뒤에도 잠김"
+
+
+def test_orderbook_requires_five_units_upbit():
+    """호가 응답이 5호가 미만이면 불완전 응답으로 보고 None(fail-closed)"""
+    reset()
+    orig_ob = getattr(_pyupbit, "get_orderbook", None)
+
+    def _units(n):
+        return [{"ask_price": 1_000.0 + i, "ask_size": 10.0, "bid_price": 999.0 - i, "bid_size": 9.0}
+                for i in range(n)]
+
+    try:
+        _pyupbit.get_orderbook = lambda t, **k: [{"orderbook_units": _units(4)}]
+        assert up.get_orderbook_metrics("KRW-OB") is None, "4호가 불완전 응답을 지표로 계산함"
+        _pyupbit.get_orderbook = lambda t, **k: [{"orderbook_units": _units(5)}]
+        m = up.get_orderbook_metrics("KRW-OB")
+        assert m and abs(m["ask_qty_5"] - 50.0) < 1e-9, f"5호가 정상 응답을 거부함: {m}"
+        _pyupbit.get_orderbook = lambda t, **k: [{"orderbook_units": _units(2)}]
+        assert up.get_orderbook_metrics("KRW-OB") is None, "2호가 응답 통과"
+    finally:
+        if orig_ob is None:
+            del _pyupbit.get_orderbook
+        else:
+            _pyupbit.get_orderbook = orig_ob
+
+
+def test_vwap_nan_current_price_blocks_entry_upbit():
+    """VWAP 비교 현재가가 NaN·0이면 'VWAP 위'로 통과시키지 않고 트랙 A 진입을 보류한다"""
+    reset()
+    series = [100.0 + i for i in range(50)] + [float("nan")]
+    price = float("nan")
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-NAN", series, price)
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-NAN"]))
+    finally:
+        restore()
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
+        f"VWAP 비교 현재가가 NaN인데 트랙 A 매수함: {fake.account_calls}"
+    assert "[시세비정상]" in out, out[-400:]
+
 
 if __name__ == "__main__":
     tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
@@ -3073,6 +3247,11 @@ if __name__ == "__main__":
         ("㉑ 트랙 A VWAP 위 진입 필터", test_vwap_above_filter_for_track_a_upbit),
         ("㉑ 익절 30분 재진입 금지·이후 허용", test_profit_exit_reentry_cooldown_30min_upbit),
         ("㉑ KST 02~07시 야간 반비중", test_night_defense_halves_entry_upbit),
+        ("㉒ 1시간봉 추세·변동성 확정봉 기준", test_analyze_1h_regime_uses_confirmed_bars_only_upbit),
+        ("㉒ RISK_PER_TRADE_PCT 네임스페이스 분리", test_risk_per_trade_pct_env_namespace_upbit),
+        ("㉒ 회전 청산 후 30분 재진입 잠금", test_rotation_exit_sets_profit_reentry_cooldown_upbit),
+        ("㉒ 호가 5호가 미만 불완전 응답 거부", test_orderbook_requires_five_units_upbit),
+        ("㉒ VWAP NaN 현재가 진입 보류", test_vwap_nan_current_price_blocks_entry_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

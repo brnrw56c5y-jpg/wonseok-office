@@ -99,6 +99,20 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
      보유·오버나이트 종목의 갑 손절·감시는 그대로 수행한다.
   41) 트랙 A 상한 축소: MAX_CHANGE_PCT 12% → **10%**(+10% 초과 과열주는 추격하지 않는다).
   42) 트랙 A 거래량 패턴: 1분봉 반등 확인에 '눌림 구간 거래량 수축 → 반등 봉에서 직전 봉 대비 재증가'를 추가로 요구한다.
+- 레퍼런스 보완·리뷰 반영(2026-12-01: ChatGPT 단타 봇 레퍼런스 · 제미나이 실전 단타 봇 2건 · 셋톡 키링#352·부이#353):
+  43) KRX 7단계 호가 단위를 경계값까지 재정렬하고(2,000→5 / 5,000→10 / 20,000→50 / 50,000→100 / 200,000→500 / 500,000→1,000),
+     지정가 주문도 place_order에서 호가 단위로 내림 정렬해 호가에 없는 가격이 나가지 않게 한다.
+  44) `RISK_PER_TRADE_PCT` 네임스페이스 분리: `NH_RISK_PER_TRADE_PCT` → `RISK_PER_TRADE_PCT`(공용·하위 호환) → 0.6 순서로 읽어
+     같은 `.env`를 쓰는 업비트 봇(0.35%)과 값이 서로 덮지 않게 한다.
+  45) VI·거래정지 제외: 현재가 응답(UNT)의 `vi_type_code`(1=VI발동 KRX·2=NXT)·`sltr_yn`(Y=정리매매)만 보고 `[VI발동제외]`로 신규 매수를 건너뛴다.
+     필드가 없거나 조회 실패면 `[VI미확인]` 1시간 1회 경고 후 기존 필터 유지(진입 차단 아님·매도는 정상).
+  46) 트랙 A 반등 확인 우회 버그 수정: 가격이 올랐더라도(cur > prev) pullback_volume=True면 분봉 반등·눌림 거래량 패턴을 반드시 통과한다.
+  47) 매도벽 빈 호가 방어: 매도·매수 1~5호가 잔량이 모두 0인 불완전 응답은 '벽 없음'으로 통과시키지 않고 `[매도벽미확인]` 경로로 보낸다.
+  48) 잔고 연속조회 완결성: cts(연속조회 키)·has_next가 남아 있는데 페이지가 끊기거나(20페이지·cts 반복·2페이지 이후 실패),
+     실패 응답(`[잔고불완전]`)으로 행이 비면 부분 목록으로 보유를 판단하지 않고 이번 순회를 보류한다(RuntimeError).
+     부분 목록을 그대로 쓰면 페이지에 없는 동봇 보유주가 `장외 매도`로 오인돼 trailing_state·bot_managed_qty가 삭제될 수 있다.
+  49) 미체결 조회 최상위 성공 확인: `Output_0`이 빈 배열이어도 rsp_msg/rsp_cd가 실패(예: 13642 ‘일자가 정합성에 맞지 않습니다’)면
+     None(알 수 없음)을 돌려 '미체결 없음'으로 통과시키지 않는다. VM 실응답의 정상 0건은 rsp_cd 11512 ‘데이터가 존재하지 않습니다.’이다.
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
@@ -135,7 +149,23 @@ MAX_BUDGET_PER_STOCK = 250_000   # 종목당 매수 금액 (원) — '25만 원 
 # (손절폭 2.5% + 비용 0.22% + 예상슬리피지 0.18% = 2.90%)로 나눈 금액을 상한으로 쓴다.
 # 120만 × 0.6% = 7,200원 → 7,200 ÷ 2.90% ≈ 248,275원 → 25만 원 × 4종목 = 100만 원(시드 120만 중 예비현금 20만)과 정렬.
 NH_SEED_KRW = int(os.getenv("NH_SEED_KRW", "1200000") or 1_200_000)   # 실계좌 운용 시드(원)
-RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.6") or 0.6)  # 거래당 허용 손실(% of 시드)
+def env_risk_per_trade_pct(default: float, specific_key: str = "NH_RISK_PER_TRADE_PCT") -> float:
+    """거래당 허용 손실(%)을 환경변수에서 읽는다 — 봇별 네임스페이스 우선(2026-12-01).
+
+    NH·업비트 봇이 같은 `.env`를 쓰면 `RISK_PER_TRADE_PCT` 하나로는 0.6%(NH)과 0.35%(업비트)가
+    서로 덮어쓴다. 그래서 `NH_RISK_PER_TRADE_PCT` → `RISK_PER_TRADE_PCT`(하위 호환) → 기본값 순으로
+    먼저 읽는다. 값이 비었거나 숫자가 아니면 기본값으로 안전 폴백한다.
+    """
+    raw = os.getenv(specific_key) or os.getenv("RISK_PER_TRADE_PCT") or ""
+    try:
+        val = float(raw) if str(raw).strip() else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+    return val if (math.isfinite(val) and val > 0) else float(default)
+
+
+# 거래당 허용 손실(% of 시드): NH_RISK_PER_TRADE_PCT 우선, 없으면 RISK_PER_TRADE_PCT(공용), 기본 0.6
+RISK_PER_TRADE_PCT = env_risk_per_trade_pct(0.6)
 EXPECTED_SLIPPAGE_PCT = 0.18      # 리스크 산식에 넣는 예상 슬리피지(%p) — 시장가 손절 체결 여유
 MAX_TOTAL_RISK_PCT = 2.5          # 동시 포지션(보유+미체결 매수) 총예상손실 한도(% of 시드) = 30,000원
 MIN_SHARES_PER_TRADE = 2          # 산출 예산으로 2주 미만이면 절반 익절이 불가해 스킵
@@ -362,9 +392,18 @@ def today_str_now() -> str:
 
 
 def krx_tick_size(price) -> int:
-    """KRX(한국 주식) 호가 단위(2023 호가단위 개편 기준)."""
-    p = int(float(price or 0))
-    if p < 2_000:
+    """KRX(한국 주식) 정규시장 7단계 호가 단위(2023 호가단위 개편 기준).
+
+    경계값을 재정렬해 정확히 맞춘다(2026-12-01):
+      2천 미만 1 · 5천 미만 5 · 2만 미만 10 · 5만 미만 50 · 20만 미만 100 · 50만 미만 500 · 50만 이상 1,000
+    → 경계값 자체는 **상위 단계**에 속한다(2,000→5, 5,000→10, 20,000→50, 50,000→100, 200,000→500, 500,000→1,000).
+    숫자가 아니거나 0 이하·NaN·inf면 1원(가장 촘촘한 단위)로 안전 처리한다.
+    """
+    try:
+        p = float(price)
+    except (TypeError, ValueError):
+        return 1
+    if not math.isfinite(p) or p < 2_000:
         return 1
     if p < 5_000:
         return 5
@@ -380,13 +419,22 @@ def krx_tick_size(price) -> int:
 
 
 def floor_to_krx_tick(price) -> int:
-    """KRX 호가 단위로 내림(지시서 4-2). 반올림하면 호가에 없는 가격이 된다."""
+    """KRX 호가 단위로 내림(지시서 4-2). 반올림하면 호가에 없는 가격이 된다.
+
+    숫자가 아니거나 0 이하·NaN·inf면 0을 돌린다(호가로 만들 수 없는 값 → 호출부가 거래를 보류).
+    """
     try:
-        d = Decimal(str(float(price)))
-        t = Decimal(int(krx_tick_size(price)))
+        val = float(price)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(val):
+        return 0
+    try:
+        d = Decimal(str(val))
+        t = Decimal(int(krx_tick_size(val)))
         return int((d / t).to_integral_value(rounding=ROUND_DOWN) * t)
     except Exception:
-        return int(float(price or 0))
+        return 0
 
 
 def compute_net_pnl(avg_price, fill_price, qty) -> dict:
@@ -1264,8 +1312,28 @@ def restore_pending_orders(saved_pending: dict):
         print(f"[재시작] 저장된 미체결 주문 {restored}건을 보유 한도 계산에 반영합니다.")
 
 
+def _ok_empty_response(rsp_cd, rsp_msg) -> bool:
+    """'조회 결과 0건'을 뜻하는 정상 응답인지 판단한다(2026-12-01 VM 실응답 근거).
+
+    실응답으로 확인한 정상 빈 응답:
+      - `rsp_cd 11512` / `rsp_msg '데이터가 존재하지 않습니다.'` … 미체결 조회 0건
+      - `rsp_cd 00000` / `00166` / `00218` … ‘조회가 완료되었습니다’·‘계속 조회…’
+    실패 응답도 `Output_0`이 비어 올 수 있으므로(예: 13642 ‘일자가 정합성에 맞지 않습니다’) 메시지를 함께 본다.
+    판단이 서지 않는 코드는 None(모름)으로 돌리도록 호출부가 처리한다.
+    """
+    code = str(rsp_cd or "").strip()
+    msg = str(rsp_msg or "").strip()
+    if any(k in msg for k in ("완료", "존재하지 않습니다", "데이터가 없습니다")):
+        return True
+    return code in ("00000", "00166", "00218", "11512")
+
+
 def fetch_unfilled_rows():
-    """계좌의 미체결 주문 목록(Output_0 배열). 조회 실패/불가면 None(=알 수 없음)"""
+    """계좌의 미체결 주문 목록(Output_0 배열). 조회 실패/불가면 None(=알 수 없음)
+
+    `Output_0`이 빈 배열이어도 **최상위 응답(rsp_cd·rsp_msg)이 실패면 None**을 돌린다
+    (실패 응답을 '미체결 없음'으로 통과시키면 중복 주문·한도 초과가 생긴다 — 2026-12-01 보완).
+    """
     if not account_access_allowed():
         print("[DRY_RUN] 계좌 미체결 주문 조회 생략")
         return None
@@ -1284,14 +1352,24 @@ def fetch_unfilled_rows():
     rows = res.get("Output_0")
     if isinstance(rows, dict):
         rows = [rows]
+    rsp_cd = res.get("rsp_cd")
+    rsp_msg = str(res.get("rsp_msg", "") or "")
+    if isinstance(rows, list) and rows:
+        return rows
+    # 여기서부턴 '행이 없음' — 성공(0건)인지 실패인지 최상위 응답으로 가린다
+    if any(w in rsp_msg for w in ("오류", "실패", "거부", "불가", "부족", "맞지 않습니다", "입력하세요")):
+        print(f"[미체결조회] 조회 실패([{rsp_cd}] {rsp_msg}) → 미체결 '없음'으로 단정하지 않음")
+        return None
     if rows is None:
-        # 응답 블록은 데이터가 있을 때만 내려온다 → 오류 메시지가 아니면 '조회 0건(미체결 없음)'으로 본다
-        rsp_msg = str(res.get("rsp_msg", "") or "")
-        if any(w in rsp_msg for w in ("오류", "실패", "거부", "불가", "부족")):
-            print(f"[미체결조회] 조회 실패: {rsp_msg}")
-            return None
-        return []
-    return rows
+        # 응답 블록 없음: 정상 빈 조회 문구·코드일 때만 '미체결 없음'으로 본다
+        if _ok_empty_response(rsp_cd, rsp_msg):
+            return []
+        print(f"[미체결조회] 응답 블록 없음·판정불가([{rsp_cd}] {rsp_msg}) → 미체결 '없음'으로 단정하지 않음")
+        return None
+    if not _ok_empty_response(rsp_cd, rsp_msg):
+        print(f"[미체결조회] 빈 목록이지만 정상 0건으로 볼 수 없음([{rsp_cd}] {rsp_msg}) → 판단 불가")
+        return None
+    return []
 
 
 def sync_unfilled_orders_from_account() -> int:
@@ -2383,6 +2461,7 @@ _LAST_QUOTE_DEPTH: dict[str, tuple[float, float, float]] = {}   # code -> (ts, �
 _VWAP_CACHE: dict[str, tuple[float, float | None]] = {}          # code -> (ts, 당일 VWAP)
 _SELL_WALL_WARN_TS = {"ts": 0.0}                                # 호가 잔량 미확인 경고 쓰로틈(1시간 1회)
 _OPENING_QUIET_LOGGED = {"logged": False}                        # [장초반대기] 로그 중복 방지
+_VI_WARN_TS = {"ts": 0.0}                                        # VI 정보 미확인 경고 쓰로틀(1시간 1회)
 
 
 def _record_quote_depth(code: str, o0: dict) -> None:
@@ -2391,6 +2470,7 @@ def _record_quote_depth(code: str, o0: dict) -> None:
     NH 현재가 API는 askp_rsqn1~10·bidp_rsqn1~10·total_askp_rsqn·total_bidp_rsqn을 함께 돌려주므로
     호가 전용 엔드포인트 없이도 매도벽(불군형)을 판단할 수 있다(2026-12-01 VM 실생 응답으로 확인).
     조회 실패나 잔량 부재면 저장하지 않는다 → 호출부는 '모름'으로 보고 안전 폴백한다.
+    매수·매도 잔량이 모두 0인 불완전 응답(빈 문자열·필드 누락 등)도 '벽 없음'이 아니라 '모름'으로 본다(2026-12-01).
     """
     try:
         ask = 0.0
@@ -2406,6 +2486,9 @@ def _record_quote_depth(code: str, o0: dict) -> None:
                 return
             ask += av
             bid += bv
+        if ask <= 0 and bid <= 0:
+            # 호가가 통째로 비어 있는 응답 → [매도벽미확인] 경로로 보낸다(거짓 '벽 없음' 통과 방지)
+            return
         _LAST_QUOTE_DEPTH[str(code)] = (time.time(), ask, bid)
     except Exception:
         return
@@ -2426,12 +2509,14 @@ def is_sell_wall_nh(code: str, ratio: float = SELL_WALL_RATIO) -> bool | None:
     """거대 매도벽 여부: 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × ratio.
 
     True = 진입 스킵, False = 진입 허용, None = 호가 잔량을 몰라 판단 불가(호출부가 경고 후 기존 필터 유지).
-    매수 잔량이 0이면 비교가 불가능하므로 장벽으로 본다.
+    매수 잔량이 0이면 비교가 불가능하므로 장벽으로 본다. 매도·매수 모두 0인 불완전 응답은 '모름'(None).
     """
     depth = get_nh_depth(code)
     if depth is None:
         return None
     ask, bid = depth
+    if ask <= 0 and bid <= 0:
+        return None
     if ask <= 0:
         return False
     if bid <= 0:
@@ -2561,6 +2646,43 @@ def get_nh_quote_with_open(code: str) -> tuple[int, int, int]:
     return cur, high, open_p
 
 
+def check_vi_halt_nh(code: str) -> dict:
+    """VI(변동성완화장치) 발동·정리매매 종목을 신규 매수에서 제외할지 판정한다(2026-12-01).
+
+    실제 VM 응답으로 확인한 필드만 쓴다:
+      - `Output_2.vi_type_code` : VI거래중지여부 (0.정상 / 1.VI발동(KRX) / 2.VI발동(NXT), UNT 조회 시에만 내려온다)
+      - `Output_0.sltr_yn`       : 정리매매여부 (Y.정리매매종목)
+    VI 발동 중에는 접속매매 대신 단일가매매가 돌아 지정가 주문이 호가에서 대기하므로,
+    미체결이 쌓여 중복 주문·슬리피지 위험이 커진다 → 신규 매수만 제외한다(매도는 정상).
+
+    반환: {"halted": 진입제외, "unknown": 판단불가(필드 없음·조회 실패), "note": 로그용 사유}
+    모의서버·조회 실패·필드 부재는 `unknown=True`로 돌리고, 호출부는 기존 필터로 진행한다(매도벽미확인과 동일 정책).
+    """
+    if USE_MOCK:
+        return {"halted": False, "unknown": True, "note": "모의서버(VI 필드 미확인)"}
+    try:
+        res = call("/krstock/quote/v1/currentPrice", {"iem_cd": code, "market_cd": "UNT"})
+    except Exception as e:
+        return {"halted": False, "unknown": True, "note": f"VI 조회 실패({type(e).__name__}: {e})"}
+    if not isinstance(res, dict):
+        return {"halted": False, "unknown": True, "note": "VI 응답 형식 이상"}
+    o0 = res.get("Output_0")
+    o2 = res.get("Output_2")
+    o0 = o0 if isinstance(o0, dict) else {}
+    o2 = o2 if isinstance(o2, dict) else {}
+    vi_raw = o2.get("vi_type_code")
+    vi = str(vi_raw).strip() if vi_raw is not None else ""
+    sltr = str(o0.get("sltr_yn") or "").strip().upper()
+    if vi in ("1", "2"):
+        kind = "KRX" if vi == "1" else "NXT"
+        return {"halted": True, "unknown": False, "note": f"VI발동({kind}, vi_type_code={vi})"}
+    if sltr == "Y":
+        return {"halted": True, "unknown": False, "note": "정리매매종목(sltr_yn=Y)"}
+    if vi_raw is None:
+        return {"halted": False, "unknown": True, "note": "vi_type_code 필드 없음"}
+    return {"halted": False, "unknown": False, "note": f"정상(vi_type_code={vi or '0'})"}
+
+
 def get_holdings_and_cash() -> tuple[dict, int]:
     """NH 공식 SDK 잔고 + 예수금 조회 (DRY_RUN에서는 모의 잔고 사용 - 계좌 접근 차단)"""
     if not account_access_allowed():
@@ -2573,6 +2695,9 @@ def get_holdings_and_cash() -> tuple[dict, int]:
     o0 = {}
     cts = None
     cts_flag = None
+    prev_cts = None
+    pages_done = 0
+    complete = False
     for _page in range(20):
         params = {
             "act_no": ACCOUNT_NO,
@@ -2592,8 +2717,12 @@ def get_holdings_and_cash() -> tuple[dict, int]:
         except TypeError:
             res = call("/krstock/inquiry/v1/balance", params)
         ok, msg = is_response_ok(res, "Output_0")
-        if _page == 0 and not ok and not res.get("Output_1"):
-            raise RuntimeError(f"잔고 조회 오류: {msg}")
+        if not ok or (not res.get("Output_1") and not _ok_empty_response(res.get("rsp_cd"), res.get("rsp_msg"))):
+            # 2페이지 이후 응답이 실패하면 앞 페이지 목록만으로 보유를 판단해선 안 된다
+            #  (부분 목록에 없는 봇 보유주가 '장외 매도'로 오인돼 추적이 삭제되는 것을 막는다)
+            # 실패 응답은 Output_1도 비어 오므로(실응답: 13642 ‘일자 정합성’) 완료·계속·0건 문구일 때만 통과시킨다.
+            print(f"[잔고불완전] {_page + 1}페이지 조회 실패({msg}) → 부분 목록으로 판단하지 않고 이번 순회 보류")
+            raise RuntimeError(f"잔고 연속조회 {_page + 1}페이지 실패: {msg}")
         if _page == 0:
             o0 = res.get("Output_0") or {}
             if isinstance(o0, list):
@@ -2602,10 +2731,22 @@ def get_holdings_and_cash() -> tuple[dict, int]:
         if isinstance(page_items, dict):
             page_items = [page_items]
         all_items.extend(page_items)
+        pages_done += 1
         cts = getattr(meta, "cts", None) if meta is not None else None
         cts_flag = getattr(meta, "cts_flag", None) if meta is not None else None
-        if not cts or str(cts_flag) != "Y":
+        has_next = bool(getattr(meta, "has_next", False)) if meta is not None else False
+        more = (str(cts_flag) == "Y") or has_next
+        if not more or not cts:
+            complete = True
             break
+        if prev_cts is not None and str(cts) == str(prev_cts):
+            print(f"[잔고불완전] 연속조회 키(cts)가 {_page + 1}페이지에서 반복됨 → 무한루프 방지 중단·부분 목록 무시")
+            break
+        prev_cts = cts
+    if not complete:
+        print(f"[잔고불완전] 연속조회가 {pages_done}페이지에서 끝나지 않았습니다(cts 남아 있음) → "
+              f"누락 종목이 포지션 추적에서 빠지지 않게 이번 순회 보류")
+        raise RuntimeError(f"잔고 연속조회 미완료({pages_done}페이지 조회 후 cts 남음)")
     cash = int(float(o0.get("orr_pbl_amt2") or o0.get("orr_pbl_amt1") or o0.get("drn_pbl_amt") or o0.get("ord_psbl_cash") or o0.get("dca") or o0.get("dnca_tot_amt") or 0))
     holdings = {}
     for item in all_items:
@@ -2661,6 +2802,18 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
 
     endpoint = "/krstock/order/v1/cashBuy" if side == "buy" else "/krstock/order/v1/cashSell"
     is_market = (price == 0)
+    if not is_market:
+        # 지정가도 KRX 7단계 호가 단위로 내림 정렬한다(호가에 없는 가격이면 거래소가 거부한다)
+        aligned = floor_to_krx_tick(price)
+        if aligned <= 0:
+            print(f"[주문거부] {code} 지정가 {price!r} → 호가 단위 정렬 실패(0원) → 주문 취소")
+            out["blocked"] = True
+            out["error"] = "invalid_price"
+            return out
+        if int(aligned) != int(float(price)):
+            print(f"[호가정렬] {code} {side.upper()} 주문가 {int(float(price)):,}원 → "
+                  f"KRX 호가단위 {aligned:,}원(내림)")
+        price = int(aligned)
     payload = {
         "act_no": ACCOUNT_NO,
         "iem_cd": code,
@@ -3457,11 +3610,12 @@ def _minute_bar_bounce_confirmed(code: str, pullback_volume: bool = False) -> bo
 def is_bounce_confirmed(code: str, cur: int, pullback_volume: bool = False) -> bool:
     """직전 신선한 관측(180초 이내) 대비 '실제 가격 상승'이 확인됐는지 판단한다(지시서 3-1).
 
-    - `cur > prev` (엄격한 상승) → 통과
+    - `cur > prev` (엄격한 상승) → 통과(트랙 B)
     - `cur == prev` (가격 유지) → 직전 1분봉 양봉 + 직전 봉 고가 회복 + 거래량 동반(+눌림 거래량 패턴)일 때만 통과
     - `cur < prev` (하락) → 불통과
     - 관측이 180초보다 오래됐거나 첫 관측이면 불통과(신선도 유지)
-    - pullback_volume=True는 트랙 A(주도주 눌림)에서만 쓴다 — 가격이 그대로여도 거래량 수축→재증가까지 본다.
+    - pullback_volume=True(트랙 A 주도주 눌림)면 **가격이 올랐더라도** 분봉 반등 + 어락 거래량 패턴을 반드시 통과해야 한다
+      (기존에는 cur > prev이면 즉시 True를 돌려줘 트랙 A의 눌림 거래량 검사가 통째로 우회됐다 — 2026-12-01 수정).
     """
     now_ts = time.time()
     prev = _prev_scan_prices.get(code)
@@ -3471,10 +3625,16 @@ def is_bounce_confirmed(code: str, cur: int, pullback_volume: bool = False) -> b
     prev_p, prev_ts = prev
     if (now_ts - prev_ts) > BOUNCE_MAX_AGE_SEC:
         return False
+    if pullback_volume:
+        # 트랙 A는 가격 상승만으로 통과하지 않는다 — 눌림 거래량 수축→반등 재증가 패턴을 반드시 본다.
+        ok = _minute_bar_bounce_confirmed(code, pullback_volume=True)
+        if not ok and cur > prev_p:
+            print(f"[눌림거래량제외] {code} 가격 {prev_p:,}→{cur:,} 상승이지만 분봉·눌림거래량 패턴 미충족 → 트랙 A 진입 보류")
+        return ok
     if cur > prev_p:
         return True
     if cur == prev_p:
-        return _minute_bar_bounce_confirmed(code, pullback_volume=pullback_volume)
+        return _minute_bar_bounce_confirmed(code, pullback_volume=False)
     return False
 
 
@@ -3615,6 +3775,15 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
         ok_entry, tp1_pct, macd_note = entry_strategy_check_nh(code, cur)
         if not ok_entry:
             continue
+        # VI(변동성완화장치)·정리매매 종목은 신규 매수 제외(2026-12-01). 단일가매매 구간 진입은 미체결·중복주문 위험이 크다.
+        #  실제 응답(UNT)의 vi_type_code·sltr_yn만 보고, 필드가 없거나 조회 실패면 기존 필터 유지([VI미확인]).
+        vi = check_vi_halt_nh(code)
+        if vi["halted"]:
+            print(f"[VI발동제외] {c.get('name', code)}({code}) {vi['note']} → 신규 매수 스킵(보유 감시·매도는 정상)")
+            continue
+        if vi["unknown"] and (time.time() - float(_VI_WARN_TS.get("ts", 0) or 0)) >= 3600:
+            print(f"[VI미확인] {code} {vi['note']} → 기존 필터로 진행(진입 차단 아님)")
+            _VI_WARN_TS["ts"] = time.time()
         st = trailing_state.setdefault(code, {"half_sold": False, "trailing_active": False, "peak_pnl": -999.0})
         st["tp1_pct"] = float(tp1_pct)
         # 3순위·2순위: 트랙 기록·진입일(익일 갭 손절 판단)·진입시각(청산요약 보유시간)·종목명(청산요약)
