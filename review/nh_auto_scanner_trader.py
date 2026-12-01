@@ -74,7 +74,7 @@ MIN_CHANGE_PCT = 2.0             # 당일 최소 상승률 (%)
 MAX_CHANGE_PCT = 12.0            # 당일 최대 상승률 (+12%까지 강세주 초입~중반 허용, 거래대금 300억 필터로 잡주 제외)
 MIN_TRADING_VALUE_MILLION = 30_000  # 최소 거래대금 300억원 (백만원 단위: 30,000)
 PULLBACK_MIN_PCT = -3.5          # 당일 고점 대비 눌림 하한 (%)
-PULLBACK_MAX_PCT = -1.5          # 당일 고점 대비 눌림 상한 (%)
+PULLBACK_MAX_PCT = -1.0          # 당일 고점 대비 눌림 상한 (%)
 MARKET_PANIC_PCT = -1.5          # 코스피/코스닥 중 하나라도 이 이하 급락 시 신규 매수 정지 (%)
 MAX_DATA_DELAY_SEC = 5.0         # 시세 응답 지연이 이 초를 넘으면 해당 후보 신규 매수 스킵
 
