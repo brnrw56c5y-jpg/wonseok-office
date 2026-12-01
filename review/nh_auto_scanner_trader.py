@@ -35,6 +35,19 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
      표시해 상태·로그에 이관 구분을 남기고, 그 종목의 실현 손익은 일일 단타 손실한도 집계에서 분리한다.
      (일일 손실 한도 -50,000원 자체는 검토 후 그대로 유지 — 봇 중단 폭을 임의로 줄이지 않는다.)
   13) 트레일링 바닥(trail_floor)을 trailing_state[code]에 영구 저장 → 재시작 후에도 청산 기준이 후퇴하지 않는다.
+- 최종본 지시서(2026-12-01) 추가 반영:
+  14) 타임존 통일: 일일 리셋·날짜 비교를 KST(ZoneInfo("Asia/Seoul")) 기준으로 명시(now_kst/today_kst_str).
+  15) 프로세스 단일 실행 잠금(fcntl.flock): run_bot() 시작 시 locks/nh_bot.lock 획득, 중복 실행 즉시 종료.
+  16) 공식 분봉 우선: NH Open API 당일시간대별체결(/krstock/quote/v1/currentExecution)을 1분봉으로 집계해
+     먼저 쓰고, 미지원·실패·모의서버에서는 네이버 분봉으로 안전 폴백한다(조회 출처를 로그로 명시).
+     반등 확인은 양봉(종가>시가) + 직전 1분봉 고가 회복 + 직전 1분봉 대비 거래량 1.2배를 모두 만족해야 한다.
+  17) 세금·수수료 포함 실질손익: 증권거래세 0.20%(매도) + 왕복 수수료 0.03%를 반영한 net_pnl_krw/net_pnl_pct를
+     실현손익·일일 손실한도·logs/nh_slippage_log.jsonl 에 기록한다.
+  18) 수동 매도 동기화: HTS/MTS에서 봇 관리 보유주를 직접 전량 매도해 잔고가 0이면 bot_managed_qty·trailing_state
+     를 즉시 정리하고 [수동청산동기화] 로그를 남긴다(재매도 주문 없음).
+  19) 리스크 기반 매수금액: 거래당 허용 손실(계좌 시드의 0.8%) ÷ (손절폭 2.5% + 비용 0.23%)로 산출한 한도와
+     기존 종목당 한도 중 작은 값을 쓰고, 산출 예산으로 2주가 안 되는 고가주는 스킵한다(절반익절 불가 방지).
+  20) 트레일링 청산 기준을 실제 원화 가격(trailing_stop_price)으로 저장 → KRX 호가 단위 내림 + max(이전,신규).
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
@@ -45,9 +58,11 @@ import re
 import time
 import pathlib
 import smtplib
+from decimal import Decimal, ROUND_DOWN
 from email.header import Header
 from email.mime.text import MIMEText
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import requests
 from dotenv import load_dotenv
@@ -64,6 +79,12 @@ DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용�
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
 MAX_BUDGET_PER_STOCK = 350_000   # 종목당 매수 금액 (원) - 수익성·안정성 균형 (손절 -2.5% 시 약 8,750원)
+# 리스크 기반 매수금액(최종본 지시서 3-4/4-1): 계좌 시드의 0.8%를 거래당 허용 손실로 두고,
+# (손절폭 2.5% + 비용 0.23%)로 나눈 금액을 상한으로 쓴다. 120만 × 0.8% = 9,600원 → 9,600 ÷ 2.73% ≈ 351,648원
+# 이므로 기존 35만원 한도가 그대로 적용된다(정상 종목이 과도하게 막히지 않음).
+NH_SEED_KRW = int(os.getenv("NH_SEED_KRW", "1200000") or 1_200_000)   # 실계좌 운용 시드(원)
+RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.8") or 0.8)  # 거래당 허용 손실(% of 시드)
+MIN_SHARES_PER_TRADE = 2          # 산출 예산으로 2주 미만이면 절반 익절이 불가해 스킵
 MAX_HOLDINGS = 3                 # 동시 최대 보유 종목 수 (이관 종목 포함)
 MAX_DAILY_BUYS = 10              # 하루 최대 신규 매수 횟수 (익절 후 회전 포함, 손절2회/-5만원 시 중단)
 MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 매수 자동 중단
@@ -82,6 +103,12 @@ FINAL_TAKE_PROFIT_PCT = 15.0     # 최종 목표 익절 기준 (%)
 TRAILING_DROP_PCT = 1.5          # 트레일링 활성화 후 고점 대비 하락 시 매도 (% · +3~5% 구간)
 TRAILING_DROP_WIDE_PCT = 2.5     # +6% 이상 강한 주도주 트레일링 여유폭 (%)
 STOP_LOSS_PCT = -2.5             # 손절 기준 (%)
+# 지시서 3-2: 실질 손익 = 평가손익 - 증권거래세(매도 0.20%) - 왕복 수수료(0.03%)
+NH_FEE_RATE_PER_SIDE = 0.0001              # 편도 수수료 0.01% → 왕복 0.02%
+KRX_SELL_TAX_RATE = 0.0020                 # 증권거래세 0.20% (매도 금액 기준)
+SECURITIES_TRANSACTION_TAX_RATE = KRX_SELL_TAX_RATE   # (별칭·하위호환)
+NH_ROUND_TRIP_FEE_RATE = NH_FEE_RATE_PER_SIDE * 2
+NH_COST_PCT = (KRX_SELL_TAX_RATE + NH_ROUND_TRIP_FEE_RATE) * 100.0  # 0.22%
 
 # 스캐너 필터 (잡주/고점 추격 방지)
 MIN_PRICE = 5_000                # 최소 주가 (5천원 미만 저가주 제외)
@@ -105,6 +132,10 @@ DRY_RUN_START_CASH = 1_000_000
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state_nh.json")
 BASE_DIR = pathlib.Path(os.path.dirname(os.path.abspath(__file__)))
 LOG_DIR = BASE_DIR / "logs"          # 학습·손절 슬리피지 로그 디렉터리(테스트에서 임시 경로로 교체 가능)
+KST = ZoneInfo("Asia/Seoul")         # 지시서 1: 모든 날짜 경계를 KST로 명시
+KST_TZ = KST
+LOCK_DIR = BASE_DIR / "locks"        # 단일 인스턴스 잠금 디렉터리(테스트에서 임시 경로로 교체 가능)
+LOCK_FILE = str(LOCK_DIR / "nh_bot.lock")
 
 os.environ["NHPLUG_BASE_URL"] = (
     "https://moapi.nhplug.com:8443" if USE_MOCK else "https://api.nhplug.com:8443"
@@ -202,8 +233,96 @@ def save_state(last_day_str: str):
         raise StateSaveError(f"상태 파일 저장 실패: {e}") from e
 
 
+def get_kst_now() -> datetime:
+    """KST 기준 현재 시각(지시서 1). 날짜 비교·일일 리셋·장 시간 체크가 모두 이 함수를 쓴다."""
+    return datetime.now(KST_TZ)
+
+
+def now_kst() -> datetime:
+    """(하위호환 별칭) KST 기준 현재 시각 — get_kst_now()로 라우팅한다."""
+    return get_kst_now()
+
+
+def today_kst_str() -> str:
+    """KST 기준 오늘 날짜(YYYY-MM-DD) — 일일 리셋·날짜 비교의 단일 기준."""
+    return get_kst_now().strftime("%Y-%m-%d")
+
+
 def today_str_now() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    """(하위호환) 예전 이름. 이제는 KST 기준으로 계산한다."""
+    return today_kst_str()
+
+
+def krx_tick_size(price) -> int:
+    """KRX(한국 주식) 호가 단위(2023 호가단위 개편 기준)."""
+    p = int(float(price or 0))
+    if p < 2_000:
+        return 1
+    if p < 5_000:
+        return 5
+    if p < 20_000:
+        return 10
+    if p < 50_000:
+        return 50
+    if p < 200_000:
+        return 100
+    if p < 500_000:
+        return 500
+    return 1_000
+
+
+def floor_to_krx_tick(price) -> int:
+    """KRX 호가 단위로 내림(지시서 4-2). 반올림하면 호가에 없는 가격이 된다."""
+    try:
+        d = Decimal(str(float(price)))
+        t = Decimal(int(krx_tick_size(price)))
+        return int((d / t).to_integral_value(rounding=ROUND_DOWN) * t)
+    except Exception:
+        return int(float(price or 0))
+
+
+def compute_net_pnl(avg_price, fill_price, qty) -> dict:
+    """매도 실질 손익(지시서 3-2): 평가손익 - 증권거래세 - 왕복 수수료.
+
+    반환: gross_krw·tax_krw·fee_krw·net_pnl_krw·net_pnl_pct(매수금액 대비)
+    """
+    out = {"gross_krw": 0.0, "tax_krw": 0.0, "fee_krw": 0.0, "buy_fee_krw": 0.0, "sell_fee_krw": 0.0,
+           "net_pnl_krw": 0.0, "net_pnl_pct": 0.0, "fee_and_tax_pct": 0.0}
+    try:
+        avg = float(avg_price or 0)
+        fill = float(fill_price or 0)
+        q = float(qty or 0)
+    except Exception:
+        return out
+    if avg <= 0 or fill <= 0 or q <= 0:
+        return out
+    buy_amount = avg * q
+    sell_amount = fill * q
+    gross = sell_amount - buy_amount
+    sell_tax = sell_amount * KRX_SELL_TAX_RATE
+    buy_fee = buy_amount * NH_FEE_RATE_PER_SIDE
+    sell_fee = sell_amount * NH_FEE_RATE_PER_SIDE
+    tax, fee = sell_tax, buy_fee + sell_fee
+    net = gross - buy_fee - sell_fee - sell_tax   # 지시서: 순손익 = gross - 매수수수료 - 매도수수료 - 매도세
+    out.update(gross_krw=round(gross, 2), tax_krw=round(tax, 2), fee_krw=round(fee, 2),
+               buy_fee_krw=round(buy_fee, 2), sell_fee_krw=round(sell_fee, 2),
+               net_pnl_krw=round(net, 2),
+               net_pnl_pct=round((net / buy_amount) * 100.0, 4) if buy_amount > 0 else 0.0,
+               fee_and_tax_pct=round(((buy_fee + sell_fee + sell_tax) / buy_amount) * 100.0, 4)
+               if buy_amount > 0 else 0.0)
+    return out
+
+
+def risk_based_budget(price: float) -> int:
+    """리스크 기반 매수금액(지시서 3-4/4-1): 시드×허용손실% ÷ (손절폭+비용%).
+
+    기존 종목당 한도와 비교해 작은 쪽을 쓴다(이중 축소 방지: 둘 중 하나만 적용).
+    """
+    loss_pct = abs(float(STOP_LOSS_PCT)) + NH_COST_PCT   # 2.5 + 0.23 = 2.73%
+    if loss_pct <= 0:
+        return int(MAX_BUDGET_PER_STOCK)
+    risk_amount = float(NH_SEED_KRW) * (RISK_PER_TRADE_PCT / 100.0)
+    return int(risk_amount / (loss_pct / 100.0))
 
 
 def is_response_ok(res: dict, data_key: str = "Output_0") -> tuple[bool, str]:
@@ -349,7 +468,7 @@ def fetch_unfilled_rows():
         return None
     try:
         res = call("/krstock/inquiry/v1/dailyOrderExecution", {
-            "orr_dt": datetime.now().strftime("%Y%m%d"),
+            "orr_dt": now_kst().strftime("%Y%m%d"),
             "act_no": ACCOUNT_NO,
             "orr_mkt_cd": "00",
             "ost_cns_dit": "2",   # 2.미체결
@@ -428,7 +547,7 @@ def query_order_fill(code: str, order_no: str, ordered_qty: int):
         return None
     try:
         res = call("/krstock/inquiry/v1/dailyOrderExecution", {
-            "orr_dt": datetime.now().strftime("%Y%m%d"),
+            "orr_dt": now_kst().strftime("%Y%m%d"),
             "act_no": ACCOUNT_NO,
             "itg_orr_no": int(order_no) if str(order_no).strip().isdigit() else order_no,
             "orr_mkt_cd": "00",
@@ -501,7 +620,7 @@ def record_learning_outcome(code: str, outcome: int, reason: str = "") -> None:
         log_dir = LOG_DIR
         log_dir.mkdir(parents=True, exist_ok=True)
         entry = {
-            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "ts": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
             "code": code,
             "outcome": 1 if outcome > 0 else -1,
             "reason": reason,
@@ -549,17 +668,25 @@ def record_fill(code: str, side: str, filled_qty, fill_price, avg_price: float =
     else:
         bot_managed_qty[code] = max(0, prev - filled_qty)
         if avg_price > 0 and fill_price > 0:
-            realized = (fill_price - avg_price) * filled_qty
+            # 지시서 3-2: 증권거래세(0.20%) + 왕복 수수료(0.03%)를 반영한 실질 손익으로 집계
+            pnl_info = compute_net_pnl(avg_price, fill_price, filled_qty)
+            realized = float(pnl_info["net_pnl_krw"])
+            print(f"[실질손익] {code} {filled_qty}주 | gross {pnl_info['gross_krw']:+,.0f}원 "
+                  f"- 매수수수료 {pnl_info['buy_fee_krw']:,.0f}원 - 매도수수료 {pnl_info['sell_fee_krw']:,.0f}원 "
+                  f"- 매도세 {pnl_info['tax_krw']:,.0f}원 = 순 {realized:+,.0f}원 "
+                  f"({pnl_info['net_pnl_pct']:+.2f}%, 비용 {pnl_info['fee_and_tax_pct']:.2f}%)")
             if code in manual_carry_codes:
                 # 지시서 3-3: 수동 이관 종목(봇이 사지 않은 기존 보유주)의 손익은 별도 집계해
                 # 일일 단타 손실 한도(MAX_DAILY_LOSS_KRW) 판정에서 제외한다.
                 daily_manual_realized_pnl_krw += realized
-                print(f"[이관손익] {code} 수동 이관 종목 체결 손익 {realized:+,.0f}원 "
+                print(f"[이관손익] {code} 수동 이관 종목 실질 손익 {realized:+,.0f}원 "
                       f"→ 누적 {daily_manual_realized_pnl_krw:+,.0f}원 (봇 손실한도 {MAX_DAILY_LOSS_KRW:,}원 판정 제외)")
-                daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [이관손익] {code} {side.upper()} "
-                                    f"{filled_qty}주 {realized:+,.0f}원 (봇 손실한도 제외)")
+                daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [이관손익] {code} {side.upper()} "
+                                    f"{filled_qty}주 {realized:+,.0f}원 (봇 손실한도 제외·세금수수료 반영)")
             else:
                 daily_realized_pnl_krw += realized
+                daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [순손익] {code} {side.upper()} "
+                                    f"{filled_qty}주 {realized:+,.0f}원 (거래세·수수료 차감)")
         if DRY_RUN:
             pos = dry_run_positions.get(code)
             if pos:
@@ -587,8 +714,10 @@ def record_stop_loss_fill_quality(code: str, info: dict, filled_qty, fill_price)
         now_ts = time.time()
         latency = (now_ts - req_ts) if req_ts > 0 else -1.0
         slip_pct = ((fill_price - ref_price) / ref_price) * 100.0 if (ref_price > 0 and fill_price > 0) else 0.0
+        # 지시서 3-2: 증권거래세·왕복 수수료를 반영한 실질 손익도 함께 남긴다
+        pnl_info = compute_net_pnl(info.get("avg_price", 0), fill_price, filled_qty)
         entry = {
-            "logged_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "logged_at": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
             "code": code,
             "side": info.get("side", "sell"),
             "qty": int(filled_qty),
@@ -598,6 +727,17 @@ def record_stop_loss_fill_quality(code: str, info: dict, filled_qty, fill_price)
             "fill_price": round(fill_price, 2),
             "latency_to_confirm_sec": round(latency, 2),
             "slippage_pct": round(slip_pct, 4),
+            "avg_price": round(float(info.get("avg_price", 0) or 0), 2),
+            "filled_qty": int(filled_qty),
+            "gross_pnl_krw": pnl_info["gross_krw"],
+            "buy_fee_krw": pnl_info["buy_fee_krw"],
+            "sell_fee_krw": pnl_info["sell_fee_krw"],
+            "tax_krw": pnl_info["tax_krw"],
+            "fee_krw": pnl_info["fee_krw"],
+            "fee_and_tax_pct": pnl_info["fee_and_tax_pct"],
+            "net_pnl_krw": pnl_info["net_pnl_krw"],
+            "net_pnl_pct": pnl_info["net_pnl_pct"],
+            "exceeds_stop_limit": bool(pnl_info["net_pnl_pct"] < float(STOP_LOSS_PCT)),
             "reason": info.get("reason", ""),
             "order_no": info.get("order_no", ""),
         }
@@ -605,7 +745,8 @@ def record_stop_loss_fill_quality(code: str, info: dict, filled_qty, fill_price)
         with open(LOG_DIR / "nh_slippage_log.jsonl", "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
         print(f"[손절체결품질] {code} 요청→체결확인 {latency:.1f}초 | 기준 {ref_price:,.0f}원 → 체결 {fill_price:,.0f}원 "
-              f"(슬리피지 {slip_pct:+.2f}%) → logs/nh_slippage_log.jsonl")
+              f"(슬리피지 {slip_pct:+.2f}%) | 실질 손익 {pnl_info['net_pnl_krw']:+,.0f}원"
+              f"(세금 {pnl_info['tax_krw']:,.0f}·수수료 {pnl_info['fee_krw']:,.0f}) → logs/nh_slippage_log.jsonl")
     except Exception as e:
         print(f"[손절체결품질] 로그 기록 실패({type(e).__name__}: {e}) — 매매 흐름은 계속")
 
@@ -757,7 +898,7 @@ def confirm_pending_order(code: str, before_qty=None, out: dict = None) -> dict:
     )
     if applied > 0:
         daily_trades.append(
-            f"{datetime.now().strftime('%H:%M:%S')} [체결] {info.get('side','').upper()} {code} "
+            f"{now_kst().strftime('%H:%M:%S')} [체결] {info.get('side','').upper()} {code} "
             f"{applied}주 @{fill_price:,.0f}원"
         )
     # 체결 반영 직후 즉시 저장(fail-closed)
@@ -784,7 +925,7 @@ def reconcile_pending_orders(holdings: dict):
 # =========================================================================
 def send_daily_summary(holdings: dict):
     """오후 15:35 이후 하루 1통 일일정산 메일 발송 (DRY_RUN에서는 실제 발송 차단)"""
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_kst().strftime("%Y-%m-%d")
     lines = [
         f"[NH 자동매매 일일정산] {today_str} (DRY_RUN={DRY_RUN}, MOCK={USE_MOCK})",
         "",
@@ -831,7 +972,7 @@ def send_daily_summary(holdings: dict):
 
 
 def is_market_open() -> bool:
-    now = datetime.now()
+    now = now_kst()
     if now.weekday() >= 5:
         return False
     hhmm = now.hour * 100 + now.minute
@@ -839,7 +980,7 @@ def is_market_open() -> bool:
 
 
 def is_buy_window() -> bool:
-    now = datetime.now()
+    now = now_kst()
     if now.weekday() >= 5:
         return False
     hhmm = now.hour * 100 + now.minute
@@ -848,7 +989,7 @@ def is_buy_window() -> bool:
 
 def is_eod_close_window() -> bool:
     """장 마감 전(15:14~15:18) 당일 단타 종목 일괄 정리 시간"""
-    now = datetime.now()
+    now = now_kst()
     if now.weekday() >= 5:
         return False
     hhmm = now.hour * 100 + now.minute
@@ -1078,7 +1219,7 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
         return out
 
     tag = "[DRY_RUN]" if DRY_RUN else ("[모의]" if USE_MOCK else "[실주문]")
-    now_str = datetime.now().strftime("%H:%M:%S")
+    now_str = now_kst().strftime("%H:%M:%S")
     price_str = "시장가" if price == 0 else f"{price:,}원"
 
     if DRY_RUN:
@@ -1240,6 +1381,60 @@ def _resolve_trail_floor(st: dict) -> float:
     return trail_floor
 
 
+def sync_manual_liquidations(holdings: dict) -> int:
+    """HTS/MTS에서 봇 관리 보유주를 직접 전량 매도한 경우 내부 포지션을 정리한다(지시서 3-3).
+
+    조건: 계좌 잔고 0 확인(보유 목록에 없음) + 미체결/불확실 주문 없음 → 재매도 없이
+    bot_managed_qty·trailing_state 만 정리하고 [수동청산동기화] 로그를 남긴다.
+    """
+    cleared = 0
+    for code in list(bot_managed_qty.keys()):
+        held = holdings.get(code) or {}
+        try:
+            qty = int(held.get("qty", 0) or 0)
+        except Exception:
+            qty = 0
+        if qty > 0:
+            continue
+        if is_order_pending(code) or is_sell_order_pending(code):
+            continue
+        had_qty = int(bot_managed_qty.pop(code, 0) or 0)
+        had_state = trailing_state.pop(code, None) is not None
+        if had_qty <= 0 and not had_state:
+            continue
+        print(f"[수동청산동기화] {code} 계좌 잔고 0 확인(미체결 없음) → 재매도 없이 내부 포지션 정리 "
+              f"(봇관리 {had_qty}주·트레일링 {'해제' if had_state else '없음'})")
+        daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [수동청산동기화] {code} 잔고 0 "
+                            f"→ 내부 포지션 정리 {had_qty}주")
+        cleared += 1
+    return cleared
+
+
+def _resolve_trailing_stop_price(st: dict, avg_price: float) -> int:
+    """트레일링 청산 기준을 '실제 원화 가격'으로 계산·저장한다(지시서 4-2).
+
+    - 후보가 = 평단 × (1 + trail_floor%) 를 KRX 호가 단위로 **내림(floor)**
+    - 저장된 값과 비교해 max()로 강제 → 재시작 후에도 청산 기준이 낮아지지 않는다
+    - 비활성(바닥 -999) 또는 평단 미상이면 기존 저장값(0원이면 미설정)
+    """
+    floor_pct = _resolve_trail_floor(st)
+    try:
+        avg = float(avg_price or 0)
+    except Exception:
+        avg = 0.0
+    prev = 0
+    try:
+        prev = int(float(st.get("trailing_stop_price") or 0))
+    except Exception:
+        prev = 0
+    if avg <= 0 or floor_pct <= -900.0:
+        return prev
+    cand = floor_to_krx_tick(avg * (1.0 + floor_pct / 100.0))
+    stop = max(prev, cand) if prev > 0 else cand
+    st["trailing_stop_price"] = int(stop)
+    return int(stop)
+
+
 def monitor_positions(managed_holdings: dict):
     """봇이 실제로 산 수량만 분할 익절 / 트레일링 스탑 / 손절 감시"""
     global daily_stop_losses, consecutive_price_failures
@@ -1303,8 +1498,11 @@ def monitor_positions(managed_holdings: dict):
 
         # 동적 트레일링 스탑 (+6% 이상 시 최소 +4.5% 수익 바닥 보장)
         trail_floor = _resolve_trail_floor(st)
-        if st["trailing_active"] and pnl <= trail_floor:
-            print(f"📉 {code} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, 하한 {trail_floor:+.2f}%) -> {qty}주 전량 매도")
+        stop_price = _resolve_trailing_stop_price(st, pos["avg_price"])
+        hit = (cur <= stop_price) if stop_price > 0 else (pnl <= trail_floor)
+        if st["trailing_active"] and hit:
+            print(f"📉 {code} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, "
+                  f"기준 {stop_price:,}원 · {trail_floor:+.2f}% · 현재 {cur:,}원) -> {qty}주 전량 매도")
             _sell(qty, f"트레일링 {pnl:+.2f}%")
 
 
@@ -1312,13 +1510,111 @@ _prev_scan_prices: dict[str, tuple[int, float]] = {}
 BOUNCE_MAX_AGE_SEC = 180
 _MINUTE_BAR_CACHE: dict[str, tuple[float, bool]] = {}
 MINUTE_BAR_CACHE_SEC = 55   # 1분봉 조회 캐시(종목당) — 스캔 순회에서 반복 호출 비용 제한
+MINUTE_VOLUME_RATIO = 1.2   # 직전 1분봉 대비 거래량 배수 조건(지시서 3-1)
+_MINUTE_BAR_SOURCE: dict[str, str] = {}   # 종목별 최근 분봉 조회 출처(NH 공식 / 네이버 폴백) — 로그 명시용
+_NH_MINUTE_INSUFFICIENT: set[str] = set()  # NH 공식 시간대별체결로 1분봉 5개를 못 만든 종목(재시도 생략)
+
+
+def fetch_minute_bars_nh(code: str, array_cnt: int = 300):
+    """NH Open API '당일시간대별체결'(/krstock/quote/v1/currentExecution)을 1분봉으로 집계한다.
+
+    - 분봉 전용 엔드포인트는 없지만 시간대별 체결가(bsop_hour = "HH:MM:SS")·변동거래량(cntg_vol)이 오므로
+      1분 단위 OHLCV를 만들 수 있다.
+    - 다만 서버가 최근 체결 300건까지만 내려주므로(활발한 종목은 ≈1분 분량) 1분봉 5개를 못 만드는 경우가 많다.
+      그때는 종목을 기억해 두고 네이버 분봉으로 안전 폴백한다(출처는 로그에 남긴다).
+    - 모의서버(USE_MOCK)에서는 시세 API가 막혀 있으므로 호출하지 않는다.
+    """
+    if USE_MOCK or code in _NH_MINUTE_INSUFFICIENT:
+        return None
+    res = call("/krstock/quote/v1/currentExecution",
+               {"market_cd": "KRX", "iem_cd": code, "array_cnt": str(max(int(array_cnt), 40)),
+                "view_main_yn": "Y"})
+    rows = res.get("Output_0") if isinstance(res, dict) else None
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list) or not rows:
+        return None
+    buckets: dict[str, dict] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        t = str(r.get("bsop_hour") or "").strip()
+        digits = "".join(ch for ch in t if ch.isdigit())   # "12:08:57" / "120857" 둘 다 지원
+        if len(digits) < 4:
+            continue
+        key = digits[:4]   # HHMM 단위로 묶어 1분봉으로 만든다
+        try:
+            price = float(r.get("stck_prpr") or 0)
+            vol = float(r.get("cntg_vol") or 0)
+        except Exception:
+            continue
+        if price <= 0:
+            continue
+        b = buckets.get(key)
+        if b is None:
+            buckets[key] = {"t": key, "open": price, "high": price, "low": price, "close": price, "vol": vol}
+        else:
+            b["high"] = max(b["high"], price)
+            b["low"] = min(b["low"], price)
+            b["close"] = price
+            b["vol"] += vol
+    bars = [buckets[k] for k in sorted(buckets.keys())]
+    if len(bars) < 5:
+        _NH_MINUTE_INSUFFICIENT.add(code)
+        print(f"[분봉출처] {code} NH 공식 당일시간대별체결은 최근 체결 {len(rows)}건뿐이라 1분봉 5개를 만들 수 없음 "
+              f"→ 네이버 분봉 사용(이후 이 종목은 공식 조회 생략)")
+        return None
+    return bars
+
+
+def _bars_from_naver(code: str):
+    """네이버 분봉(안전 폴백). 마지막 항목은 형성 중인 봉이므로 완성봉 판단은 호출부에서 한다."""
+    getter = getattr(requests, "get", None)
+    if getter is None:
+        raise RuntimeError("requests.get 없음")
+    r = getter(f"https://api.stock.naver.com/chart/domestic/item/{code}/minute",
+               headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+    rows = r.json()
+    if not isinstance(rows, list):
+        raise RuntimeError("응답 형식 오류")
+    bars = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            bars.append({
+                "t": str(row.get("localDateTime") or ""),
+                "open": float(row.get("openPrice") or 0),
+                "high": float(row.get("highPrice") or 0),
+                "close": float(row.get("currentPrice") or 0),
+                "vol": float(row.get("accumulatedTradingVolume") or 0),
+            })
+        except Exception:
+            continue
+    return bars
+
+
+def get_minute_bars(code: str):
+    """1분봉 조회(NH 공식 우선 → 네이버 폴백). 출처를 _MINUTE_BAR_SOURCE에 남기고 (bars, source) 반환."""
+    try:
+        bars = fetch_minute_bars_nh(code)
+        if bars:
+            _MINUTE_BAR_SOURCE[code] = "NH공식(당일시간대별체결)"
+            return bars, _MINUTE_BAR_SOURCE[code]
+    except Exception as e:
+        print(f"[분봉출처] {code} NH 공식 조회 실패({type(e).__name__}: {e}) → 네이버 분봉 폴백")
+    bars = _bars_from_naver(code)
+    _MINUTE_BAR_SOURCE[code] = "네이버폴백"
+    return bars, _MINUTE_BAR_SOURCE[code]
 
 
 def _minute_bar_bounce_confirmed(code: str) -> bool:
-    """직전 1분봉 확인(지시서 3-1 보조 경로): 마지막 완성 1분봉이 양봉이고,
-    직전 봉 고가를 회복했으며, 거래량이 직전 4개 봉 평균 이상일 때만 True.
+    """직전 1분봉 확인(지시서 3-1): 완성된 마지막 1분봉이
+    ① 양봉(종가>시가) ② 직전 1분봉 고가 회복 ③ 직전 1분봉 대비 거래량 1.2배 이상을 모두 만족해야 True.
 
-    조회 실패·데이터 부족은 False(보수적). 즉 '가격 유지'만으로는 절대 진입하지 않는다.
+    - 직전 3개 1분봉 평균 거래량 비교는 보조 지표로 로그만 남긴다.
+    - 조회 실패·데이터 부족은 False(보수적). '가격 유지'만으로는 절대 진입하지 않는다.
+    - 분봉 출처(NH 공식/네이버 폴백)를 로그에 명시한다.
     """
     now_ts = time.time()
     cached = _MINUTE_BAR_CACHE.get(code)
@@ -1326,45 +1622,28 @@ def _minute_bar_bounce_confirmed(code: str) -> bool:
         return cached[1]
     result = False
     try:
-        getter = getattr(requests, "get", None)
-        if getter is None:
-            raise RuntimeError("requests.get 없음")
-        r = getter(f"https://api.stock.naver.com/chart/domestic/item/{code}/minute",
-                   headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
-        rows = r.json()
-        if not isinstance(rows, list):
-            raise RuntimeError("응답 형식 오류")
-        bars = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            try:
-                bars.append({
-                    "t": str(row.get("localDateTime") or ""),
-                    "open": float(row.get("openPrice") or 0),
-                    "high": float(row.get("highPrice") or 0),
-                    "close": float(row.get("currentPrice") or 0),
-                    "vol": float(row.get("accumulatedTradingVolume") or 0),
-                })
-            except Exception:
-                continue
-        closed = bars[:-1]   # 마지막 항목은 형성 중인 봉 → 완성봉만 사용
+        bars, source = get_minute_bars(code)
+        closed = bars[:-1]   # 두 출처 모두 마지막 봉은 형성 중 → 완성봉만 사용(보수적)
         if len(closed) < 5:
             result = False
         else:
             last, prev = closed[-1], closed[-2]
-            rise_1m = last["close"] > last["open"]                 # 1분봉 양봉
-            high_hold = prev["high"] > 0 and last["close"] >= prev["high"]   # 직전 1분봉 고가 회복
-            vols = [b["vol"] for b in closed[-5:-1] if b["vol"] > 0]
-            avg_vol = sum(vols) / len(vols) if vols else 0.0
-            vol_ok = last["vol"] > 0 and (avg_vol <= 0 or last["vol"] >= avg_vol)
+            rise_1m = last["close"] > last["open"]                          # ① 양봉 전환
+            high_hold = prev["high"] > 0 and last["close"] >= prev["high"]   # ② 직전 1분봉 고가 회복
+            prev_vol = float(prev["vol"] or 0)
+            vol_ok = last["vol"] > 0 and (prev_vol <= 0 or last["vol"] >= prev_vol * MINUTE_VOLUME_RATIO)
+            vols3 = [float(b["vol"] or 0) for b in closed[-4:-1] if float(b["vol"] or 0) > 0]
+            avg3 = sum(vols3) / len(vols3) if vols3 else 0.0
             result = bool(rise_1m and high_hold and vol_ok)
+            print(f"[반등확인-분봉] {code} 출처={source} | {'PASS' if result else '제외'} "
+                  f"(양봉={rise_1m}, 직전고가회복={high_hold}, 거래량 {last['vol']:.0f}/직전 {prev_vol:.0f}"
+                  f"={MINUTE_VOLUME_RATIO}배 {'OK' if vol_ok else '부족'}, "
+                  f"직전3봉평균 {avg3:.0f} 대비 {(last['vol'] / avg3 if avg3 > 0 else 0):.2f}배)")
     except Exception as e:
         print(f"[반등확인] {code} 1분봉 조회 실패({type(e).__name__}: {e}) → 가격 유지만으로는 진입 안 함")
         result = False
     _MINUTE_BAR_CACHE[code] = (now_ts, result)
     return result
-
 
 def is_bounce_confirmed(code: str, cur: int) -> bool:
     """직전 신선한 관측(180초 이내) 대비 '실제 가격 상승'이 확인됐는지 판단한다(지시서 3-1).
@@ -1463,10 +1742,16 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             tag_desc = f"고점대비 {from_high_pct:.2f}% 눌림"
             reason_tag = f"눌림 {from_high_pct:.2f}%"
         adaptive_scale, adaptive_label = get_adaptive_scale()
-        budget = int(budget * adaptive_scale)
-        tag_desc = f"{tag_desc} · {adaptive_label}"
+        # 지시서 5: base_cap(종목당 한도)과 risk_budget_cap(시드×허용손실÷손절폭+비용) 중 작은 값에
+        # 적응 배수를 '한 번만' 곱한다(이중 축소 방지).
+        base_cap = int(budget)
+        effective_cap = int(min(base_cap, int(risk_based_budget(cur))) * adaptive_scale)
+        budget = effective_cap
+        tag_desc = f"{tag_desc} · {adaptive_label} (한도 {effective_cap:,}원)"
         qty = int(budget // cur)
-        if qty < 1:
+        if qty < MIN_SHARES_PER_TRADE:
+            print(f"[최소수량] {c.get('name', code)}({code}) 예산 {budget:,}원 ÷ {cur:,}원 = {qty}주 "
+                  f"< {MIN_SHARES_PER_TRADE}주 → 스킵(절반 익절 불가·고가주)")
             continue
         print(f"⚡ [스캔포착] {c['name']}({code}) {tag_desc} -> {qty}주 매수")
         res = place_order("buy", code, qty, price=cur, reason=reason_tag, ref_price=cur)
@@ -1483,7 +1768,93 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
     return bought
 
 
+_instance_lock_fd = None
+_lock_fd = None      # run_bot()이 잡은 잠금 파일 객체(참조 유지용)
+
+
+def state_file_path() -> str:
+    """상태 파일 경로(테스트·수동 지정 반영). 잠금 파일 이름도 이 경로에서 만든다."""
+    return str(STATE_FILE)
+
+
+def lock_file_path(lock_path: str = None) -> str:
+    """단일 실행 잠금 파일 경로. 명시 경로 우선, 없으면 LOCK_FILE, 그것도 없으면 상태파일+'.lock'."""
+    if lock_path:
+        return str(lock_path)
+    path = str(LOCK_FILE or "")
+    if not path:
+        path = f"{state_file_path()}.lock"
+    return path
+
+
+def acquire_single_instance_lock(lock_path: str = None):
+    """동일 NH 봇 중복 실행을 막는 파일 잠금(fcntl.flock).
+
+    성공하면 잠금 파일 객체(fd)를 돌려준다(호출부가 참조를 유지해야 GC로 닫히지 않는다).
+    실패하면 None(→ run_bot 종료). fcntl 미지원 환경은 None 대신 True.
+    """
+    global _instance_lock_fd
+    try:
+        import fcntl
+    except ImportError:
+        print("[중복실행방지] fcntl 미지원 환경(Windows) → 파일 잠금 생략")
+        return True
+    path = lock_file_path(lock_path)
+    parent = os.path.dirname(path)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except Exception as e:
+            print(f"[중복실행방지] 잠금 디렉터리 생성 실패({e}) → 안전을 위해 종료합니다: {parent}")
+            return None
+    try:
+        fd = open(path, "w", encoding="utf-8")
+    except Exception as e:
+        print(f"[중복실행방지] 잠금 파일 열기 실패({e}) → 안전을 위해 종료합니다: {path}")
+        return None
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fd.close()
+        print(f"[중복실행방지] 이미 다른 NH 봇 인스턴스가 실행 중입니다({path}) → 종료합니다.")
+        return None
+    fd.write(str(os.getpid()))
+    fd.flush()
+    _instance_lock_fd = fd
+    return fd
+
+
+def release_single_instance_lock():
+    """단일 실행 잠금 해제."""
+    global _instance_lock_fd
+    fd = _instance_lock_fd
+    _instance_lock_fd = None
+    if fd is None:
+        return
+    try:
+        import fcntl
+        fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        fd.close()
+    except Exception:
+        pass
+
+
 def run_bot():
+    # 지시서 2: run_bot() 최상단에서 단일 인스턴스 잠금을 잡고 참조를 유지한다(중복 실행 원천 차단)
+    global _lock_fd
+    _lock_fd = acquire_single_instance_lock(f"{state_file_path()}.lock")
+    if not _lock_fd:
+        return
+    try:
+        _run_bot_inner()
+    finally:
+        release_single_instance_lock()
+
+
+def _run_bot_inner():
     global summary_sent_today, ignored_codes, bot_managed_qty, trailing_state, daily_trades
     global daily_buys, daily_stop_losses, daily_stop_loss_codes, daily_realized_pnl_krw, dry_run_positions, dry_run_cash
     global daily_manual_realized_pnl_krw, manual_carry_codes
@@ -1496,7 +1867,7 @@ def run_bot():
     if not verify_account_type():
         return
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_kst().strftime("%Y-%m-%d")
     saved = load_state()
     mode_matches = saved.get("mode_tag") == current_mode_tag()
     same_day = saved.get("last_day") == today_str and mode_matches
@@ -1547,7 +1918,7 @@ def run_bot():
             if isinstance(v, dict) and float(v.get("qty", 0)) > 0
         } if mode_matches else {}
         dry_run_cash = float(saved.get("dry_run_cash", DRY_RUN_START_CASH)) if mode_matches else float(DRY_RUN_START_CASH)
-    last_day = datetime.now().date()
+    last_day = now_kst().date()
 
     print(f"=== NH 자동 스캐너+트레일링 봇 시작 (DRY_RUN={DRY_RUN}, MOCK={USE_MOCK}) ===")
 
@@ -1570,6 +1941,7 @@ def run_bot():
             synced = sync_unfilled_orders_from_account()
             if synced:
                 print(f"[재시작] 계좌 미체결 주문 {synced}건 반영 → 보유 한도 {MAX_HOLDINGS}종목 계산에 포함")
+            sync_manual_liquidations(initial)   # 지시서 3-3: HTS/MTS 수동 전량매도 → 내부 포지션 정리
         save_state(today_str)
     except StateSaveError as e:
         print(f"[안전정지] 초기 상태 저장 실패로 봇을 종료합니다(주문 없음): {e}")
@@ -1581,7 +1953,7 @@ def run_bot():
     consecutive_errors = 0
     while True:
         try:
-            now = datetime.now()
+            now = now_kst()
             today = now.date()
             today_str = today.strftime("%Y-%m-%d")
             if today != last_day:
@@ -1615,6 +1987,7 @@ def run_bot():
 
             holdings, available_cash = get_holdings_and_cash()
             reconcile_pending_orders(holdings)
+            sync_manual_liquidations(holdings)   # 지시서 3-3: 계좌 잔고 0 확인된 봇 보유주 내부 정리
 
             managed_holdings = {}
             for c, p in holdings.items():

@@ -46,6 +46,22 @@
      구분해 사유를 로그·주문 사유에 남긴다.
  20) 트레일링 바닥(trail_floor)을 상태 파일(trailing_state[ticker])에 영구 저장 → 재시작 후에도
      청산 기준이 후퇴하지 않는다.
+ 참고) 아래 21~27은 「자동매매 봇 코드 수정 지시서 (최종본, 2026-12-01)」 반영분.
+ 21) 타임존 통일: 모든 일일 리셋·날짜 비교를 KST(ZoneInfo("Asia/Seoul")) 기준으로 명시한다
+     (now_kst() / today_kst_str()). 서버 TZ(UTC)와 무관하게 같은 날짜 경계를 쓴다.
+ 22) 프로세스 단일 실행 잠금(fcntl.flock): run_bot() 시작 시 locks/upbit_bot.lock 을 획득하고,
+     이미 실행 중이면 즉시 종료한다(서버 내 동일 봇 중복 실행 원천 차단).
+ 23) 손절 전송 중 레이스 컨디션 차단: side=sell & is_stop_loss 주문이 submitting/accepted(미체결)/uncertain
+     상태로 살아 있으면 일일 손절 카운트를 잠정 +1로 보고 신규 매수를 잠정 차단한다(체결 대사 후 확정/해제).
+ 24) 먼지 잔고 제외: 평가금액 DUST_MIN_KRW(5,500원) 미만 잔고는 동시 보유 한도(3개)와 보호목록(ignored_tickers)
+     계산에서 제외한다. 사용자가 앱에서 봇 보유 코인을 직접 전량 매도해 거래소 잔고가 0이면(미체결 없음)
+     재매도 없이 내부 포지션(bot_managed_qty·trailing_state)을 정리하고 [수동청산동기화] 로그를 남긴다.
+ 25) 시간청산 기본 조건 명확화: 60분 경과 & 고점 < +1.0% & 현재 < +0.5% 일 때만 청산한다.
+     고점 +1.0% 이상 달성 후 동력이 죽은 경우는 '동력소실 관찰' 로그만 남기고 유지한다
+     (기존 +1.0% 예외 원칙 보존, TIME_EXIT_MOMENTUM_LOSS_EXIT=False).
+ 26) 트레일링 청산 기준을 '실제 원화 가격'(trailing_stop_price)으로 저장: 업비트 원화 호가 단위로 내림(floor)
+     하고 max(이전, 신규)로 강제해 재시작 후에도 청산 기준 가격이 절대 낮아지지 않는다.
+ 27) 절반 익절 하한: 총 평가 12,000원 미만이거나 절반 매도 후 잔여가 6,000원 미만이면 극소액 주문을 스킵한다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -62,6 +78,7 @@ from email.header import Header
 from email.mime.text import MIMEText
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urlencode
+from zoneinfo import ZoneInfo
 
 import requests
 import pyupbit
@@ -99,6 +116,9 @@ CHECK_INTERVAL_SEC = 30
 ORDER_COOLDOWN_SEC = 180    # 동일 코인 중복 주문 방지 (초)
 MIN_UPBIT_ORDER_KRW = 5_500 # 업비트 최소 주문 금액(5,000원) 안전 여유치
 MAX_DAILY_LOSS_KRW = -10_000# 하루 누적 손절액 한도 (초과 시 당일 신규 매수 중단)
+DUST_MIN_KRW = 5_500        # 이 평가금액(원) 미만 잔고는 '먼지'로 보고 보유 한도·보호목록에서 제외
+MIN_HALF_TP_TOTAL_KRW = 12_000      # 절반 익절 주문 최소 총평가액 (그 미만이면 분할익절 스킵)
+MIN_HALF_TP_REMAINDER_KRW = 6_000   # 절반 익절 후 잔여 최소 평가액 (그 미만이면 분할익절 스킵)
 # 업비트 원화마켓 거래 수수료: 편도 0.05%(매수 0.05% + 매도 0.05% = 왕복 약 0.10%)
 # → 일일 실현 손익(daily_realized_pnl_krw)에 왕복 수수료를 차감해 실제 손익으로 집계한다.
 UPBIT_FEE_RATE_PER_SIDE = 0.0005
@@ -109,6 +129,8 @@ BTC_PANIC_1H_PCT = -1.5     # BTC 1시간봉 급락 시 알트코인 신규 진�
 BTC_PANIC_15M_PCT = -0.7    # BTC 15분봉 급락 시 알트코인 신규 진입 제한 (%)
 TIME_EXIT_SEC = 3600        # 진입 후 60분 경과 시 부진 포지션 시간청산
 TIME_EXIT_MIN_PEAK_PCT = 1.0# 시간청산 예외 고점 기준 (+1.0% 이상 찍었으면 유지)
+TIME_EXIT_PNL_PCT = 0.5     # 시간청산 기본 조건의 '현재 수익률' 기준 (+0.5% 미만 & 고점 +1.0% 미만 → 청산)
+TIME_EXIT_MOMENTUM_LOSS_EXIT = False  # 고점 +1.0% 이상 후 동력소실도 청산할지(기본 False: 관찰 로그만, 기존 예외 원칙 보존)
 MAX_DATA_DELAY_SEC = 5.0    # 시세 응답 지연 5초 초과 시 신규 주문 중단
 US_OPEN_BTC_PANIC_1H_PCT = -1.0          # 미장 개장 전후(23:00~00:30) BTC 1시간봉 방어 기준 (%)
 
@@ -118,7 +140,12 @@ ORDER_FILL_RETRIES = 5               # 체결조회 재시도 횟수
 ORDER_FILL_RETRY_INTERVAL_SEC = 1.5  # 재시도 간격 (초)
 PENDING_STALE_SEC = 900              # 이 시간이 지나도 미체결이면 계좌 미체결 목록으로 정리 시도 (초)
 ORDER_MATCH_TS_SLACK_SEC = 5         # 불확실 주문 후보 매칭 시 생성시각 허용 오차 (초, 거래소 초 단위 표기 대비)
-KST = timezone(timedelta(hours=9))
+KST = ZoneInfo("Asia/Seoul")   # 지시서 1: 모든 날짜 경계를 KST로 명시(서버 TZ와 무관)
+KST_TZ = KST
+# 매수금액 산정 (최종본 지시서 4-1)
+UPBIT_SEED_KRW = int(os.getenv("UPBIT_SEED_KRW", "450000") or 450_000)   # 실계좌 운용 시드(원)
+RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.8") or 0.8)  # 거래당 허용 손실(% of 시드)
+MIN_ENTRY_BUDGET_KRW = 12_000   # 절반 익절 후 잔량 6,000원 이상을 보장하는 최소 진입 금액
 
 # DRY_RUN 모의 계좌 (실계좌 접근 없이 로직만 검증)
 DRY_RUN_START_KRW = 300_000.0
@@ -128,6 +155,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE_LIVE = os.path.join(BASE_DIR, "bot_state_upbit.json")
 STATE_FILE_DRY = os.path.join(BASE_DIR, "bot_state_upbit_dry.json")
 STATE_FILE = ""   # 명시 경로(테스트·수동 지정). 비우면 DRY_RUN 여부에 따라 LIVE/DRY 파일을 자동 선택
+
+# 단일 인스턴스 잠금(fcntl.flock) — 서버 내 동일 봇 중복 실행 차단 (지시서 1)
+LOCK_DIR = os.path.join(BASE_DIR, "locks")
+LOCK_FILE = os.path.join(LOCK_DIR, "upbit_bot.lock")
 
 # 업비트 REST 직접 서명 호출 (identifier 전송·조회 경로)
 UPBIT_API_BASE = "https://api.upbit.com"
@@ -166,6 +197,7 @@ daily_stop_losses = 0
 daily_realized_pnl_krw = 0.0
 summary_sent_date = None
 ignored_tickers = set()
+dust_tickers = set()      # 평가금액 DUST_MIN_KRW 미만 '먼지' 잔고 (보유 한도·보호목록 계산에서 제외)
 
 NAVER_EMAIL = os.getenv("NAVER_EMAIL", "")
 NAVER_APP_PW = os.getenv("NAVER_APP_PW", "")
@@ -266,8 +298,67 @@ def save_state(last_day_str: str):
         raise StateSaveError(f"상태 파일 저장 실패: {e}") from e
 
 
+def get_kst_now() -> datetime:
+    """KST 기준 현재 시각(지시서 1). 날짜 비교·일일 리셋·장 시간 체크가 모두 이 함수를 쓴다."""
+    return datetime.now(KST_TZ)
+
+
+def now_kst() -> datetime:
+    """(하위호환 별칭) KST 기준 현재 시각 — get_kst_now()로 라우팅한다."""
+    return get_kst_now()
+
+
+def today_kst_str() -> str:
+    """KST 기준 오늘 날짜 문자열(YYYY-MM-DD) — 일일 리셋·날짜 비교의 단일 기준."""
+    return get_kst_now().strftime("%Y-%m-%d")
+
+
 def today_str_now() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    """(하위호환) 예전 이름. 이제는 KST 기준으로 계산한다."""
+    return today_kst_str()
+
+
+def floor_to_tick(value: float, tick: float) -> float:
+    """호가 단위로 내림(지시서 4-2). 반올림하면 호가에 없는 가격이 된다."""
+    try:
+        d = Decimal(str(float(value)))
+        t = Decimal(str(float(tick)))
+        if t <= 0:
+            return float(value)
+        return float((d / t).to_integral_value(rounding=ROUND_DOWN) * t)
+    except Exception:
+        return float(value)
+
+
+def upbit_tick_size(price: float) -> float:
+    """업비트 원화 마켓 호가 단위."""
+    p = float(price or 0)
+    if p < 10:
+        return 0.01
+    if p < 100:
+        return 0.1
+    if p < 500:
+        return 1
+    if p < 1_000:
+        return 5
+    if p < 5_000:
+        return 10
+    if p < 10_000:
+        return 50
+    if p < 50_000:
+        return 100
+    if p < 100_000:
+        return 500
+    if p < 500_000:
+        return 1_000
+    if p < 1_000_000:
+        return 2_000
+    return 5_000
+
+
+def floor_to_upbit_tick(price: float) -> float:
+    """업비트 호가 단위 내림(트레일링 청산가 계산용)."""
+    return floor_to_tick(price, upbit_tick_size(price))
 
 
 # =========================================================================
@@ -296,10 +387,86 @@ def is_order_pending(ticker: str) -> bool:
     return False
 
 
+def pending_stop_loss_reserve() -> int:
+    """손절 매도가 아직 '전송 중/미체결/불확실'로 살아 있으면 일일 손절 카운트를 잠정 +1로 본다(지시서 2-1).
+
+    손절 주문을 보낸 직후·체결 대사 전에 같은 틱에서 신규 매수가 나가면, 손절 2회 한도를 피해가는
+    레이스 컨디션이 생긴다. 그 구간에서는 새 매수를 잠정 차단하고, 체결로 확정되면
+    daily_stop_losses가 실제로 오르면서 잠정치가 자연스럽게 해제된다(거절·취소 시에도 해제).
+    """
+    for _t, o in pending_orders.items():
+        if not isinstance(o, dict):
+            continue
+        if o.get("side") not in ("sell", "ask"):   # 내부 표기는 sell, 일부 경로는 ask
+            continue
+        if not o.get("is_stop_loss"):
+            continue
+        if o.get("stop_loss_counted"):
+            continue   # 이미 확정 집계된 주문은 이중으로 세지 않는다
+        status = str(o.get("status") or "")
+        remaining = float(o.get("remaining_qty", 0) or 0)
+        if remaining > 0 or status in LOCKED_STATUSES or status in ("open", "wait"):
+            return 1
+    return 0
+
+
+def get_effective_daily_stop_losses() -> int:
+    """실효 일일 손절 횟수 = 확정 집계 + 전송 중/미체결 손절 주문(최대 +1).
+
+    scan_and_buy()는 이 값을 한도(MAX_DAILY_STOP_LOSSES)와 비교한다(지시서 2-1).
+    """
+    return int(daily_stop_losses) + pending_stop_loss_reserve()
+
+
+def risk_budget_cap(seed: int = None, risk_pct: float = None) -> int:
+    """리스크 기반 매수 금액 상한: 시드×허용손실% ÷ (손절폭 + 왕복비용%).
+
+    45만 × 0.8% = 3,600원 ÷ 2.6% ≒ 138,461원 → 종목당 10만원 한도가 그대로 적용된다.
+    """
+    s_ = float(UPBIT_SEED_KRW if seed is None else seed)
+    r = float(RISK_PER_TRADE_PCT if risk_pct is None else risk_pct)
+    loss_pct = abs(float(STOP_LOSS_PCT)) + UPBIT_ROUND_TRIP_FEE_RATE * 100.0   # 2.5 + 0.1 = 2.6%
+    if loss_pct <= 0:
+        return int(BUDGET_PER_COIN)
+    return int(s_ * (r / 100.0) / (loss_pct / 100.0))
+
+
+def sync_manual_liquidations(positions: dict) -> int:
+    """사용자가 거래소 앱에서 직접 전량 매도한 코인을 내부 포지션에서도 정리한다(지시서 2-2).
+
+    조건: 거래소 잔고가 0으로 확인(또는 보유 목록에 없음) + 미체결/불확실 주문 없음.
+    이때 재매도 주문을 보내지 않고 bot_managed_qty·trailing_state 만 즉시 정리한다.
+    """
+    cleared = 0
+    for ticker in list(bot_managed_qty.keys()):
+        pos = positions.get(ticker) or {}
+        try:
+            exch_qty = float(pos.get("qty", 0) or 0)
+        except Exception:
+            exch_qty = 0.0
+        if exch_qty > 0:
+            continue
+        if is_order_pending(ticker) or has_active_pending_order(ticker):
+            continue   # 봇 주문이 살아 있으면(전송 중·미체결·쿨다운) 판단을 미룬다
+        had_qty = float(bot_managed_qty.pop(ticker, 0) or 0)
+        had_state = trailing_state.pop(ticker, None) is not None
+        if had_qty <= 0 and not had_state:
+            continue
+        print(f"[수동청산동기화] {ticker} 거래소 잔고 0 확인(미체결 없음) → 재매도 없이 내부 포지션 정리 "
+              f"(봇관리 {had_qty:.8f}주·트레일링 {'해제' if had_state else '없음'})")
+        daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [수동청산동기화] {ticker} 잔고 0 "
+                            f"→ 내부 포지션 정리 {had_qty:.8f}주")
+        cleared += 1
+    return cleared
+
+
 def count_open_positions(managed_positions: dict) -> int:
-    """현재 보유 코인 + 미체결 매수 예약 = 한도 계산에 쓰는 실제 점유 칸"""
-    tickers = set(managed_positions.keys())
-    tickers |= {t for t, q in bot_managed_qty.items() if float(q) > 0}
+    """현재 보유 코인 + 미체결 매수 예약 = 한도 계산에 쓰는 실제 점유 칸
+
+    지시서 2-2: 평가금액 DUST_MIN_KRW 미만 먼지 잔고는 한도 칸을 차지하지 않는다.
+    """
+    tickers = {t for t in managed_positions.keys() if t not in dust_tickers}
+    tickers |= {t for t, q in bot_managed_qty.items() if float(q) > 0 and t not in dust_tickers}
     tickers |= {
         t for t, o in pending_orders.items()
         if o.get("side") == "buy" and (
@@ -510,7 +677,7 @@ def record_learning_outcome(ticker: str, outcome: int, reason: str = "") -> None
         log_dir = BASE_DIR / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         entry = {
-            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "ts": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
             "ticker": ticker,
             "outcome": 1 if outcome > 0 else -1,
             "reason": reason,
@@ -549,7 +716,7 @@ def count_stop_loss_once(info: dict, ticker: str, applied_qty: float = 0.0) -> b
     daily_stop_losses += 1
     stop_loss_cooldown[ticker] = time.time() + STOP_LOSS_COOLDOWN_SEC
     record_learning_outcome(ticker, -1, str(info.get("reason", "손절")))
-    daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [손절집계] {ticker} "
+    daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [손절집계] {ticker} "
                        f"{float(applied_qty):.8f} 체결 → 오늘 손절 {daily_stop_losses}회")
     print(f"[손절카운트] {ticker} 손절 첫 체결 확인 → 오늘 손절 {daily_stop_losses}회 "
           f"(당일 한도 {MAX_DAILY_STOP_LOSSES}회)")
@@ -586,7 +753,7 @@ def mark_half_sold(ticker: str, info: dict = None) -> None:
     st["half_sold"] = True
     record_learning_outcome(ticker, 1, "1차익절확정")
     print(f"[1차익절확정] {ticker} 절반 매도 체결 확인 → 트레일링 스탑 추적 시작")
-    daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [1차익절확정] {ticker} 절반 매도 체결 → 트레일링 추적")
+    daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [1차익절확정] {ticker} 절반 매도 체결 → 트레일링 추적")
 
 
 def order_created_epoch(row: dict) -> float:
@@ -778,7 +945,7 @@ def warn_manual_reconcile(ticker: str, info: dict, age_sec: float, history_check
           f"pending_orders['{ticker}']를 삭제한 뒤 재시작하세요. 있으면 그 uuid를 order_no에 넣고 재시작하세요.")
     if not info.get("manual_reconcile_warned"):
         info["manual_reconcile_warned"] = True
-        daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [수동대사필요] {ticker} {side.upper()} "
+        daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [수동대사필요] {ticker} {side.upper()} "
                             f"{qty:.8f} ({age_sec / 60:.0f}분 미확인, intent={intent_id})")
 
 
@@ -1032,7 +1199,7 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
     out.update(filled_qty=applied, fill_price=fill_price,
                pending_qty=float(info.get("remaining_qty", 0) or 0) if ticker in pending_orders else 0.0)
     if applied > 0:
-        daily_trades.append(f"{datetime.now().strftime('%H:%M:%S')} [체결] {side.upper()} {ticker} "
+        daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [체결] {side.upper()} {ticker} "
                             f"{applied:.8f} @{fill_price:,.1f}원")
     # 체결 반영 직후 즉시 저장(fail-closed)
     save_state(today_str_now())
@@ -1057,7 +1224,7 @@ def reconcile_pending_orders(positions: dict):
 # =========================================================================
 def send_daily_summary(positions: dict):
     """매일 15:35 이후 하루 1통 일일정산 메일 발송 (DRY_RUN에서는 실제 발송 차단)"""
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_kst().strftime("%Y-%m-%d")
     lines = [
         f"[업비트 자동매매 일일정산] {today_str} (DRY_RUN={DRY_RUN})",
         "",
@@ -1138,9 +1305,45 @@ def calc_wilder_rsi(series, period: int = 14) -> float:
     return float(val) if val == val else 50.0
 
 
+def _current_prices(tickers) -> dict:
+    """여러 종목 현재가를 한 번에(실패 시 개별) 조회. 실패한 종목은 결과에 없다."""
+    tickers = [t for t in tickers if t]
+    if not tickers:
+        return {}
+    out = {}
+    try:
+        res = pyupbit.get_current_price(list(tickers))
+        if isinstance(res, dict):
+            for k, v in res.items():
+                try:
+                    if v:
+                        out[k] = float(v)
+                except Exception:
+                    continue
+            if out:
+                return out
+        elif isinstance(res, (int, float)) and len(tickers) == 1:
+            return {tickers[0]: float(res)}
+    except Exception:
+        pass
+    for t in tickers:
+        try:
+            px = pyupbit.get_current_price(t)
+            if px:
+                out[t] = float(px)
+        except Exception:
+            continue
+    return out
+
+
 def get_all_positions() -> dict:
-    """보유 코인. DRY_RUN에서는 실계좌 조회(get_balances) 없이 모의 잔고를 돌려준다."""
+    """보유 코인. DRY_RUN에서는 실계좌 조회(get_balances) 없이 모의 잔고를 돌려준다.
+
+    지시서 2-2: 평가금액 DUST_MIN_KRW(5,500원) 미만 잔고는 'dust' 표시해 보유 한도·보호목록에서 뺀다.
+    현재가를 못 구한 종목은 먼지로 단정하지 않고 그대로 둔다(한도 계산 보수적 유지).
+    """
     if not account_access_allowed() or not upbit:
+        dust_tickers.clear()
         return {t: {"qty": float(p["qty"]), "avg_price": float(p["avg_price"])}
                 for t, p in dry_run_positions.items() if float(p["qty"]) > 0}
     positions = {}
@@ -1154,6 +1357,22 @@ def get_all_positions() -> dict:
         avg = float(b["avg_buy_price"])
         if qty > 0 and avg > 0:
             positions[f"KRW-{cur}"] = {"qty": qty, "avg_price": avg}
+    prices = _current_prices(list(positions.keys()))
+    dust = set()
+    for tk, p in positions.items():
+        px = prices.get(tk)
+        if not px:
+            continue
+        try:
+            value = float(px) * float(p["qty"])
+        except Exception:
+            continue
+        p["eval_krw"] = round(value, 2)
+        if value < DUST_MIN_KRW:
+            p["dust"] = True
+            dust.add(tk)
+    dust_tickers.clear()
+    dust_tickers.update(dust)
     return positions
 
 
@@ -1325,7 +1544,7 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
     if is_order_pending(ticker):
         print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
-    now_str = datetime.now().strftime("%H:%M:%S")
+    now_str = now_kst().strftime("%H:%M:%S")
     est_qty = (krw / est_price) if est_price > 0 else 0.0
 
     if DRY_RUN:
@@ -1449,7 +1668,7 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
                 print(f"[손절우선] {ticker} 매수 미체결 취소 실패({ce}) → 손절 계속 진행")
         elif buy_info:
             print(f"[손절우선] {ticker} 기존 매수 미체결 잠금 정리 후 손절 진행")
-    now_str = datetime.now().strftime("%H:%M:%S")
+    now_str = now_kst().strftime("%H:%M:%S")
 
     if DRY_RUN:
         fill_price = float(ref_price or avg_price or 0)
@@ -1570,9 +1789,62 @@ def _resolve_trail_floor(st: dict) -> float:
     return trail_floor
 
 
+def _resolve_trailing_stop_price(st: dict, avg_price: float) -> float:
+    """트레일링 청산 기준을 '실제 원화 가격'으로 계산·저장한다(지시서 4-2).
+
+    - 후보가 = 평단 × (1 + trail_floor%) 를 업비트 원화 호가 단위로 **내림(floor)**
+    - 저장된 값과 비교해 max()로 강제 → 재시작(상태 파일 복원) 후에도 청산 기준이 낮아지지 않음
+    - 비활성(바닥 -999) 또는 평단 미상이면 기존 저장값을 그대로 돌려준다(0원이면 미설정)
+    """
+    floor_pct = _resolve_trail_floor(st)
+    try:
+        avg = float(avg_price or 0)
+    except Exception:
+        avg = 0.0
+    prev = 0.0
+    try:
+        prev = float(st.get("trailing_stop_price") or 0)
+    except Exception:
+        prev = 0.0
+    if avg <= 0 or floor_pct <= -900.0:
+        return prev
+    cand = floor_to_upbit_tick(avg * (1.0 + floor_pct / 100.0))
+    stop = max(prev, cand) if prev > 0 else cand
+    st["trailing_stop_price"] = round(float(stop), 4)
+    return st["trailing_stop_price"]
+
+
+def evaluate_time_exit(st: dict, pnl: float, elapsed_sec: float) -> dict:
+    """시간청산 판정을 구조화해 돌려준다(지시서 2-4).
+
+    기본 조건: 60분 경과 & 고점 < +1.0% & 현재 < +0.5% → 청산
+    고점 +1.0% 이상을 찍었지만 동력이 죽은 경우는 기본적으로 '관찰 로그'만 남기고 유지한다
+    (기존 +1.0% 예외 원칙 보존). TIME_EXIT_MOMENTUM_LOSS_EXIT=True 로 바꾸면 그 경우도 청산한다.
+    반환: {"action": "hold"|"exit", "reason": 사유, "log": 로그문장, "kind": "peak_short"|"momentum"}
+    """
+    peak = float(st.get("peak_pnl", 0.0) or 0.0)
+    if elapsed_sec < TIME_EXIT_SEC:
+        return {"action": "hold", "reason": "", "log": "", "kind": ""}
+    if pnl >= TIME_EXIT_PNL_PCT:
+        return {"action": "hold", "reason": "", "log": "", "kind": ""}
+    if peak < TIME_EXIT_MIN_PEAK_PCT:
+        return {
+            "action": "exit", "kind": "peak_short",
+            "reason": "시간청산-고점미달",
+            "log": (f"⏱️ 시간청산-고점미달 (60분 경과, 고점 {peak:+.2f}% < "
+                    f"+{TIME_EXIT_MIN_PEAK_PCT:.1f}%, 현재 {pnl:+.2f}%) -> 자금 회전 매도"),
+        }
+    log = (f"⏱️ 시간청산-동력소실 관찰 (60분 경과, 고점 {peak:+.2f}% → 현재 {pnl:+.2f}%, "
+           f"고점 +{TIME_EXIT_MIN_PEAK_PCT:.1f}% 이상 예외로 유지")
+    if TIME_EXIT_MOMENTUM_LOSS_EXIT:
+        return {"action": "exit", "kind": "momentum",
+                "reason": f"시간청산-동력소실 고점{peak:+.2f}%→{pnl:+.2f}%", "log": log}
+    return {"action": "hold", "kind": "momentum", "reason": "", "log": log}
+
+
 def monitor_positions(managed_positions: dict):
     global consecutive_price_failures
-    now_str = datetime.now().strftime("%H:%M:%S")
+    now_str = now_kst().strftime("%H:%M:%S")
     for ticker, pos in list(managed_positions.items()):
         if has_active_pending_order(ticker, side="sell"):
             continue
@@ -1615,39 +1887,38 @@ def monitor_positions(managed_positions: dict):
 
         if not st["half_sold"] and pnl >= FIRST_TAKE_PROFIT_PCT:
             sell_qty = qty * 0.5
-            # 업비트 최소 주문금액(5,000원) 미만 분할 방지
-            if (sell_qty * cur) >= MIN_UPBIT_ORDER_KRW and ((qty - sell_qty) * cur) >= MIN_UPBIT_ORDER_KRW:
+            total_value = qty * cur
+            remain_value = (qty - sell_qty) * cur
+            # 지시서 4-1: 절반 익절 후 잔여가 6,000원 미만인 극소액(총 12,000원 미만)은 분할익절 스킵
+            if (total_value >= MIN_HALF_TP_TOTAL_KRW and remain_value >= MIN_HALF_TP_REMAINDER_KRW
+                    and (sell_qty * cur) >= MIN_UPBIT_ORDER_KRW):
                 print(f"🎯 {ticker} 1차 익절({FIRST_TAKE_PROFIT_PCT}%) -> 절반 매도")
                 res = _sell(sell_qty, f"1차익절 {pnl:+.2f}%", half_tp=True)
                 if res["filled_qty"] > 0:
                     st["half_sold"] = True
             else:
-                print(f"🎯 {ticker} +{FIRST_TAKE_PROFIT_PCT}% 도달 (최소 주문금액 기준 보호로 절반매도 생략, 트레일링 추적 시작)")
+                print(f"🎯 {ticker} +{FIRST_TAKE_PROFIT_PCT}% 도달 (총 {total_value:,.0f}원·잔여 {remain_value:,.0f}원 → "
+                      f"최소 주문금액(총 {MIN_HALF_TP_TOTAL_KRW:,}원/잔여 {MIN_HALF_TP_REMAINDER_KRW:,}원) 보호로 "
+                      f"절반매도 생략, 트레일링 추적 시작)")
                 st["half_sold"] = True
             continue
 
-        if not st["half_sold"] and (time.time() - float(st["entered_at"])) >= TIME_EXIT_SEC:
-            if pnl < 0.5:
-                # 지시서 2-4: (a) 고점이 +1.0%에 못 미친 채 60분 경과, (b) 고점 +1.0% 이상을
-                # 찍었지만 이후 동력이 죽어 현재 +0.5% 미만인 경우를 구분해 사유를 남긴다.
-                if st["peak_pnl"] >= TIME_EXIT_MIN_PEAK_PCT:
-                    print(f"⏱️ {ticker} 시간청산-동력소실 (60분 경과, 고점 {st['peak_pnl']:+.2f}% → 현재 {pnl:+.2f}%, "
-                          f"동력 기준 +0.5% 미달) -> 자금 회전 매도")
-                    _sell(qty, f"시간청산-동력소실 고점{st['peak_pnl']:+.2f}%→{pnl:+.2f}%")
-                else:
-                    print(f"⏱️ {ticker} 시간청산-고점미달 (60분 경과, 고점 {st['peak_pnl']:+.2f}% "
-                          f"(< +{TIME_EXIT_MIN_PEAK_PCT:.1f}%) / 현재 {pnl:+.2f}%) -> 자금 회전 매도")
-                    _sell(qty, f"시간청산-고점미달 {pnl:+.2f}%")
-                continue
+        elapsed = time.time() - float(st["entered_at"])
+        te = evaluate_time_exit(st, pnl, elapsed)
+        if not st["half_sold"] and te["log"] and not st.get("time_exit_logged"):
+            print(f"{ticker} {te['log']}")
+            st["time_exit_logged"] = True
+        if not st["half_sold"] and te["action"] == "exit":
+            _sell(qty, f"{te['reason']} {pnl:+.2f}%")
+            continue
 
         trail_floor = _resolve_trail_floor(st)
-        if st["half_sold"] and pnl <= trail_floor:
-            print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, 하한 {trail_floor:+.2f}%) -> 잔여 전량 매도")
+        stop_price = _resolve_trailing_stop_price(st, pos["avg_price"])
+        hit = (cur <= stop_price) if stop_price > 0 else (pnl <= trail_floor)
+        if st["half_sold"] and hit:
+            print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, "
+                  f"기준 {stop_price:,.2f}원 · {trail_floor:+.2f}% · 현재 {cur:,.2f}원) -> 잔여 전량 매도")
             _sell(qty, f"트레일링 {pnl:+.2f}%")
-
-
-def get_kst_now() -> datetime:
-    return datetime.now(KST)
 
 
 def is_us_open_volatility_window(now_kst: datetime | None = None) -> bool:
@@ -1771,9 +2042,14 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
     if consecutive_price_failures >= 3:
         print(f"[매수중단] 시세 조회 연속 {consecutive_price_failures}회 실패 상태 → 신규 매수 스킵")
         return 0
+    # 지시서 2-1: 손절 매도가 전송 중/미체결/불확실이면 잠정 손절 +1로 보고 신규 매수를 잠정 차단
+    eff_stop_losses = get_effective_daily_stop_losses()
+    if eff_stop_losses > daily_stop_losses:
+        print(f"[손절대기] 손절 매도 주문이 전송 중/미체결/불확실 → 실효 손절 {eff_stop_losses}회로 보고 "
+              f"신규 매수 잠정 차단(체결 대사 후 확정·해제)")
     if not (
         daily_buys < MAX_DAILY_BUYS
-        and daily_stop_losses < MAX_DAILY_STOP_LOSSES
+        and eff_stop_losses < MAX_DAILY_STOP_LOSSES
         and daily_realized_pnl_krw > MAX_DAILY_LOSS_KRW
         and krw_cash >= BUDGET_PER_COIN
     ):
@@ -1797,7 +2073,8 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         if daily_buys >= MAX_DAILY_BUYS:
             print(f"[한도] 하루 최대 매수 {MAX_DAILY_BUYS}회 도달 → 후보 순회 중단")
             break
-        if ticker in all_positions or ticker in ignored_tickers or ticker in bot_managed_qty or is_order_pending(ticker):
+        if ((ticker in all_positions and not (all_positions.get(ticker) or {}).get("dust"))
+                or ticker in ignored_tickers or ticker in bot_managed_qty or is_order_pending(ticker)):
             continue
         if btc_panic:
             continue
@@ -1826,18 +2103,26 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             continue
         pullback_ok, pullback_pct = (is_uptrend_pullback_ready(df, rsi) if uptrend_1h else (False, 0.0))
         if uptrend_1h and pullback_ok:
-            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * vol_scale * adaptive_scale))
+            track_scale = 1.0
             track_label = f"주도눌림 {pullback_pct:.2f}% · {adaptive_label}"
             reason_tag = f"주도눌림 {pullback_pct:.2f}%"
         elif is_downtrend_bounce_ready(df, rsi):
-            order_budget = max(MIN_UPBIT_ORDER_KRW, int(BUDGET_PER_COIN * 0.5 * vol_scale * adaptive_scale))
+            track_scale = 0.5
             track_label = f"하락반등·50% RSI {rsi:.1f} · {adaptive_label}"
             reason_tag = f"하락반등 RSI {rsi:.1f}"
         else:
             continue
+        # 지시서 4-1: base/리스크 한도 중 작은 값에 (변동성·적응) 배수를 '한 번만' 적용해 이중 축소를 막는다.
+        base_budget = BUDGET_PER_COIN * track_scale
+        effective_budget = int(min(base_budget, risk_budget_cap()) * min(vol_scale, adaptive_scale))
+        if effective_budget < MIN_ENTRY_BUDGET_KRW:
+            print(f"[최소진입] {ticker} 예산 {effective_budget:,}원 < {MIN_ENTRY_BUDGET_KRW:,}원 "
+                  f"(절반 익절 후 잔량 {MIN_HALF_TP_REMAINDER_KRW:,}원 보장 불가) → 스킵")
+            continue
+        order_budget = effective_budget
         if krw_cash < order_budget:
             continue
-        print(f"⚡ [{datetime.now().strftime('%H:%M:%S')}] [{track_label}] {ticker} "
+        print(f"⚡ [{now_kst().strftime('%H:%M:%S')}] [{track_label}] {ticker} "
               f"(1h 20EMA{'↑' if uptrend_1h else '↓'}, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
         est_price = float(df["close"].iloc[-1])
         res = execute_buy(ticker, order_budget, reason=reason_tag, est_price=est_price)
@@ -1857,20 +2142,40 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
 _instance_lock_fd = None
 
 
-def acquire_single_instance_lock():
-    """동일 모드 업비트 봇 중복 실행을 막는 파일 잠금(fcntl.flock)."""
+def lock_file_path() -> str:
+    """단일 실행 잠금 파일 경로(지시서 1: locks/upbit_bot.lock). 테스트는 LOCK_FILE을 임시 경로로 바꾼다."""
+    path = str(LOCK_FILE or "")
+    if not path:
+        path = os.path.join(LOCK_DIR, "upbit_bot.lock")
+    return path
+
+
+def acquire_single_instance_lock() -> bool:
+    """동일 업비트 봇 중복 실행을 막는 파일 잠금(fcntl.flock). 실패하면 False(→ run_bot 종료)."""
     global _instance_lock_fd
     try:
         import fcntl
     except ImportError:
+        print("[중복실행방지] fcntl 미지원 환경(Windows) → 파일 잠금 생략")
         return True
-    lock_path = f"{state_file_path()}.lock"
-    fd = open(lock_path, "w", encoding="utf-8")
+    path = lock_file_path()
+    parent = os.path.dirname(path)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except Exception as e:
+            print(f"[중복실행방지] 잠금 디렉터리 생성 실패({e}) → 안전을 위해 종료합니다: {parent}")
+            return False
+    try:
+        fd = open(path, "w", encoding="utf-8")
+    except Exception as e:
+        print(f"[중복실행방지] 잠금 파일 열기 실패({e}) → 안전을 위해 종료합니다: {path}")
+        return False
     try:
         fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         fd.close()
-        print(f"[중복실행방지] 이미 다른 업비트 봇 인스턴스가 실행 중입니다({lock_path}) → 종료합니다.")
+        print(f"[중복실행방지] 이미 다른 업비트 봇 인스턴스가 실행 중입니다({path}) → 종료합니다.")
         return False
     fd.write(str(os.getpid()))
     fd.flush()
@@ -1896,7 +2201,7 @@ def release_single_instance_lock():
 
 
 def run_bot():
-    if not acquire_single_instance_lock():
+    if not acquire_single_instance_lock():   # 지시서 1: 서버 내 동일 봇 중복 실행 원천 차단
         return
     try:
         _run_bot_inner()
@@ -1907,7 +2212,7 @@ def run_bot():
 def _run_bot_inner():
     global summary_sent_date, ignored_tickers, bot_managed_qty, trailing_state, daily_trades
     global daily_buys, daily_stop_losses, daily_realized_pnl_krw, dry_run_positions, dry_run_cash
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = today_kst_str()   # 지시서 1: KST 기준 날짜
     print(f"[상태파일] 모드={current_mode_tag()} 파일={state_file_path()}")
     try:
         saved = load_state()
@@ -1969,7 +2274,7 @@ def _run_bot_inner():
             if isinstance(v, dict) and float(v.get("qty", 0)) > 0
         } if mode_matches else {}
         dry_run_cash = float(saved.get("dry_run_cash", DRY_RUN_START_KRW)) if mode_matches else float(DRY_RUN_START_KRW)
-    last_day = datetime.now().date()
+    last_day = now_kst().date()
 
     mode_warn = "테스트(주문·계좌접근 안 함)" if DRY_RUN else "⚠️ 실전 자동주문 활성 (업비트 모의투자 없음)"
     print(f"=== 업비트 자동 스캐너+트레일링 봇 시작 (상위 {TOP_N_VOLUME}개, {mode_warn}) ===")
@@ -1983,6 +2288,12 @@ def _run_bot_inner():
             now_ts = time.time()
             newly_ignored = set()
             for tk, pos in initial.items():
+                if pos.get("dust"):
+                    # 지시서 2-2: 먼지 잔고는 보호목록(ignored_tickers) 대상이 아니다
+                    ignored_tickers.discard(tk)
+                    print(f"[먼지제외] {tk} 평가금액 {float(pos.get('eval_krw', 0)):,.0f}원 < {DUST_MIN_KRW:,}원 "
+                          f"→ 보유 한도·보호목록에서 제외")
+                    continue
                 if tk in bot_managed_qty:
                     continue
                 if tk in pending_orders or (now_ts - float(last_order_ts.get(tk, 0)) < 3600):
@@ -1994,6 +2305,7 @@ def _run_bot_inner():
             ignored_tickers.update(newly_ignored)
             if ignored_tickers:
                 print(f"[보호] 기존 보유 코인은 매매 제외됨: {', '.join(sorted(ignored_tickers))}")
+            sync_manual_liquidations(initial)   # 지시서 2-2: 사용자가 앱에서 판 코인 내부 정리
             synced = sync_open_orders_from_account()
             if synced:
                 print(f"[재시작] 계좌 미체결 주문 {synced}건 반영 → 보유 한도 {MAX_HOLDINGS}코인 계산에 포함")
@@ -2008,7 +2320,7 @@ def _run_bot_inner():
     consecutive_errors = 0
     while True:
         try:
-            now = datetime.now()
+            now = now_kst()   # 지시서 1: 일일 리셋도 KST 기준
             today = now.date()
             today_str = today.strftime("%Y-%m-%d")
             if today != last_day:
@@ -2023,9 +2335,12 @@ def _run_bot_inner():
             now_str = now.strftime("%H:%M:%S")
             positions = get_all_positions()
             reconcile_pending_orders(positions)
+            sync_manual_liquidations(positions)   # 지시서 2-2: 거래소 잔고 0 확인된 코인 내부 정리
 
             managed_positions = {}
             for t, p in positions.items():
+                if p.get("dust"):
+                    continue   # 먼지 잔고는 감시·한도 대상이 아니다
                 if t in bot_managed_qty and t not in ignored_tickers:
                     safe_qty = min(float(p["qty"]), float(bot_managed_qty[t]))
                     if safe_qty > 0:
@@ -2037,7 +2352,7 @@ def _run_bot_inner():
                 save_state(today_str)
 
             for t in list(trailing_state.keys()):
-                if t not in managed_positions:
+                if t not in managed_positions and t not in bot_managed_qty:
                     del trailing_state[t]
             for t in list(bot_managed_qty.keys()):
                 if t not in positions and not is_order_pending(t):

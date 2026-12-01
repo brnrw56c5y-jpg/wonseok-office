@@ -239,6 +239,7 @@ class FakeDF:
 
 
 TMP_STATE = os.path.join(tempfile.gettempdir(), f"bot_state_upbit_hardening_{os.getpid()}.json")
+TMP_LOCK_DIR = tempfile.mkdtemp(prefix="upbit_lock_")
 
 
 def reset():
@@ -246,6 +247,7 @@ def reset():
         if os.path.exists(p):
             os.remove(p)
     up.STATE_FILE = TMP_STATE
+    up.LOCK_FILE = os.path.join(TMP_LOCK_DIR, "upbit_bot.lock")   # 실제 봇 잠금과 간섭 없게 분리
     up.DRY_RUN = False
     up.DRY_RUN_ALLOW_ACCOUNT_READ = False
     up.API_CALL_TRANSPORT = None
@@ -1069,16 +1071,23 @@ def test_trail_floor_saved_and_never_retreats():
 
 
 def test_time_exit_distinguishes_peak_failure_and_momentum_loss():
-    """지시서 2-4: 고점 미달(+1.0% 미만)과 동력소실(고점 +1% 이상 → 현재 +0.5% 미만)을 구분해 기록"""
+    """지시서 2-4: 기본 시간청산은 '고점 < +1.0% & 현재 < +0.5%' 일 때만.
+    고점 +1.0% 이상 찍은 뒤 동력소실은 관찰 로그만 남기고 유지한다(기존 예외 원칙 보존).
+    """
+    # (a) 고점 +2.0% → 현재 +0.2%: 관찰 로그만, 매도 없음(유지)
     reset()
     up.upbit = FakeUpbit(cash=0.0, price=1002.0)
     quotes({"KRW-X1": 1002.0})
     up.bot_managed_qty["KRW-X1"] = 10.0
     up.trailing_state["KRW-X1"] = {"half_sold": False, "peak_pnl": 2.0,
                                    "entered_at": time.time() - up.TIME_EXIT_SEC - 10}
-    up.monitor_positions({"KRW-X1": {"qty": 10.0, "avg_price": 1000.0}})
-    assert any("동력소실" in t for t in up.daily_trades), f"동력소실 사유가 기록되지 않음: {up.daily_trades}"
+    out = capture_stdout(lambda: up.monitor_positions({"KRW-X1": {"qty": 10.0, "avg_price": 1000.0}}))
+    assert "동력소실" in out, f"동력소실 관찰 로그가 없음: {out}"
+    assert not any("SELL" in str(t) for t in up.daily_trades), \
+        f"고점 +1.0% 이상 예외인데 시간청산 매도가 나감: {up.daily_trades}"
+    assert up.bot_managed_qty.get("KRW-X1") == 10.0, "예외 포지션이 정리됨"
 
+    # (b) 고점 +0.3% → 현재 +0.2%: 기본 조건(고점 < +1.0% & 현재 < +0.5%)이라 청산
     reset()
     up.upbit = FakeUpbit(cash=0.0, price=1002.0)
     quotes({"KRW-X2": 1002.0})
@@ -1088,9 +1097,192 @@ def test_time_exit_distinguishes_peak_failure_and_momentum_loss():
     up.monitor_positions({"KRW-X2": {"qty": 10.0, "avg_price": 1000.0}})
     assert any("고점미달" in t for t in up.daily_trades), f"고점미달 사유가 기록되지 않음: {up.daily_trades}"
 
+    # (c) 구조화 함수 자체 검증
+    te = up.evaluate_time_exit({"peak_pnl": 0.4}, 0.1, up.TIME_EXIT_SEC + 1)
+    assert te["action"] == "exit" and te["kind"] == "peak_short", te
+    te2 = up.evaluate_time_exit({"peak_pnl": 3.0}, 0.1, up.TIME_EXIT_SEC + 1)
+    assert te2["action"] == "hold" and te2["kind"] == "momentum", te2
+    te3 = up.evaluate_time_exit({"peak_pnl": 0.1}, 0.1, 10)
+    assert te3["action"] == "hold", te3
+    te4 = up.evaluate_time_exit({"peak_pnl": 0.1}, 1.2, up.TIME_EXIT_SEC + 1)
+    assert te4["action"] == "hold", te4   # 현재 +0.5% 이상이면 시간청산 아님
+
 
 def test_py_compile():
     py_compile.compile(os.path.join(BASE, "upbit_auto_scanner_trader.py"), doraise=True)
+
+
+# =====================================================================
+# ⑪ 최종본 지시서(2026-12-01): KST 타임존 / flock / 손절 레이스 / 먼지·수동청산 /
+#    원화 trailing_stop_price / 절반익절 하한
+# =====================================================================
+def test_today_kst_uses_asia_seoul():
+    """지시서 1: 모든 날짜 경계를 KST(Asia/Seoul)로 명시 — 서버 TZ(UTC)와 무관"""
+    from zoneinfo import ZoneInfo
+    assert str(up.KST) == "Asia/Seoul", f"KST가 Asia/Seoul이 아님: {up.KST}"
+    now_kst = up.now_kst()
+    assert now_kst.tzinfo is not None and now_kst.utcoffset().total_seconds() == 9 * 3600, \
+        f"now_kst() 오프셋 오류: {now_kst}"
+    expected = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
+    assert up.today_kst_str() == expected, f"today_kst_str {up.today_kst_str()} ≠ {expected}"
+    assert up.today_str_now() == expected, "today_str_now가 KST 기준이 아님"
+    assert up.get_kst_now().utcoffset().total_seconds() == 9 * 3600
+
+
+def test_single_instance_lock_blocks_duplicate_run():
+    """지시서 1: flock 단일 인스턴스 잠금 — 두 번째 실행은 즉시 종료"""
+    reset()
+    assert up.acquire_single_instance_lock() is True, "첫 잠금 획득 실패"
+    try:
+        out = capture_stdout(lambda: up.acquire_single_instance_lock())
+        assert "중복실행방지" in out, f"중복 실행 차단 로그 없음: {out}"
+    finally:
+        up.release_single_instance_lock()
+    assert up.acquire_single_instance_lock() is True, "잠금 해제 후 재획득 실패"
+    up.release_single_instance_lock()
+    assert os.path.basename(up.lock_file_path()) == "upbit_bot.lock", up.lock_file_path()
+
+
+def test_pending_stop_loss_blocks_new_buy_immediately():
+    """지시서 2-1: 손절 매도가 전송 중(submitting)/미체결(accepted)/불확실이면 잠정 손절 +1로 신규 매수 차단"""
+    reset()
+    assert up.MAX_DAILY_STOP_LOSSES == 2, up.MAX_DAILY_STOP_LOSSES
+    up.daily_stop_losses = 1            # 오늘 손절 1회 + 전송 중인 손절 1건 = 한도 도달
+    up.pending_orders["KRW-SL"] = {
+        "side": "sell", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+        "ts": time.time(), "order_no": "", "status": up.ORDER_STATUS_SUBMITTING,
+        "is_stop_loss": True, "stop_loss_counted": False,
+    }
+    assert up.pending_stop_loss_reserve() == 1, "손절 전송 중 잠정 카운트가 안 잡힘"
+    assert up.get_effective_daily_stop_losses() == 2, \
+        f"실효 손절 {up.get_effective_daily_stop_losses()}회 (기대 확정1 + 잠정1)"
+    fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    up.upbit = fake
+    quotes({"KRW-N": 1_000.0})
+    bought = up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-N"])
+    assert bought == 0, "손절 전송 중인데 신규 매수가 나감"
+    assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), fake.account_calls
+
+    # uncertain 상태도 동일하게 차단
+    up.pending_orders["KRW-SL"]["status"] = up.ORDER_STATUS_UNCERTAIN
+    assert up.pending_stop_loss_reserve() == 1
+
+    # 체결 대사로 확정(잔량 0·집계 완료)되면 잠정 카운트가 풀린다
+    up.pending_orders["KRW-SL"]["remaining_qty"] = 0.0
+    up.pending_orders["KRW-SL"]["status"] = up.ORDER_STATUS_ACCEPTED
+    up.pending_orders["KRW-SL"]["stop_loss_counted"] = True
+    assert up.pending_stop_loss_reserve() == 0, "확정된 손절 주문이 잠정 카운트로 남음"
+
+
+def test_dust_position_excluded_from_holdings_limit():
+    """지시서 2-2: 5,500원 미만 먼지 잔고는 동시 보유 한도(3개)에서 제외"""
+    reset()
+    assert up.DUST_MIN_KRW == 5_500, up.DUST_MIN_KRW
+    up.upbit = FakeUpbit(cash=1_000_000.0,
+                         balances={"D": [3.0, 1_000.0], "E": [100.0, 1_000.0], "F": [2_000.0, 1.0]},
+                         price=1_000.0)
+    quotes({"KRW-D": 1_000.0, "KRW-E": 1_000.0, "KRW-F": 1.0})
+    positions = up.get_all_positions()
+    assert positions["KRW-D"].get("dust") is True, "3,000원 잔고가 먼지로 분류되지 않음"
+    assert "KRW-D" in up.dust_tickers
+    assert not positions["KRW-E"].get("dust"), "100,000원 잔고가 먼지로 분류됨"
+    up.bot_managed_qty.update({"KRW-D": 3.0, "KRW-E": 100.0})
+    assert up.count_open_positions({}) == 1, f"먼지 포함 한도 계산: {up.count_open_positions({})}"
+    up.bot_managed_qty.clear()
+
+
+def test_manual_liquidation_sync_clears_internal_position():
+    """지시서 2-2: 사용자가 앱에서 전량 매도해 잔고 0이면 재매도 없이 내부 포지션 정리 + 로그"""
+    reset()
+    up.upbit = FakeUpbit(cash=1_000_000.0, balances={}, price=1_000.0)
+    quotes({"KRW-M": 1_000.0, "KRW-K": 1_000.0})
+    up.bot_managed_qty.update({"KRW-M": 5.0, "KRW-K": 7.0})
+    up.trailing_state.update({"KRW-M": {"half_sold": True, "peak_pnl": 3.0, "trail_floor": 1.5},
+                              "KRW-K": {"half_sold": False, "peak_pnl": 0.1}})
+    # K는 매도 미체결이 살아 있음 → 정리 보류
+    up.pending_orders["KRW-K"] = {"side": "sell", "qty": 7.0, "remaining_qty": 7.0, "filled_qty": 0.0,
+                                  "ts": time.time(), "status": up.ORDER_STATUS_ACCEPTED,
+                                  "is_stop_loss": False, "stop_loss_counted": False}
+    cleared = up.sync_manual_liquidations(up.get_all_positions())
+    assert cleared == 1, f"정리 건수 {cleared}"
+    assert "KRW-M" not in up.bot_managed_qty, "수동 청산 코인이 내부 포지션에 남음"
+    assert "KRW-M" not in up.trailing_state, "수동 청산 코인 트레일링 상태가 남음"
+    assert "KRW-K" in up.bot_managed_qty, "미체결 주문이 있는 코인을 정리함"
+    assert any("[수동청산동기화]" in str(t) for t in up.daily_trades), up.daily_trades
+    assert not any(isinstance(c, tuple) and c[0] == "sell" and c[1] == "KRW-M"
+                   for c in up.upbit.account_calls), "수동 청산에 재매도 주문을 보냄"
+
+
+def test_trailing_stop_price_is_krw_floored_and_never_retreats():
+    """지시서 4-2: trailing_stop_price를 실제 원화 가격(호가 단위 내림)으로 저장하고 후퇴를 금지"""
+    reset()
+    assert up.floor_to_upbit_tick(1_055.0) == 1_050.0, up.floor_to_upbit_tick(1_055.0)
+    assert up.floor_to_upbit_tick(1_234_567.0) == 1_230_000.0, up.floor_to_upbit_tick(1_234_567.0)
+    st = {"half_sold": True, "peak_pnl": 8.0, "entered_at": time.time()}
+    stop = up._resolve_trailing_stop_price(st, 1_000.0)
+    assert stop == 1_050.0, f"고점 8%·평단 1,000원 → 기준가 {stop} (기대 1,050)"
+    assert st["trailing_stop_price"] == 1_050.0
+    up.trailing_state["KRW-TS"] = st
+    up.save_state("2026-12-01")
+    assert read_state()["trailing_state"]["KRW-TS"]["trailing_stop_price"] == 1_050.0
+    # 재시작 후 고점이 낮게 복원돼도(후보 1,045) 저장된 기준가 아래로 내려가지 않는다
+    restored = {"half_sold": True, "peak_pnl": 6.5, "trailing_stop_price": 1_050.0, "entered_at": time.time()}
+    assert up._resolve_trailing_stop_price(restored, 1_000.0) == 1_050.0, "기준가가 후퇴함"
+
+
+def test_skip_entry_below_half_exit_minimum():
+    """지시서 5: 실효 예산이 12,000원 미만이면(절반 익절 후 6,000원 미만) 진입하지 않는다"""
+    reset()
+    assert up.MIN_ENTRY_BUDGET_KRW == 12_000, up.MIN_ENTRY_BUDGET_KRW
+    # 45만 × 0.8% ÷ (손절 2.5% + 왕복비용 0.1%) ≒ 138,461원 → 종목당 10만원 한도가 그대로 유효
+    assert abs(up.risk_budget_cap() - 138_461) <= 2, up.risk_budget_cap()
+    fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    up.upbit = fake
+    quotes({"KRW-EB": 1_000.0})
+    orig = {n: getattr(up, n) for n in ("analyze_1h_regime", "is_uptrend_pullback_ready",
+                                        "get_orderbook_spread_pct", "is_btc_panic",
+                                        "get_adaptive_scale", "is_us_open_volatility_window")}
+    up.is_btc_panic = lambda threshold_pct=None: (False, 0.0)
+    up.is_us_open_volatility_window = lambda now_kst=None: False
+    up.get_orderbook_spread_pct = lambda ticker: 0.05
+    up.calc_wilder_rsi = lambda series, period=14: 45.0
+    up.is_uptrend_pullback_ready = lambda df, rsi: (True, -1.5)
+    up.get_adaptive_scale = lambda: (1.0, "정상100%")
+    try:
+        # 변동성 배수 0.1 → 예산 10,000원 < 12,000원 → 스킵
+        up.analyze_1h_regime = lambda ticker: (True, 0.1)
+        assert up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-EB"]) == 0, \
+            "12,000원 미만 예산인데 진입함"
+        assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), \
+            fake.account_calls
+        # 변동성 배수 1.0 → 예산 100,000원 → 정상 진입
+        up.analyze_1h_regime = lambda ticker: (True, 1.0)
+        assert up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-EB"]) == 1, \
+            "정상 예산인데 진입하지 않음"
+    finally:
+        for n, f in orig.items():
+            setattr(up, n, f)
+
+
+def test_half_take_profit_skips_micro_position():
+    """지시서 4-1: 총 12,000원 미만(잔여 6,000원 미만) 극소액은 절반익절 주문 스킵"""
+    reset()
+    assert up.MIN_HALF_TP_TOTAL_KRW == 12_000 and up.MIN_HALF_TP_REMAINDER_KRW == 6_000
+    up.upbit = FakeUpbit(cash=0.0, balances={"P": [10.0, 1_000.0]}, price=1_100.0)
+    quotes({"KRW-P": 1_100.0})
+    up.bot_managed_qty["KRW-P"] = 10.0
+    up.monitor_positions({"KRW-P": {"qty": 10.0, "avg_price": 1_000.0}})
+    assert up.trailing_state["KRW-P"]["half_sold"] is True, "스킵 후 트레일링 추적으로 넘어가지 않음"
+    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in up.upbit.account_calls), \
+        f"11,000원 극소액인데 절반 익절 주문이 나감: {up.upbit.account_calls}"
+    # 12,000원 이상이면 정상 절반 익절
+    reset()
+    up.upbit = FakeUpbit(cash=0.0, balances={"Q": [12.0, 1_000.0]}, price=1_100.0)
+    quotes({"KRW-Q": 1_100.0})
+    up.bot_managed_qty["KRW-Q"] = 12.0
+    up.monitor_positions({"KRW-Q": {"qty": 12.0, "avg_price": 1_000.0}})
+    assert any(isinstance(c, tuple) and c[0] == "sell" for c in up.upbit.account_calls), \
+        f"13,200원 포지션의 절반 익절이 실행되지 않음: {up.upbit.account_calls}"
 
 
 def test_no_hardcoded_secrets():
@@ -1164,6 +1356,14 @@ if __name__ == "__main__":
         ("⑩ 일일 실현손익 왕복 수수료 차감", test_daily_realized_pnl_deducts_round_trip_fee),
         ("⑩ 트레일링 바닥 영구 저장·후퇴 방지", test_trail_floor_saved_and_never_retreats),
         ("⑩ 시간청산 고점미달/동력소실 구분", test_time_exit_distinguishes_peak_failure_and_momentum_loss),
+        ("⑪ KST(Asia/Seoul) 날짜 기준 통일", test_today_kst_uses_asia_seoul),
+        ("⑪ flock 단일 인스턴스 중복 실행 차단", test_single_instance_lock_blocks_duplicate_run),
+        ("⑪ 손절 전송 중 신규 매수 잠정 차단", test_pending_stop_loss_blocks_new_buy_immediately),
+        ("⑪ 먼지 잔고 한도 제외", test_dust_position_excluded_from_holdings_limit),
+        ("⑪ 수동 청산 동기화(잔고 0 → 내부 정리)", test_manual_liquidation_sync_clears_internal_position),
+        ("⑪ 원화 trailing_stop_price 호가 내림·후퇴 방지", test_trailing_stop_price_is_krw_floored_and_never_retreats),
+        ("⑪ 절반익절 극소액(12,000원) 하한", test_half_take_profit_skips_micro_position),
+        ("⑪ 최소 진입금액(12,000원) 미달 스킵", test_skip_entry_below_half_exit_minimum),
         ("④ py_compile 통과", test_py_compile),
         ("④ 민감정보 하드코딩 0건", test_no_hardcoded_secrets),
         ("④ 필수 함수·중복집계 제거 확인", test_functions_exist),

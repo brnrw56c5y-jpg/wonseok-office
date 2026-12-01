@@ -6,6 +6,8 @@ import tempfile
 import time
 import types
 import unittest
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 if "requests" not in sys.modules:
     sys.modules["requests"] = types.ModuleType("requests")
@@ -140,16 +142,22 @@ class NhDirectiveTest(unittest.TestCase):
             "LOG_DIR": nh.LOG_DIR,
             "DRY_RUN": nh.DRY_RUN,
             "requests": nh.requests,
+            "LOCK_FILE": nh.LOCK_FILE,
+            "USE_MOCK": nh.USE_MOCK,
+            "call": nh.call,
         }
         self.tmpdir = tempfile.mkdtemp(prefix="nh_test_")
         nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
         nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.LOCK_FILE = os.path.join(self.tmpdir, "locks", "nh_bot.lock")
         nh.DRY_RUN = True
         nh.pending_orders.clear()
         nh.bot_managed_qty.clear()
         nh.trailing_state.clear()
         nh._prev_scan_prices.clear()
         nh._MINUTE_BAR_CACHE.clear()
+        nh._MINUTE_BAR_SOURCE.clear()
+        nh._NH_MINUTE_INSUFFICIENT.clear()
         nh.manual_carry_codes = set()
         nh.daily_stop_losses = 0
         nh.daily_stop_loss_codes.clear()
@@ -162,6 +170,9 @@ class NhDirectiveTest(unittest.TestCase):
         nh.LOG_DIR = self.orig["LOG_DIR"]
         nh.DRY_RUN = self.orig["DRY_RUN"]
         nh.requests = self.orig["requests"]
+        nh.LOCK_FILE = self.orig["LOCK_FILE"]
+        nh.USE_MOCK = self.orig["USE_MOCK"]
+        nh.call = self.orig["call"]
         nh.manual_carry_codes = set()
 
     # ---------------- 3-1 반등 확인 강화 ----------------
@@ -251,12 +262,15 @@ class NhDirectiveTest(unittest.TestCase):
     def test_manual_carry_pnl_separated_from_daily_loss_limit(self):
         nh.manual_carry_codes = {"214450"}
         nh.record_fill("214450", "sell", 1, 266_000.0, avg_price=280_000.0, source="테스트")
-        self.assertEqual(nh.daily_manual_realized_pnl_krw, -14_000.0)
+        # 지시서 3-2: gross - 매수수수료 - 매도수수료 - 매도세 (= compute_net_pnl)
+        expect_carry = nh.compute_net_pnl(280_000.0, 266_000.0, 1)["net_pnl_krw"]
+        self.assertAlmostEqual(nh.daily_manual_realized_pnl_krw, expect_carry, places=2)
         self.assertEqual(nh.daily_realized_pnl_krw, 0.0, "수동 이관 손익이 봇 손실한도 집계에 들어감")
         self.assertTrue(any("[이관손익]" in t for t in nh.daily_trades), "이관 손익 로그 없음")
 
         nh.record_fill("005930", "sell", 1, 70_000.0, avg_price=69_000.0, source="테스트")
-        self.assertEqual(nh.daily_realized_pnl_krw, 1_000.0, "봇 단타 손익이 정상 집계되지 않음")
+        expect_bot = nh.compute_net_pnl(69_000.0, 70_000.0, 1)["net_pnl_krw"]
+        self.assertAlmostEqual(nh.daily_realized_pnl_krw, expect_bot, places=2)
         self.assertEqual(nh.MAX_DAILY_LOSS_KRW, -50_000, "일일 손실 한도가 임의로 바뀜")
 
     def test_manual_carry_codes_persisted_in_state(self):
@@ -299,6 +313,269 @@ class NhDirectiveTest(unittest.TestCase):
             nh.get_nh_quote = orig_quote
         self.assertTrue(any("트레일링" in t for t in nh.daily_trades), nh.daily_trades)
         self.assertAlmostEqual(nh.trailing_state["000660"]["trail_floor"], 5.5, places=6)
+
+
+class NhFinalDirectiveTest(unittest.TestCase):
+    """최종본 지시서(2026-12-01) 반영분 검증: KST 날짜 / flock 잠금 / 공식 분봉+거래량 1.2배 /
+    세금·수수료 순손익 / 수동 매도 동기화 / 리스크 기반 예산·최소 2주 / 원화 trailing_stop_price."""
+
+    def setUp(self):
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE,
+            "LOG_DIR": nh.LOG_DIR,
+            "DRY_RUN": nh.DRY_RUN,
+            "requests": nh.requests,
+            "LOCK_FILE": nh.LOCK_FILE,
+            "USE_MOCK": nh.USE_MOCK,
+            "call": nh.call,
+        }
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_final_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.LOCK_FILE = os.path.join(self.tmpdir, "locks", "nh_bot.lock")
+        nh.DRY_RUN = True
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.last_order_ts.clear()
+        nh._prev_scan_prices.clear()
+        nh._MINUTE_BAR_CACHE.clear()
+        nh._MINUTE_BAR_SOURCE.clear()
+        nh._NH_MINUTE_INSUFFICIENT.clear()
+        nh.manual_carry_codes = set()
+        nh.daily_trades.clear()
+        nh.daily_realized_pnl_krw = 0.0
+        nh.daily_manual_realized_pnl_krw = 0.0
+        nh.daily_stop_losses = 0
+        nh.daily_buys = 0
+        nh.ignored_codes = set()
+        nh.consecutive_price_failures = 0
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+
+    # ---------------- 공통: KST 타임존 ----------------
+    def test_kst_daily_reset_across_utc_midnight(self):
+        """UTC 15:30(= KST 다음날 00:30)에 일일 리셋 날짜가 KST 기준으로 넘어간다"""
+        self.assertEqual(str(nh.KST), "Asia/Seoul")
+        self.assertEqual(str(nh.KST_TZ), "Asia/Seoul")
+        now = nh.now_kst()
+        self.assertEqual(now.utcoffset().total_seconds(), 9 * 3600)
+        expected = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
+        self.assertEqual(nh.today_kst_str(), expected)
+        self.assertEqual(nh.today_str_now(), expected)
+
+        # UTC로는 아직 12/1 15:30인데 KST로는 이미 12/2 00:30 → 일일 리셋 날짜가 12/2로 넘어간다
+        utc_midnight = datetime(2026, 12, 1, 15, 30, tzinfo=ZoneInfo("UTC"))
+        kst_time = utc_midnight.astimezone(ZoneInfo("Asia/Seoul"))
+        self.assertEqual(utc_midnight.strftime("%Y-%m-%d"), "2026-12-01")
+        self.assertEqual(kst_time.strftime("%Y-%m-%d"), "2026-12-02")
+        orig_now = nh.get_kst_now
+        nh.get_kst_now = lambda: utc_midnight.astimezone(ZoneInfo("Asia/Seoul"))
+        try:
+            self.assertEqual(nh.today_str_now(), "2026-12-02", "KST 00:00 리셋이 적용되지 않음")
+            self.assertEqual(nh.now_kst().strftime("%Y-%m-%d"), "2026-12-02")
+            # 장 시간 판정도 KST 기준(00:30은 장 시간 아님)
+            self.assertFalse(nh.is_market_open())
+            self.assertFalse(nh.is_buy_window())
+        finally:
+            nh.get_kst_now = orig_now
+        # KST 2026-12-02 09:30(= UTC 00:30)은 장 시간으로 판정된다
+        nh.get_kst_now = lambda: datetime(2026, 12, 2, 9, 30 or 0, tzinfo=ZoneInfo("Asia/Seoul"))
+        try:
+            self.assertTrue(nh.is_market_open(), "KST 장 시간 판정 실패")
+        finally:
+            nh.get_kst_now = orig_now
+
+    # ---------------- 공통: flock 단일 인스턴스 ----------------
+    def test_single_instance_flock_blocks_duplicate(self):
+        self.assertTrue(nh.acquire_single_instance_lock(), "첫 잠금 획득 실패")
+        try:
+            self.assertFalse(nh.acquire_single_instance_lock(), "두 번째 인스턴스가 통과됨")
+        finally:
+            nh.release_single_instance_lock()
+        self.assertTrue(nh.acquire_single_instance_lock(), "잠금 해제 후 재획득 실패")
+        nh.release_single_instance_lock()
+        self.assertEqual(os.path.basename(nh.lock_file_path()), "nh_bot.lock")
+
+    # ---------------- 3-1 공식 분봉 + 거래량 1.2배 ----------------
+    def test_official_nh_minute_bars_used_first(self):
+        """NH 공식 당일시간대별체결을 1분봉으로 집계해 우선 사용하고 출처를 남긴다"""
+        nh.USE_MOCK = False
+
+        def fake_call(path, payload=None, **kw):
+            self.assertEqual(path, "/krstock/quote/v1/currentExecution")
+            rows = []
+            for hhmm in ("09:31", "09:32", "09:33", "09:34", "09:35"):
+                rows.append({"bsop_hour": hhmm + ":00", "stck_prpr": 10_000, "cntg_vol": 100})
+            # 09:36분: 시가 10,000 → 종가 10,010(양봉), 거래량 300(직전 100의 3배)
+            rows.append({"bsop_hour": "09:36:00", "stck_prpr": 10_000, "cntg_vol": 100})
+            rows.append({"bsop_hour": "09:36:30", "stck_prpr": 10_010, "cntg_vol": 200})
+            # 09:37분은 아직 형성 중인 봉 → 판정에서 제외돼야 한다
+            rows.append({"bsop_hour": "09:37:05", "stck_prpr": 10_010, "cntg_vol": 5})
+            return {"Output_0": rows, "rsp_cd": "00000"}
+
+        nh.call = fake_call
+        nh.requests = types.SimpleNamespace()      # 네이버 폴백으로 가면 실패하게 둔다
+        nh._MINUTE_BAR_CACHE.clear()
+        nh._prev_scan_prices["005930"] = (10_010, time.time())
+        self.assertTrue(nh.is_bounce_confirmed("005930", 10_010), "공식 분봉 양봉·거래량 조건인데 불통과")
+        self.assertIn("NH공식", nh._MINUTE_BAR_SOURCE["005930"])
+
+    def test_bounce_requires_volume_1_2x_of_previous_bar(self):
+        """직전 1분봉 대비 거래량 1.2배 미만이면 통과하지 않는다(기존 평균 비교만으로는 부족)"""
+        def make_bars(last_vol):
+            return [
+                {"localDateTime": "20261201111000", "openPrice": 9_990.0, "highPrice": 10_000.0,
+                 "currentPrice": 10_000.0, "accumulatedTradingVolume": 100},
+                {"localDateTime": "20261201111100", "openPrice": 10_000.0, "highPrice": 10_000.0,
+                 "currentPrice": 9_995.0, "accumulatedTradingVolume": 100},
+                {"localDateTime": "20261201111200", "openPrice": 9_995.0, "highPrice": 10_000.0,
+                 "currentPrice": 10_000.0, "accumulatedTradingVolume": 100},
+                {"localDateTime": "20261201111300", "openPrice": 10_000.0, "highPrice": 10_000.0,
+                 "currentPrice": 10_000.0, "accumulatedTradingVolume": 100},
+                {"localDateTime": "20261201111400", "openPrice": 9_990.0, "highPrice": 10_010.0,
+                 "currentPrice": 10_005.0, "accumulatedTradingVolume": last_vol},
+                {"localDateTime": "20261201111500", "openPrice": 10_005.0, "highPrice": 10_010.0,
+                 "currentPrice": 10_005.0, "accumulatedTradingVolume": 10},
+            ]
+
+        for vol, expected in ((110, False), (119, False), (120, True), (300, True)):
+            bars = make_bars(vol)
+            nh.requests = types.SimpleNamespace(
+                get=lambda url, headers=None, timeout=5, _b=bars: type("_R", (), {"json": lambda s: _b})())
+            nh._MINUTE_BAR_CACHE.clear()
+            nh._prev_scan_prices["A"] = (10_000, time.time())
+            self.assertEqual(nh.is_bounce_confirmed("A", 10_000), expected,
+                             f"거래량 {vol} / 직전 100 → 기대 {expected}")
+
+    # ---------------- 3-2 세금·수수료 포함 실질손익 ----------------
+    def test_net_pnl_includes_tax_and_round_trip_fee(self):
+        info = nh.compute_net_pnl(10_000.0, 10_500.0, 10)
+        gross = 5_000.0
+        tax = 105_000.0 * 0.002              # 매도금액 × 증권거래세 0.20%
+        buy_fee = 100_000.0 * 0.0001         # 매수금액 × 0.01%
+        sell_fee = 105_000.0 * 0.0001        # 매도금액 × 0.01%
+        fee = buy_fee + sell_fee
+        self.assertAlmostEqual(info["gross_krw"], gross, places=2)
+        self.assertAlmostEqual(info["tax_krw"], tax, places=2)
+        self.assertAlmostEqual(info["fee_krw"], fee, places=2)
+        self.assertAlmostEqual(info["net_pnl_krw"], gross - tax - fee, places=2)
+        self.assertAlmostEqual(info["net_pnl_pct"], (gross - tax - fee) / 100_000.0 * 100.0, places=4)
+
+    def test_stop_loss_log_includes_tax_and_net_pnl(self):
+        nh.DRY_RUN = False
+        info = {"side": "sell", "ts": time.time() - 1.0, "price_ref": 10_000.0,
+                "avg_price": 10_200.0, "reason": "손절 -2.6%", "order_no": "O1"}
+        nh.record_stop_loss_fill_quality("005930", info, 5, 9_500.0)
+        log_path = pathlib.Path(self.tmpdir) / "nh_slippage_log.jsonl"
+        entry = json.loads(log_path.read_text(encoding="utf-8").strip().splitlines()[-1])
+        expect = nh.compute_net_pnl(10_200.0, 9_500.0, 5)
+        self.assertAlmostEqual(entry["net_pnl_krw"], expect["net_pnl_krw"], places=2)
+        self.assertAlmostEqual(entry["net_pnl_pct"], expect["net_pnl_pct"], places=4)
+        self.assertGreater(entry["tax_krw"], 0)
+        self.assertGreater(entry["fee_krw"], 0)
+        self.assertLess(entry["net_pnl_krw"], entry["gross_pnl_krw"])
+        # 지시서 4: 손절 로그에 평단·수량·비용률·실질 손실률·손절한도 초과 여부가 함께 남는다
+        self.assertEqual(entry["avg_price"], 10_200.0)
+        self.assertEqual(entry["filled_qty"], 5)
+        self.assertAlmostEqual(entry["fee_and_tax_pct"], expect["fee_and_tax_pct"], places=4)
+        self.assertGreater(entry["fee_and_tax_pct"], 0)
+        self.assertEqual(entry["exceeds_stop_limit"], bool(expect["net_pnl_pct"] < nh.STOP_LOSS_PCT))
+        self.assertTrue(entry["exceeds_stop_limit"], "실질 -6%대 손절인데 한도 초과 표시가 없음")
+        self.assertEqual(nh.KRX_SELL_TAX_RATE, 0.0020)
+        self.assertEqual(nh.NH_FEE_RATE_PER_SIDE, 0.0001)
+
+    # ---------------- 3-3 수동 매도 동기화 ----------------
+    def test_manual_sell_sync_clears_internal_position(self):
+        nh.bot_managed_qty.update({"005930": 3, "000660": 2})
+        nh.trailing_state.update({"005930": {"half_sold": True, "trailing_active": True,
+                                              "peak_pnl": 4.0, "trailing_stop_price": 10_300},
+                                  "000660": {"half_sold": False, "peak_pnl": 0.5}})
+        # 000660은 매도 미체결이 살아 있음 → 정리 보류
+        nh.pending_orders["000660"] = {"side": "sell", "qty": 2, "remaining_qty": 2, "filled_qty": 0,
+                                       "ts": time.time(), "status": nh.ORDER_STATUS_ACCEPTED,
+                                       "is_stop_loss": False, "stop_loss_counted": False}
+        cleared = nh.sync_manual_liquidations({})
+        self.assertEqual(cleared, 1)
+        self.assertNotIn("005930", nh.bot_managed_qty)
+        self.assertNotIn("005930", nh.trailing_state)
+        self.assertIn("000660", nh.bot_managed_qty)
+        self.assertTrue(any("[수동청산동기화]" in t for t in nh.daily_trades), nh.daily_trades)
+
+    # ---------------- 3-4 / 4-1 리스크 기반 예산·최소 2주 ----------------
+    def test_risk_based_budget_matches_seed(self):
+        self.assertEqual(nh.NH_SEED_KRW, 1_200_000)
+        # 120만 × 0.8% = 9,600원 ÷ (손절 2.5% + 비용 0.22%) ≈ 352,941원 → 기존 35만원 한도가 그대로 유효
+        self.assertAlmostEqual(nh.risk_based_budget(50_000), 352_941, delta=10)
+        self.assertEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)), nh.MAX_BUDGET_PER_STOCK)
+
+    def test_skip_single_share_high_price_stock(self):
+        """예산으로 2주가 안 되는 고가주는 스킵, 2주 이상이면 매수"""
+        orig = {"quote": nh.get_nh_quote_full, "trend": nh.check_5d_trend_and_surge,
+                "bounce": nh.is_bounce_confirmed, "buywin": nh.is_buy_window,
+                "order": nh.place_order, "cash": nh.get_holdings_and_cash}
+        placed = []
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
+        nh.is_bounce_confirmed = lambda code, cur: True
+        nh.get_adaptive_scale = lambda: (1.0, "정상100%")
+        nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
+            placed.append((side, code, qty, price)) or {"accepted": True, "filled_qty": qty,
+                                                      "fill_price": float(price), "pending_qty": 0})
+        try:
+            # 고가주(300,000원): 350,000 ÷ 300,000 = 1주 → 스킵
+            nh.get_nh_quote_full = lambda code: (300_000, 310_000, 295_000, 290_000, 1_000_000)
+            bought = nh.scan_and_buy({}, {}, 10_000_000, candidates=[{"code": "005930", "name": "삼성전자"}])
+            self.assertEqual(bought, 0, f"1주만 살 수 있는 고가주를 매수함: {placed}")
+            self.assertEqual(placed, [])
+            # 100,000원: 3주 → 매수
+            nh.get_nh_quote_full = lambda code: (100_000, 103_500, 99_000, 97_000, 1_000_000)
+            bought = nh.scan_and_buy({}, {}, 10_000_000, candidates=[{"code": "000660", "name": "SK하이닉스"}])
+            self.assertEqual(bought, 1, f"2주 이상 가능한 종목이 막힘: {placed}")
+            self.assertEqual(placed[0][2], 3)
+        finally:
+            nh.get_nh_quote_full = orig["quote"]
+            nh.check_5d_trend_and_surge = orig["trend"]
+            nh.is_bounce_confirmed = orig["bounce"]
+            nh.is_buy_window = orig["buywin"]
+            nh.place_order = orig["order"]
+            nh.get_holdings_and_cash = orig["cash"]
+
+    # ---------------- 공통: 원화 trailing_stop_price ----------------
+    def test_trailing_stop_price_krw_tick_and_no_retreat(self):
+        self.assertEqual(nh.floor_to_krx_tick(10_678.9), 10_670)
+        self.assertEqual(nh.floor_to_krx_tick(2_047), 2_045)
+        self.assertEqual(nh.floor_to_krx_tick(234_567), 234_500)
+        st = {"half_sold": True, "trailing_active": True, "peak_pnl": 8.0}
+        stop = nh._resolve_trailing_stop_price(st, 10_123.0)
+        self.assertEqual(stop, 10_670)          # 10,123 × 1.055 = 10,679.8 → 호가 10원 내림
+        self.assertEqual(st["trailing_stop_price"], 10_670)
+        nh.trailing_state["005930"] = st
+        nh.save_state("2026-12-01")
+        with open(nh.STATE_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["trailing_state"]["005930"]["trailing_stop_price"], 10_670)
+        # 고점이 낮게 복원돼도(후보 10,570) 저장된 기준가 아래로 내려가지 않는다
+        restored = {"half_sold": True, "trailing_active": True, "peak_pnl": 6.5,
+                    "trailing_stop_price": 10_670}
+        self.assertEqual(nh._resolve_trailing_stop_price(restored, 10_123.0), 10_670)
+
+    def test_trailing_sell_uses_krw_stop_price(self):
+        """원화 기준가(10,670) 아래로 내려가면 매도 — % 기준(4.5%)만으로는 걸리지 않는 지점"""
+        nh.DRY_RUN = True
+        nh.trailing_state["005930"] = {"half_sold": True, "trailing_active": True,
+                                       "peak_pnl": 8.0, "trailing_stop_price": 10_670}
+        orig_quote = nh.get_nh_quote
+        nh.get_nh_quote = lambda code: (10_600, 10_700)
+        try:
+            nh.monitor_positions({"005930": {"qty": 3, "avg_price": 10_123.0}})
+        finally:
+            nh.get_nh_quote = orig_quote
+        self.assertTrue(any("트레일링" in t for t in nh.daily_trades), nh.daily_trades)
+        self.assertEqual(nh.trailing_state["005930"]["trailing_stop_price"], 10_670)
 
 
 if __name__ == "__main__":
