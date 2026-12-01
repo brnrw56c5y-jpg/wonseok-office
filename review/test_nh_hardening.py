@@ -882,17 +882,27 @@ class NhReviewPatchTest(unittest.TestCase):
         self.assertIn("수동대사필요", buf.getvalue(), "수동 대사 경고가 없음")
 
     def test_zero_balance_change_still_confirms_close(self):
-        """키링 #242 회귀: 잔고 변화가 없으면(취소·미체결 종료) 기존처럼 종료 확정"""
+        """부이 #267: 잔고 변화 0만으로는 종료를 확정하지 않는다(fail-closed·pending 보존).
+
+        취소·미체결 종료일 수도 있지만, 주문 ID별 체결/취소 확정 증거 없이 pending을 지우면
+        그 주문의 체결을 영영 놓친다 → (False, 0) 반환 + uncertain/수동 대사 경로로 남긴다.
+        """
+        import io
+        from contextlib import redirect_stdout
+
         nh.DRY_RUN = False
         self._seed_buy_pending(order_no="B243")
         nh.pending_orders["005930"]["before_qty"] = 5
         orig = nh.get_holdings
         nh.get_holdings = lambda: {"005930": {"qty": 5, "avg_price": 10_000.0}}
+        buf = io.StringIO()
         try:
-            res = nh.reconcile_closed_order_with_balance("005930", nh.pending_orders["005930"])
+            with redirect_stdout(buf):
+                res = nh.reconcile_closed_order_with_balance("005930", nh.pending_orders["005930"])
         finally:
             nh.get_holdings = orig
-        self.assertEqual(res, (True, 0), f"잔고 무변화 종료를 확정하지 않음: {res}")
+        self.assertEqual(res, (False, 0), f"잔고 무변화만으로 종료를 확정함: {res}")
+        self.assertIn("종료미확정", buf.getvalue(), "fail-closed 로그 없음")
 
     def test_stale_pending_kept_without_fill_evidence(self):
         """stale + 미체결 목록에 없어도 체결량을 모르면 pending 삭제 대신 불확실 잠금 유지"""
@@ -1156,6 +1166,209 @@ class NhQueue247Test(unittest.TestCase):
         nh.get_holdings = self._holdings(5)
         nh.reconcile_closed_order_with_balance("005930", nh.pending_orders["005930"])
         self.assertEqual(nh.daily_stop_losses, 0, "매수 체결을 손절로 집계함")
+
+
+class NhSafetyPatchTest(unittest.TestCase):
+    """셋톡 AI비서실 안전 보완 4건(큐 #278·키링 #277·부이 #267) + 일일정산 메일 중지."""
+
+    def setUp(self):
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "LOCK_FILE": nh.LOCK_FILE,
+            "DRY_RUN": nh.DRY_RUN, "get_holdings": nh.get_holdings, "save_state": nh.save_state,
+            "fetch_unfilled_rows": nh.fetch_unfilled_rows, "query_order_fill": nh.query_order_fill,
+            "balance_based_fill": nh.balance_based_fill, "requests": nh.requests,
+            "get_nh_quote": nh.get_nh_quote, "place_order": nh.place_order,
+            "smtp": nh.smtplib, "NAVER_EMAIL": nh.NAVER_EMAIL,
+            "NAVER_APP_PW": nh.NAVER_APP_PW, "REPORT_TO_EMAIL": nh.REPORT_TO_EMAIL,
+            "EMAIL_SENDING_ENABLED": nh.EMAIL_SENDING_ENABLED,
+            "ORDER_FILL_WAIT_SEC": nh.ORDER_FILL_WAIT_SEC, "ORDER_FILL_RETRIES": nh.ORDER_FILL_RETRIES,
+            "ORDER_FILL_RETRY_INTERVAL_SEC": nh.ORDER_FILL_RETRY_INTERVAL_SEC,
+        }
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_safety267_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.LOCK_FILE = os.path.join(self.tmpdir, "locks", "nh_bot.lock")
+        nh.DRY_RUN = False
+        nh.ORDER_FILL_WAIT_SEC = 0
+        nh.ORDER_FILL_RETRIES = 1
+        nh.ORDER_FILL_RETRY_INTERVAL_SEC = 0
+        nh.save_state = lambda *a, **k: None
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.last_order_ts.clear()
+        nh.daily_trades.clear()
+        nh.daily_stop_loss_codes.clear()
+        nh.daily_buys = 0
+        nh.daily_stop_losses = 0
+        nh.daily_realized_pnl_krw = 0.0
+        nh.consecutive_price_failures = 0
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.last_order_ts.clear()
+        nh.daily_trades.clear()
+        nh.daily_stop_losses = 0
+        nh.consecutive_price_failures = 0
+
+    def _seed(self, side="buy", qty=5, before_qty=5, order_no="K277", extra=None):
+        info = {
+            "side": side, "qty": qty, "remaining_qty": qty, "filled_qty": 0,
+            "ts": time.time(), "order_no": order_no, "price_ref": 10_000.0,
+            "avg_price": 10_000.0, "before_qty": before_qty, "reason": "테스트",
+            "status": nh.ORDER_STATUS_ACCEPTED, "intent_id": "SUB-OLD-1",
+            "is_stop_loss": False, "stop_loss_counted": False,
+        }
+        if extra:
+            info.update(extra)
+        nh.pending_orders["005930"] = info
+        return info
+
+    # ---------------- ① 잔고 변화 0은 종료 확정 금지 ----------------
+    def test_zero_balance_change_keeps_pending_in_confirm(self):
+        import io
+        from contextlib import redirect_stdout
+
+        self._seed(qty=5, before_qty=5, order_no="Z277")
+        nh.pending_orders["005930"]["ts"] = time.time() - nh.PENDING_STALE_SEC * 3
+        nh.fetch_unfilled_rows = lambda: []
+        nh.query_order_fill = lambda code, order_no, qty: None
+        nh.balance_based_fill = lambda *a, **k: None
+        nh.get_holdings = lambda: {"005930": {"qty": 5, "avg_price": 10_000.0}}   # 변화 0
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            out = nh.confirm_pending_order("005930")
+        self.assertIn("005930", nh.pending_orders, "잔고 무변화를 종료로 단정해 pending을 지움")
+        self.assertEqual(nh.pending_orders["005930"]["status"], nh.ORDER_STATUS_UNCERTAIN,
+                         f"수동 대사/불확실 경로로 가지 않음: {nh.pending_orders['005930']}")
+        self.assertEqual(nh.bot_managed_qty.get("005930", 0), 0, "체결 없이 보유를 반영함")
+        self.assertIn("종료미확정", buf.getvalue())
+
+    # ---------------- ② 잔고 대사 수량 상한 미상 → fail-closed ----------------
+    def test_cap_balance_fill_fail_closed_when_order_qty_unknown(self):
+        info = self._seed(qty=5, before_qty=0)
+        info.pop("qty")
+        info.pop("remaining_qty")
+        capped = nh.cap_balance_fill("005930", info, "buy", 5)
+        self.assertEqual(capped, (False, 0), f"수량 상한 미상인데 잔고 변화를 인정: {capped}")
+        nh.get_holdings = lambda: {"005930": {"qty": 5, "avg_price": 10_000.0}}
+        res = nh.reconcile_closed_order_with_balance("005930", info)
+        self.assertEqual(res, (False, 0), f"상한 미상인데 종료/체결 확정: {res}")
+        self.assertEqual(nh.bot_managed_qty.get("005930", 0), 0, "상한 미상인데 보유 반영")
+
+    def test_confirm_balance_path_fail_closed_when_qty_unknown(self):
+        info = self._seed(qty=5, before_qty=0, order_no="Q267")
+        info.pop("qty")
+        info.pop("remaining_qty")
+        nh.query_order_fill = lambda code, order_no, qty: None
+        nh.balance_based_fill = lambda *a, **k: {"filled_qty": 5, "fill_price": 0.0,
+                                                 "remaining_qty": None, "source": "잔고대조"}
+        out = nh.confirm_pending_order("005930")
+        self.assertEqual(nh.bot_managed_qty.get("005930", 0), 0,
+                         f"상한 미상인데 잔고 변화로 보유 반영: {nh.bot_managed_qty}")
+        self.assertIn("005930", nh.pending_orders, "상한 미상인데 pending 삭제")
+        self.assertEqual(out.get("filled_qty"), 0)
+
+    # ---------------- ③ 동일 종목 복수 미체결 덮어쓰기 방지 ----------------
+    def test_guard_pending_overwrite_blocks_active_other_order(self):
+        info = self._seed(side="sell", qty=5)
+        self.assertFalse(nh.guard_pending_overwrite("005930", "buy", "SUB-NEW-9"),
+                         "활성 매도 주문이 있는데 신규 매수 pending 등록 허용")
+        self.assertTrue(nh.guard_pending_overwrite("005930", "sell", "SUB-OLD-1"),
+                        "같은 intent 재진입까지 막음")
+        # 잔량 0 + 잠금 아님 = 끝난 기록 → 진행 가능
+        info["remaining_qty"] = 0
+        self.assertTrue(nh.guard_pending_overwrite("005930", "buy", "SUB-NEW-10"))
+        # 접수 미확인(uncertain)은 잔량 0이어도 살아있는 주문으로 본다
+        info["remaining_qty"] = 0
+        info["status"] = nh.ORDER_STATUS_UNCERTAIN
+        self.assertFalse(nh.guard_pending_overwrite("005930", "buy", "SUB-NEW-11"),
+                         "uncertain 잠금을 덮어씀")
+
+    def test_place_order_does_not_overwrite_active_pending(self):
+        info = self._seed(side="buy", qty=5, before_qty=0, order_no="KEEP-1")
+        out = nh.place_order("buy", "005930", 3, price=10_000, reason="테스트", ref_price=10_000.0)
+        self.assertFalse(out["accepted"])
+        self.assertEqual(nh.pending_orders["005930"]["order_no"], "KEEP-1", "기존 주문 추적이 덮어써짐")
+        self.assertEqual(nh.pending_orders["005930"]["intent_id"], info["intent_id"])
+
+    # ---------------- ④ 조회 오류 fail-closed ----------------
+    def test_trend_check_returns_false_on_exception(self):
+        class _Boom:
+            def get(self, *a, **k):
+                raise RuntimeError("네트워크 오류")
+        nh.requests = _Boom()
+        ok, surge = nh.check_5d_trend_and_surge("005930", 10_000, 100_000)
+        self.assertFalse(ok, "추세 조회 예외인데 통과(True)시킴")
+        self.assertEqual(surge, 0.0)
+
+    def test_trend_check_returns_false_on_http_error_and_short_data(self):
+        class _Resp:
+            def __init__(self, status, rows):
+                self.status_code = status
+                self._rows = rows
+
+            def json(self):
+                return self._rows
+        nh.requests = types.SimpleNamespace(get=lambda *a, **k: _Resp(500, []))
+        self.assertFalse(nh.check_5d_trend_and_surge("005930", 10_000, 100_000)[0],
+                         "HTTP 오류인데 통과")
+        nh.requests = types.SimpleNamespace(get=lambda *a, **k: _Resp(200, [{"closePrice": "10000"}] * 3))
+        self.assertFalse(nh.check_5d_trend_and_surge("005930", 10_000, 100_000)[0],
+                         "일봉 부족인데 통과")
+
+    def test_monitor_quote_failure_logs_warning_and_counts(self):
+        import io
+        from contextlib import redirect_stdout
+
+        nh.bot_managed_qty["005930"] = 5
+        nh.get_nh_quote = lambda code: (0, 0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            nh.monitor_positions({"005930": {"qty": 5, "avg_price": 10_000.0}})
+        log = buf.getvalue()
+        self.assertEqual(nh.consecutive_price_failures, 1, "시세 실패 집계 누락")
+        self.assertIn("시세경고", log, f"조용히 건너뛰었음(경고 없음): {log!r}")
+        self.assertEqual(nh.daily_trades, [])
+
+    def test_monitor_quote_exception_logs_warning(self):
+        import io
+        from contextlib import redirect_stdout
+
+        def _boom(code):
+            raise RuntimeError("quote down")
+        nh.get_nh_quote = _boom
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            nh.monitor_positions({"005930": {"qty": 5, "avg_price": 10_000.0}})
+        self.assertEqual(nh.consecutive_price_failures, 1, "시세 예외 집계 누락")
+        self.assertIn("시세경고", buf.getvalue())
+
+    # ---------------- 일일정산: 메일 중지·파일 저장 ----------------
+    def test_daily_summary_written_to_file_without_smtp(self):
+        class _NoSMTP:
+            def __init__(self, *a, **k):
+                raise AssertionError("일일정산에서 SMTP를 열었습니다(메일 발송 중지 위반)")
+        nh.smtplib = types.SimpleNamespace(SMTP=_NoSMTP)
+        nh.NAVER_EMAIL = "test@naver.com"
+        nh.NAVER_APP_PW = "pw"
+        nh.REPORT_TO_EMAIL = "test@naver.com"
+        nh.EMAIL_SENDING_ENABLED = False
+        nh.DRY_RUN = False
+        nh.daily_trades.append("09:10:00 [체결] BUY 005930 3주")
+        nh.send_daily_summary({"005930": {"qty": 3, "avg_price": 10_000.0}})
+        path = pathlib.Path(self.tmpdir) / f"daily_summary_nh_{nh.now_kst().strftime('%Y-%m-%d')}.md"
+        self.assertTrue(path.exists(), "일일정산 파일이 생성되지 않음")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("NH 자동매매 일일정산", text)
+        self.assertIn("005930", text)
+        self.assertIn("오늘 집계", text)
+
+
 
 
 if __name__ == "__main__":

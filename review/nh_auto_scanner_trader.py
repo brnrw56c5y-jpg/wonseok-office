@@ -48,6 +48,14 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
   19) 리스크 기반 매수금액: 거래당 허용 손실(계좌 시드의 0.8%) ÷ (손절폭 2.5% + 비용 0.22%)로 산출한 한도와
      기존 종목당 한도 중 작은 값을 쓰고, 산출 예산으로 2주가 안 되는 고가주는 스킵한다(절반익절 불가 방지).
   20) 트레일링 청산 기준을 실제 원화 가격(trailing_stop_price)으로 저장 → KRX 호가 단위 내림 + max(이전,신규).
+- 일일정산(2026-12-01 지시):
+  25) 이메일 발송을 중지하고 logs/daily_summary_nh_YYYY-MM-DD.md 파일로 정산 내역을 남긴다(UTF-8 명시).
+     (발송 코드는 EMAIL_SENDING_ENABLED=True일 때만 동작하도록 보존)
+- 안전 보완(셋톡 큐 #278·키링 #277·부이 #267):
+  26) 잔고 변화 0만으로 주문 종료를 확정하지 않는다(fail-closed: pending 보존·uncertain/수동 대사).
+  27) 잔고 대사 수량 상한(주문 qty)을 알 수 없으면 잔고 변화를 반영하지 않는다(fail-closed).
+  28) 같은 종목에 활성 pending_orders가 있으면 신규 주문을 차단하고 기존 추적을 덮어쓰지 않는다.
+  29) 추세·거래량·잔고·시세 조회 오류는 매수 보류/경고·실패 집계로 처리한다(fail-closed).
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
@@ -86,7 +94,7 @@ MAX_BUDGET_PER_STOCK = 350_000   # 종목당 매수 금액 (원) - 수익성·�
 NH_SEED_KRW = int(os.getenv("NH_SEED_KRW", "1200000") or 1_200_000)   # 실계좌 운용 시드(원)
 RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.8") or 0.8)  # 거래당 허용 손실(% of 시드)
 MIN_SHARES_PER_TRADE = 2          # 산출 예산으로 2주 미만이면 절반 익절이 불가해 스킵
-MAX_HOLDINGS = 5                 # 동시 최대 보유 종목 수 (이관 종목 포함)
+MAX_HOLDINGS = 5                 # 동시 최대 보유 종목 수 — '수동 장기 보유주(ignored_codes) 제외 순수 봇 단타 관리 종목' 기준
 MAX_DAILY_BUYS = 10              # 하루 최대 신규 매수 횟수 (익절 후 회전 포함, 손절2회/-5만원 시 중단)
 MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 매수 자동 중단
 # 일일 손실 한도 검토(2026-12-01 지시서 3-3): -50,000원은 종목당 35만원·손절 -2.5%(약 8,750원) 기준
@@ -176,6 +184,9 @@ ignored_codes = set()    # 기존 장기 보유 종목 보호 목록
 NAVER_EMAIL = os.getenv("NAVER_EMAIL", "")
 NAVER_APP_PW = os.getenv("NAVER_APP_PW", "")
 REPORT_TO_EMAIL = os.getenv("REPORT_TO_EMAIL", NAVER_EMAIL)
+# 일일정산 발송 방식(2026-12-01 사용자 지시): 이메일 발송을 중지하고 정산 파일로만 남긴다.
+# (피클이 이 파일을 구글 드라이브로 올려 사용자가 직접 볼 수 있게 한다)
+EMAIL_SENDING_ENABLED = os.getenv("SUMMARY_EMAIL_ENABLED", "false").strip().lower() in ("true", "1", "yes")
 
 
 def current_mode_tag() -> str:
@@ -453,6 +464,40 @@ def has_live_buy_pending(code: str) -> bool:
     return str(info.get("status") or "") in LOCKED_STATUSES
 
 
+def pending_is_active(info) -> bool:
+    """pending 항목이 '살아있는 주문'(미체결 잔량 또는 접수 미확인 잠금)인지 판단한다."""
+    if not isinstance(info, dict):
+        return False
+    try:
+        remain = float(info.get("remaining_qty", 0) or 0)
+    except Exception:
+        remain = 0.0
+    if not is_finite_number(remain):
+        remain = 0.0
+    if remain > 0:
+        return True
+    return str(info.get("status") or "") in LOCKED_STATUSES
+
+
+def guard_pending_overwrite(code: str, side: str, intent_id: str) -> bool:
+    """같은 종목의 활성 pending_orders를 신규 주문으로 덮어쓰지 않게 가드한다(부이 #267).
+
+    pending_orders는 종목당 1건만 담을 수 있으므로, 다른 주문(order_no/intent_id)이 살아 있는데
+    새 주문을 등록하면 앞 주문의 체결 추적이 사라진다. True=진행 가능, False=차단(기존 추적 보존).
+    """
+    info = pending_orders.get(code)
+    if not pending_is_active(info):
+        return True
+    prev_intent = str(info.get("intent_id") or "")
+    if prev_intent and intent_id and prev_intent == intent_id:
+        return True
+    print(f"[주문차단-덮어쓰기방지] {code} 이미 활성 {info.get('side')} 주문 추적이 있습니다"
+          f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
+          f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) "
+          f"→ 신규 {side} 주문을 보내지 않고 기존 추적을 보존")
+    return False
+
+
 def reconcile_buy_before_sell(code: str) -> bool:
     """매도 주문 전에 같은 종목의 살아있는 매수 미체결을 대사한다(매도 pending 덮어쓰기 방지).
 
@@ -513,7 +558,10 @@ def reconcile_buy_before_sell(code: str) -> bool:
 
 
 def count_open_positions(managed_holdings: dict) -> int:
-    """현재 보유(봇 관리) 종목 + 미체결 매수 예약 종목 수 = 한도 계산에 쓰는 실제 점유 칸"""
+    """현재 보유(봇 관리) 종목 + 미체결 매수 예약 종목 수 = 한도 계산에 쓰는 실제 점유 칸.
+
+    기준은 '수동 장기 보유주(ignored_codes) 제외 순수 봇 단타 관리 종목'이다(MAX_HOLDINGS=5).
+    """
     codes = set(managed_holdings.keys())
     codes |= {c for c, q in bot_managed_qty.items() if int(q) > 0}
     codes |= {
@@ -760,22 +808,31 @@ def cap_balance_fill(code: str, info: dict, side: str, filled_qty, tag: str = "�
 
     같은 종목 수동 매매·다른 주문 체결이 겹치면 잔고 변화가 내 주문 수량보다 클 수 있다.
     그 초과분까지 봇 관리 수량·실현손익에 귀속하면 보유가 부풀고 손절·한도 판정이 어긋난다(큐 #247).
-    상한을 걸어도 '종료 확정' 자체는 막지 않는다 — 계좌 미체결 목록에서 사라진 주문은 이미 끝났으므로,
-    남은 수량까지만 반영하고 경고를 남긴 뒤 대사를 끝내야 손절 매도가 영원히 보류되지 않는다.
+    상한이 있으면 남은 수량까지만 반영하고 경고를 남긴 뒤 대사를 끝낸다(손절 매도가 영원히 보류되지 않게).
 
-    반환: (인정 수량, 초과분)
+    fail-closed(부이 #267): 주문 수량 상한 자체를 알 수 없으면(qty 누락·비정상) 잔고 변화를
+    내 주문 체결로 귀속할 수 없으므로 (False, 0)을 돌려준다 — 호출부는 pending을 보존해야 한다.
+
+    반환: (인정 수량, 초과분) 또는 (False, 0)(=상한 미상 fail-closed)
     """
     try:
         qty = float(filled_qty)
     except Exception:
-        return 0.0, 0.0
+        return False, 0
     if not is_finite_number(qty):
-        return 0.0, 0.0
-    if qty <= 0:
-        return qty, 0.0
+        return False, 0
     cap = order_remaining_for_fill_cap(info)
     if cap is None:
-        return qty, 0.0
+        try:
+            raw_qty = info.get("qty") if isinstance(info, dict) else None
+        except Exception:
+            raw_qty = None
+        print(f"[잔고대사-상한미상] {code} {side} {tag} 주문 수량 상한을 알 수 없음(qty={raw_qty!r}) "
+              f"→ 잔고 변화를 체결로 귀속하지 않음(fail-closed: pending 유지·수동 대사 필요)")
+        return False, 0
+    if qty <= 0:
+        print(f"[잔고대사-보류] {code} {side} {tag} 잔고 변화 {qty:.0f}주 이하 → 체결로 보지 않고 pending 보존")
+        return False, 0
     excess = qty - cap
     if excess <= BALANCE_FILL_OVERFLOW_TOL:
         return qty, 0.0
@@ -833,6 +890,8 @@ def reconcile_closed_order_with_balance(code: str, info: dict) -> tuple:
     fail-closed(키링 #242): 잔고 변화가 주문 방향과 반대(new_fill < 0)면 그 변화를 내 주문의
     체결로 볼 수 없다(수동 거래·다른 주문 혼입 등). 이때는 종료를 확정하지 않고 (False, 0)을
     돌려 pending을 잠금·수동 대사로 남기고 매도도 보류시킨다.
+    fail-closed(부이 #267): 잔고 변화가 0이라고 해서 취소·종료로 단정하지 않는다 — 주문 ID별
+    체결/취소 증거가 없으면 (False, 0)을 돌려 pending을 보존하고 uncertain/수동 대사로 보낸다.
     """
     if not isinstance(info, dict):
         return False, 0
@@ -863,11 +922,19 @@ def reconcile_closed_order_with_balance(code: str, info: dict) -> tuple:
             print(f"[잔고대사-방향불일치] {code} {side} 잔고 기준 체결 {int(filled_total)}주 < 이미 반영 {already}주 "
                   f"→ 종료 확정 금지(fail-closed: pending 유지·매도 보류·수동 대사 필요)")
             return False, 0
-        return True, 0
+        # 잔고 변화 0 = 취소·미체결 종료일 수도 있지만, 주문 ID별 체결/취소 증거 없이는 단정할 수 없다.
+        # 여기서 (True, 0)을 돌려주면 호출부가 pending을 지우고 매도까지 진행한다(부이 #267).
+        print(f"[잔고대사-종료미확정] {code} {side} 잔고 변화 0주 — 주문 체결/취소 확정 증거 없이 "
+              f"종료를 확정하지 않음(fail-closed: pending 유지·uncertain/수동 대사 경로)")
+        return False, 0
     # 주문 남은 수량 상한(큐 #247): 잔고 변화가 주문 수량을 넘는 초과분은 이 주문 체결로 귀속하지 않는다.
     # 상한을 걸어도 종료는 확정한다 — 계좌 미체결 목록에서 사라진 주문은 이미 끝났으므로,
     # 여기서 False를 돌려주면 매도 전 매수 대사가 영원히 보류돼 손절 매도까지 막힌다.
+    # 단 주문 수량 상한을 모르면(부이 #267) 체결 귀속 자체가 불가하므로 fail-closed로 보류한다.
     new_fill, _excess = cap_balance_fill(code, info, side, new_fill)
+    if new_fill is False:
+        print(f"[잔고대사-보류] {code} {side} 주문 수량 상한 미상 → 체결 확정 보류(pending 유지)")
+        return False, 0
     new_fill = int(new_fill)
     fill_px = float(info.get("price_ref", 0) or 0)
     applied = record_fill(code, side, new_fill, fill_px,
@@ -1189,8 +1256,15 @@ def confirm_pending_order(code: str, before_qty=None, out: dict = None) -> dict:
     cumulative = int(q.get("filled_qty", 0) or 0)
     filled_now = max(0, cumulative - already)
     # 잔고 변화로 추정한 체결량은 수동 매매·다른 주문 혼입으로 주문 수량을 넘을 수 있다 → 상한(큐 #247)
+    # 주문 수량 상한을 모르면(부이 #267) 잔고 변화를 내 주문 체결로 귀속할 수 없다 → fail-closed(pending 보존)
     if "잔고" in str(q.get("source", "")):
-        filled_now = int(cap_balance_fill(code, info, info.get("side", "buy"), filled_now, tag="잔고대조")[0])
+        capped = cap_balance_fill(code, info, info.get("side", "buy"), filled_now, tag="잔고대조")
+        if capped[0] is False:
+            print(f"[잔고대조-보류] {code} {info.get('side')} 주문 수량 상한 미상 → 잔고 변화를 체결로 "
+                  f"확정하지 않고 pending 유지(수동 대사 필요)")
+            out["pending_qty"] = int(float(info.get("remaining_qty", 0) or 0))
+            return out
+        filled_now = int(capped[0])
     fill_price = float(q.get("fill_price") or 0) or float(info.get("price_ref", 0) or 0)
     applied = record_fill(
         code, info.get("side", "buy"), filled_now, fill_price,
@@ -1245,20 +1319,31 @@ def reconcile_pending_orders(holdings: dict):
 # =========================================================================
 # 일일정산 메일
 # =========================================================================
+def daily_summary_path(today_str: str) -> pathlib.Path:
+    """일일정산 파일 경로: logs/daily_summary_nh_YYYY-MM-DD.md"""
+    return pathlib.Path(LOG_DIR) / f"daily_summary_nh_{today_str}.md"
+
+
 def send_daily_summary(holdings: dict):
-    """오후 15:35 이후 하루 1통 일일정산 메일 발송 (DRY_RUN에서는 실제 발송 차단)"""
+    """오후 15:35 이후 하루 1회 정산 내역을 파일로 저장한다(이메일 발송은 기본 중지).
+
+    - 기본 동작: 메일을 보내지 않고 logs/daily_summary_nh_YYYY-MM-DD.md 에 UTF-8로 기록
+      (사용자는 구글 드라이브 동기화로 이 파일을 직접 확인)
+    - EMAIL_SENDING_ENABLED=True로 명시한 경우에만 기존 SMTP 발송을 수행한다(UTF-8 명시 유지)
+    """
     today_str = now_kst().strftime("%Y-%m-%d")
     lines = [
-        f"[NH 자동매매 일일정산] {today_str} (DRY_RUN={DRY_RUN}, MOCK={USE_MOCK})",
+        f"# NH 자동매매 일일정산 {today_str}",
+        f"(DRY_RUN={DRY_RUN}, MOCK={USE_MOCK}, 모드={current_mode_tag()})",
         "",
-        "1. 오늘 체결/로그 내역:",
+        "## 1. 오늘 체결/로그 내역",
     ]
     if daily_trades:
         lines.extend(f"- {t}" for t in daily_trades)
     else:
         lines.append("- 오늘 신규 매수/매도 없음")
     lines.append("")
-    lines.append("2. 장 마감 기준 봇 관리 보유 종목:")
+    lines.append("## 2. 장 마감 기준 봇 관리 보유 종목")
     if holdings:
         for code, pos in holdings.items():
             lines.append(f"- {code}: {pos['qty']}주 (평단 {pos['avg_price']:,.0f}원)")
@@ -1266,21 +1351,36 @@ def send_daily_summary(holdings: dict):
         lines.append("- 보유 종목 없음")
 
     lines.append("")
-    lines.append("3. 수동 이관 종목 손익(봇 일일 손실한도 제외):")
+    lines.append("## 3. 수동 이관 종목 손익(봇 일일 손실한도 제외)")
     if daily_manual_realized_pnl_krw:
         lines.append(f"- {daily_manual_realized_pnl_krw:+,.0f}원 (봇 단타 손익 {daily_realized_pnl_krw:+,.0f}원 / 한도 {MAX_DAILY_LOSS_KRW:,}원)")
     else:
         lines.append("- 없음")
+    lines.append("")
+    lines.append("## 4. 오늘 집계")
+    lines.append(f"- 매수 {daily_buys}회 / 손절 {daily_stop_losses}회 / 실현 순손익 {daily_realized_pnl_krw:+,.0f}원")
 
+    # UnicodeEncodeError 방지: 파일은 항상 UTF-8로 명시 기록
     body = "\n".join(lines)
+    path = daily_summary_path(today_str)
+    try:
+        pathlib.Path(LOG_DIR).mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body + "\n")
+        print(f"[일일정산] 메일 발송 중지 → 파일 저장: {path}")
+    except Exception as e:
+        print(f"[일일정산 파일저장 오류] {type(e).__name__}: {e}")
+
+    if not EMAIL_SENDING_ENABLED:
+        return
     if DRY_RUN:
-        print(f"[DRY_RUN] 일일정산 메일 발송 생략(SMTP 접속 안 함)\n{body}")
+        print("[DRY_RUN] 일일정산 메일 발송 생략(SMTP 접속 안 함)")
         return
     if not (NAVER_EMAIL and NAVER_APP_PW and REPORT_TO_EMAIL):
-        print(f"[일일정산-메일미설정]\n{body}")
+        print("[일일정산-메일미설정] (SUMMARY_EMAIL_ENABLED=true 이지만 SMTP 설정 없음)")
         return
     try:
-        msg = MIMEText(body, _charset="utf-8")
+        msg = MIMEText(body, "plain", "utf-8")
         msg["Subject"] = Header(f"[NH 자동매매 일일정산] {today_str}", "utf-8")
         msg["From"] = NAVER_EMAIL
         msg["To"] = REPORT_TO_EMAIL
@@ -1379,22 +1479,31 @@ def scan_leading_stocks(limit: int = 50) -> list[dict]:
 
 
 def check_5d_trend_and_surge(code: str, cur_price: int, today_vol: int = 0) -> tuple[bool, float]:
-    """네이버 금융 최근 6일 일봉으로 5일선 위 상승추세 여부와 전일 대비 거래량 급증비율 확인."""
+    """네이버 금융 최근 6일 일봉으로 5일선 위 상승추세 여부와 전일 대비 거래량 급증비율 확인.
+
+    fail-closed(부이 #267): 추세·거래량을 확인할 수 없는데 True로 통과시키면 검증 없이 매수하게 된다.
+    조회 실패(예외·HTTP 오류·데이터 부족)는 False(매수 보류)를 돌려준다.
+    """
     try:
         r = requests.get(
             f"https://m.stock.naver.com/api/stock/{code}/price?pageSize=6&page=1",
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=5,
         )
-        if r.status_code != 200:
-            return True, 1.0
+        status = getattr(r, "status_code", 200)
+        if status is not None and int(status) != 200:
+            print(f"[추세조회오류] {code} HTTP {status} → fail-closed(매수 보류)")
+            return False, 0.0
         rows = r.json()
         if not isinstance(rows, list) or len(rows) < 5:
-            return True, 1.0
+            print(f"[추세조회오류] {code} 일봉 데이터 부족({len(rows) if isinstance(rows, list) else '형식이상'}) "
+                  f"→ fail-closed(매수 보류)")
+            return False, 0.0
         closes = [int(str(x.get("closePrice") or "0").replace(",", "") or 0) for x in rows[:5]]
         closes = [c for c in closes if c > 0]
         if len(closes) < 5:
-            return True, 1.0
+            print(f"[추세조회오류] {code} 종가가 유효한 일봉이 5개 미만 → fail-closed(매수 보류)")
+            return False, 0.0
         ma5 = sum(closes) / 5.0
         if cur_price < ma5 * 0.995:
             return False, 0.0
@@ -1403,8 +1512,9 @@ def check_5d_trend_and_surge(code: str, cur_price: int, today_vol: int = 0) -> t
         avg_vol = (sum(prev_vols) / len(prev_vols)) if prev_vols else 0
         surge = (today_vol / avg_vol) if (today_vol > 0 and avg_vol > 0) else 1.0
         return True, surge
-    except Exception:
-        return True, 1.0
+    except Exception as e:
+        print(f"[추세조회오류] {code} 5일선·거래량 조회 실패({type(e).__name__}: {e}) → fail-closed(매수 보류)")
+        return False, 0.0
 
 
 def get_nh_quote_full(code: str) -> tuple[int, int, int, int, int]:
@@ -1585,6 +1695,11 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
             out["blocked"] = True
             return out
     intent_id = f"SUB-{side.upper()}-{code}-{int(time.time() * 1000)}"
+    # 같은 종목에 다른 활성 주문(미체결·접수 미확인)이 살아 있으면 pending을 덮어쓰지 않는다(부이 #267).
+    # (매도 전 매수 대사는 위에서 이미 끝났으므로, 여기서 걸리는 것은 '진짜 살아있는' 다른 주문이다)
+    if not guard_pending_overwrite(code, side, intent_id):
+        out["blocked"] = True
+        return out
     pending_orders[code] = {
         "side": side,
         "qty": qty,
@@ -1813,10 +1928,19 @@ def monitor_positions(managed_holdings: dict):
     for code, pos in list(managed_holdings.items()):
         if is_sell_order_pending(code):
             continue
-        cur, _ = get_nh_quote(code)
+        try:
+            cur, _ = get_nh_quote(code)
+        except Exception as e:
+            # 시세 예외를 조용히 넘기면 손절·트레일링 판단이 통째로 사라진다 → 경고 + 실패 집계 유지
+            note_quote_failure(code, f"시세 예외 {type(e).__name__}")
+            print(f"[시세경고] {code} 시세 조회 예외({type(e).__name__}: {e}) → 손절·트레일링 판단 건너뜀"
+                  f"(보유 유지·실패 {consecutive_price_failures}/{MAX_QUOTE_FAILURES})")
+            continue
         if not is_valid_price(cur):
             # NaN·0 시세는 비교가 전부 False라 손절이 사라진다 → 판단 건너뛰고 실패 카운터만 올린다
             note_quote_failure(code, f"현재가 {cur!r}")
+            print(f"[시세경고] {code} 현재가 비정상({cur!r}) → 손절·트레일링 판단 건너뜀"
+                  f"(보유 유지·실패 {consecutive_price_failures}/{MAX_QUOTE_FAILURES})")
             continue
         note_quote_success()
         qty = int(pos["qty"])
@@ -1856,13 +1980,13 @@ def monitor_positions(managed_holdings: dict):
             _sell(qty, f"손절 {pnl:+.2f}%")
             continue
 
-        # 최종 목표 익절 (+10%)
+        # 최종 목표 익절 (+15%)
         if pnl >= FINAL_TAKE_PROFIT_PCT:
             print(f"🚀 {code} 최종 목표({FINAL_TAKE_PROFIT_PCT}%) 도달 -> {qty}주 전량 매도")
             _sell(qty, f"목표익절 {pnl:+.2f}%")
             continue
 
-        # 1차 익절 (+4.5%)
+        # 1차 익절 (+3.0%)
         if not st["trailing_active"] and pnl >= FIRST_TAKE_PROFIT_PCT:
             if qty >= 2:
                 sell_qty = max(1, qty // 2)
@@ -1873,7 +1997,7 @@ def monitor_positions(managed_holdings: dict):
                     record_learning_outcome(code, 1, "1차익절확정")
                     st["trailing_active"] = True
             else:
-                print(f"🎯 {code} +4.5% 도달 (1주 보유라 절반매도 생략, 트레일링 추적 시작)")
+                print(f"🎯 {code} 1차 익절 기준 {FIRST_TAKE_PROFIT_PCT}% 도달 (1주 보유라 절반매도 생략, 트레일링 추적 시작)")
                 st["trailing_active"] = True
             continue
 
@@ -2116,7 +2240,7 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
     for c in candidates:
         # 후보를 볼 때마다 한도를 다시 센다(직전 매수/미체결 예약 포함) → 순회 중 초과 불가
         if count_open_positions(managed_holdings) >= MAX_HOLDINGS:
-            print(f"[한도] 최대 보유 {MAX_HOLDINGS}종목 도달(보유+미체결 예약) → 후보 순회 중단")
+            print(f"[한도] 최대 보유 {MAX_HOLDINGS}종목 도달(봇 단타 관리 기준·수동 장기 보유주 제외, 보유+미체결 예약) → 후보 순회 중단")
             break
         if daily_buys >= MAX_DAILY_BUYS:
             print(f"[한도] 하루 최대 매수 {MAX_DAILY_BUYS}회 도달 → 후보 순회 중단")
@@ -2190,7 +2314,8 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
                 spent = qty * cur   # 미체결·불확실 예약분도 예수금에서 빼 둔다
             available_cash = max(0, available_cash - int(spent))
             if count_open_positions(managed_holdings) >= MAX_HOLDINGS:
-                print(f"[한도] 매수 접수 후 보유+미체결 예약이 {MAX_HOLDINGS}종목 도달 → 즉시 중단")
+                print(f"[한도] 매수 접수 후 보유+미체결 예약이 {MAX_HOLDINGS}종목 도달"
+                      f"(봇 단타 관리 기준·수동 장기 보유주 제외) → 즉시 중단")
                 break
     return bought
 

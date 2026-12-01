@@ -1722,7 +1722,7 @@ def test_negative_balance_change_stale_pending_promoted_uncertain():
 
 
 def test_zero_balance_change_still_confirms_close():
-    """키링 #242 회귀: 잔고 변화가 없으면(취소·미체결 종료) 기존처럼 종료 확정"""
+    """부이 #267: 잔고 변화 0만으로는 종료를 확정하지 않는다(fail-closed·pending 보존)."""
     reset()
     fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
     up.upbit = fake
@@ -1731,9 +1731,10 @@ def test_zero_balance_change_still_confirms_close():
     fake.orders.pop(order["uuid"], None)
     fake.order_by_identifier.clear()
     captured = {}
-    capture_stdout(lambda: captured.__setitem__(
+    log = capture_stdout(lambda: captured.__setitem__(
         "res", up.reconcile_closed_order_with_balance("KRW-Z", up.pending_orders["KRW-Z"])))
-    assert captured["res"] == (True, 0.0), f"잔고 무변화 종료를 확정하지 않음: {captured['res']}"
+    assert captured["res"] == (False, 0.0), f"잔고 무변화만으로 종료를 확정함: {captured['res']}"
+    assert "종료미확정" in log, f"fail-closed 로그 없음: {log!r}"
 
 
 def test_scan_stops_when_quote_failure_limit_reached():
@@ -1863,9 +1864,110 @@ def test_balance_reconcile_counts_stop_loss_once():
     assert up.daily_stop_losses == 1, f"손절 중복 집계 {up.daily_stop_losses}"
 
 
+# =====================================================================
+# ⑮ 2026-12-01 안전 보완 4건(큐 #278·키링 #277·부이 #267) + 일일정산 파일 저장
+# =====================================================================
+def test_zero_balance_change_keeps_pending_in_confirm_upbit():
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [10.0, 900.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake, qty=10.0, price=900.0)
+    up.pending_orders["KRW-Z"]["before_qty"] = 10.0
+    up.pending_orders["KRW-Z"]["ts"] = time.time() - up.PENDING_STALE_SEC * 3
+    fake.orders.pop(order["uuid"], None)
+    fake.order_by_identifier.clear()
+    out = capture_stdout(lambda: up.confirm_pending_order("KRW-Z"))
+    info = up.pending_orders.get("KRW-Z")
+    assert info is not None, "잔고 무변화를 종료로 단정해 pending 삭제"
+    assert info["status"] == up.ORDER_STATUS_UNCERTAIN, f"불확실/수동 대사로 가지 않음: {info}"
+    assert float(up.bot_managed_qty.get("KRW-Z", 0) or 0) == 0.0, "체결 없이 보유 반영"
+    assert out is None or True
+
+
+def test_cap_balance_fill_fail_closed_unknown_qty_upbit():
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"X": [5.0, 1000.0]}, price=1000.0)
+    up.upbit = fake
+    info = {"side": "buy", "remaining_qty": 5.0, "filled_qty": 0.0, "before_qty": 0.0,
+            "order_no": "U-X", "price_ref": 1000.0, "status": up.ORDER_STATUS_ACCEPTED}
+    assert up.cap_balance_fill("KRW-X", info, "buy", 5.0) == (False, 0), \
+        "주문 수량 상한 미상인데 잔고 변화를 인정"
+    res = up.reconcile_closed_order_with_balance("KRW-X", info)
+    assert res == (False, 0.0), f"상한 미상인데 종료/체결 확인: {res}"
+    assert float(up.bot_managed_qty.get("KRW-X", 0) or 0) == 0.0
+
+
+def test_guard_pending_overwrite_blocks_active_order_upbit():
+    reset()
+    up.pending_orders["KRW-G"] = {
+        "side": "buy", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+        "ts": time.time(), "order_no": "U-1", "price_ref": 1000.0, "avg_price": 0.0,
+        "before_qty": 0.0, "reason": "x", "status": up.ORDER_STATUS_ACCEPTED,
+        "intent_id": "SUB-OLD", "is_stop_loss": False, "stop_loss_counted": False,
+    }
+    assert up.guard_pending_overwrite("KRW-G", "buy", "SUB-NEW") is False, "활성 주문 덮어쓰기 허용"
+    assert up.guard_pending_overwrite("KRW-G", "buy", "SUB-OLD") is True, "같은 intent 재진입 차단"
+    assert up.pending_orders["KRW-G"]["order_no"] == "U-1"
+    # 잔량 0 + 잠금 아님 = 끝난 기록 → 진행 가능
+    up.pending_orders["KRW-G"]["remaining_qty"] = 0.0
+    assert up.guard_pending_overwrite("KRW-G", "buy", "SUB-NEW2") is True
+    # uncertain 잠금은 잔량 0이어도 살아있는 주문
+    up.pending_orders["KRW-G"]["status"] = up.ORDER_STATUS_UNCERTAIN
+    assert up.guard_pending_overwrite("KRW-G", "buy", "SUB-NEW3") is False, "uncertain 잠금 덮어씀"
+
+
+def test_balance_parse_error_preserves_position_state():
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"BB": [10.0, 1000.0]}, price=1000.0)
+    up.upbit = fake
+    rows = fake.get_balances()
+    for r in rows:
+        if r["currency"] == "BB":
+            r["balance"] = "oops"          # 비정상 행
+    fake.get_balances = lambda: rows
+    up.bot_managed_qty["KRW-BB"] = 10.0
+    up.trailing_state["KRW-BB"] = {"half_sold": False, "peak_pnl": 1.0, "tp1_pct": 3.0}
+    pos = capture_stdout(lambda: None) or up.get_all_positions()
+    assert "KRW-BB" not in pos, f"비정상 행이 보유로 잡힘: {pos}"
+    assert "KRW-BB" in up.BALANCE_PARSE_ERROR_TICKERS, "파싱 실패 코인 기록 없음"
+    up.sync_manual_liquidations(pos)
+    assert float(up.bot_managed_qty.get("KRW-BB", 0) or 0) == 10.0, \
+        f"잔고 파싱 실패로 봇 관리 수량을 지움: {up.bot_managed_qty}"
+    assert "KRW-BB" in up.trailing_state, "잔고 파싱 실패로 트레일링 상태를 지움"
+
+
+def test_daily_summary_written_to_file_without_smtp_upbit():
+    reset()
+    class _NoSMTP:
+        def __init__(self, *a, **k):
+            raise AssertionError("일일정산에서 SMTP를 열었습니다(메일 발송 중지 위반)")
+    orig = {
+        "smtp": up.smtplib, "log": up.LOG_DIR, "flag": up.EMAIL_SENDING_ENABLED,
+        "dry": up.DRY_RUN, "mail": (up.NAVER_EMAIL, up.NAVER_APP_PW, up.REPORT_TO_EMAIL),
+    }
+    tmp = tempfile.mkdtemp(prefix="upbit_summary_")
+    up.LOG_DIR = pathlib.Path(tmp)
+    up.smtplib = types.SimpleNamespace(SMTP=_NoSMTP)
+    up.NAVER_EMAIL, up.NAVER_APP_PW, up.REPORT_TO_EMAIL = "a@b.c", "pw", "a@b.c"
+    up.EMAIL_SENDING_ENABLED = False
+    up.DRY_RUN = False
+    try:
+        up.daily_trades.append("09:00 [체결] BUY KRW-X 1.0")
+        up.send_daily_summary({"KRW-X": {"qty": 1.0, "avg_price": 1000.0}})
+        path = pathlib.Path(tmp) / f"daily_summary_upbit_{up.now_kst().strftime('%Y-%m-%d')}.md"
+        assert path.exists(), "일일정산 파일이 생성되지 않음"
+        text = path.read_text(encoding="utf-8")
+        assert "업비트 자동매매 일일정산" in text and "KRW-X" in text, text[:200]
+    finally:
+        up.smtplib = orig["smtp"]
+        up.LOG_DIR = orig["log"]
+        up.EMAIL_SENDING_ENABLED = orig["flag"]
+        up.DRY_RUN = orig["dry"]
+        up.NAVER_EMAIL, up.NAVER_APP_PW, up.REPORT_TO_EMAIL = orig["mail"]
+
+
 if __name__ == "__main__":
-    tests = [
-        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
+    tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
         ("⑬ cancel_wait을 잔량 0으로 보지 않음", test_cancel_wait_is_not_zero_remaining),
         ("⑬ 취소 진행중(cancel_wait)이면 매도 보류", test_sell_blocked_while_buy_cancel_wait),
         ("⑬ 주문상세·목록 모두 미확인 → 추적 보존", test_buy_cancel_unconfirmed_keeps_pending),
@@ -1876,7 +1978,7 @@ if __name__ == "__main__":
         ("⑬ 스캔 중 시세 실패 한도 도달 → 즉시 중단", test_scan_stops_when_quote_failure_limit_reached),
         ("⑭ #242 반대 방향 잔고 변화 → fail-closed·pending 보존·매도 보류", test_negative_balance_change_fails_closed_keeps_pending),
         ("⑭ #242 방향 불일치 stale → uncertain 승격·pending 유지", test_negative_balance_change_stale_pending_promoted_uncertain),
-        ("⑭ #242 회귀: 잔고 무변화는 종료 확정 유지", test_zero_balance_change_still_confirms_close),
+        ("⑭ #242 회귀: 잔고 무변화는 종료 확정 금지(부이 #267 fail-closed)", test_zero_balance_change_still_confirms_close),
         ("① 손절 지연 체결 → 1회 집계·중복 없음", test_stop_loss_delayed_fill_counted_once),
         ("① 손절 부분 체결 → 첫 체결 1회만", test_stop_loss_partial_then_rest_counted_once),
         ("① 재시작 복원 손절 주문 집계/중복 방지", test_stop_loss_state_restored_after_restart),
@@ -1943,6 +2045,11 @@ if __name__ == "__main__":
         ("⑬ 수량 이내 체결은 상한 없이 반영", test_balance_fill_within_remaining_not_capped),
         ("⑬ confirm 잔고 대조 경로도 수량 상한", test_confirm_pending_balance_overflow_capped),
         ("⑬ 잔고 대사 손절 집계 1회(중복 없음)", test_balance_reconcile_counts_stop_loss_once),
+        ("⑮ 잔고 무변화 0 → 종료 확정 금지·pending 보존(confirm)", test_zero_balance_change_keeps_pending_in_confirm_upbit),
+        ("⑮ 주문 수량 상한 미상 → fail-closed", test_cap_balance_fill_fail_closed_unknown_qty_upbit),
+        ("⑮ 활성 pending 덮어쓰기 차단 가드", test_guard_pending_overwrite_blocks_active_order_upbit),
+        ("⑮ 잔고 파싱 오류 → 포지션·트레일링 보존", test_balance_parse_error_preserves_position_state),
+        ("⑮ 일일정산 파일 저장·SMTP 미호출", test_daily_summary_written_to_file_without_smtp_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

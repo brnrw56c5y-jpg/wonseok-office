@@ -62,6 +62,14 @@
  26) 트레일링 청산 기준을 '실제 원화 가격'(trailing_stop_price)으로 저장: 업비트 원화 호가 단위로 내림(floor)
      하고 max(이전, 신규)로 강제해 재시작 후에도 청산 기준 가격이 절대 낮아지지 않는다.
  27) 절반 익절 하한: 총 평가 12,000원 미만이거나 절반 매도 후 잔여가 6,000원 미만이면 극소액 주문을 스킵한다.
+- 일일정산(2026-12-01 사용자 지시):
+ 31) 이메일 발송을 중지하고 logs/daily_summary_upbit_YYYY-MM-DD.md 파일로 정산 내역을 남긴다(UTF-8).
+- 안전 보완(셋톡 큐 #278·키링 #277·부이 #267):
+ 32) 잔고 변화 0만으로 주문 종료를 확정하지 않는다(fail-closed: pending 보존·uncertain/수동 대사).
+ 33) 잔고 대사 수량 상한(주문 qty)을 알 수 없으면 잔고 변화를 반영하지 않는다(fail-closed).
+ 34) 같은 코인에 활성 pending_orders가 있으면 신규 주문을 차단하고 기존 추적을 덮어쓰지 않는다.
+ 35) 잔고 파싱에 실패한 코인의 포지션·trailing_state를 지우지 않고 경고 로그를 남긴다(기존 상태 보존).
+     시세 조회 실패 시에도 손절·트레일링 판단을 조용히 건너뛰지 않고 경고·실패 집계를 남긴다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -203,10 +211,14 @@ daily_realized_pnl_krw = 0.0
 summary_sent_date = None
 ignored_tickers = set()
 dust_tickers = set()      # 평가금액 DUST_MIN_KRW 미만 '먼지' 잔고 (보유 한도·보호목록 계산에서 제외)
+# 잔고 응답에서 한 행이라도 파싱에 실패한 코인 — 이 코인의 포지션·trailing_state는 지우지 않는다(부이 #267)
+BALANCE_PARSE_ERROR_TICKERS = set()
 
 NAVER_EMAIL = os.getenv("NAVER_EMAIL", "")
 NAVER_APP_PW = os.getenv("NAVER_APP_PW", "")
 REPORT_TO_EMAIL = os.getenv("REPORT_TO_EMAIL", NAVER_EMAIL)
+# 일일정산 발송 방식(2026-12-01 사용자 지시): 이메일 발송 중지, logs/daily_summary_upbit_YYYY-MM-DD.md 저장
+EMAIL_SENDING_ENABLED = os.getenv("SUMMARY_EMAIL_ENABLED", "false").strip().lower() in ("true", "1", "yes")
 
 
 def current_mode_tag() -> str:
@@ -460,6 +472,11 @@ def sync_manual_liquidations(positions: dict) -> int:
     """
     cleared = 0
     for ticker in list(bot_managed_qty.keys()):
+        if ticker in BALANCE_PARSE_ERROR_TICKERS:
+            # 잔고 파싱에 실패한 코인은 '잔고 0'이 아니라 '모름' → 포지션·트레일링 상태를 지우지 않는다(부이 #267)
+            print(f"[수동청산보류] {ticker} 잔고 파싱 실패로 실제 잔고를 알 수 없음 "
+                  f"→ 포지션 정리 없이 기존 상태 보존(수동 확인 필요)")
+            continue
         pos = positions.get(ticker) or {}
         try:
             exch_qty = float(pos.get("qty", 0) or 0)
@@ -747,12 +764,18 @@ def reconcile_closed_order_with_balance(ticker: str, info: dict) -> tuple:
             print(f"[잔고대사-방향불일치] {ticker} {side} 잔고 기준 체결 {filled_total:.8f} < 이미 반영 {already:.8f} "
                   f"→ 종료 확정 금지(fail-closed: pending 유지·매도 보류·수동 대사 필요)")
             return False, 0.0
-        return True, 0.0
+        # 잔고 변화 0 = 취소·미체결 종료일 수도 있지만, 주문 ID별 체결/취소 증거 없이는 단정할 수 없다
+        # (부이 #267). (True, 0)을 돌려주면 호출부가 pending을 지우고 매도까지 진행한다.
+        print(f"[잔고대사-종료미확정] {ticker} {side} 잔고 변화 0 — 주문 체결/취소 확정 증거 없이 "
+              f"종료를 확정하지 않음(fail-closed: pending 유지·uncertain/수동 대사 경로)")
+        return False, 0.0
     fill_px = float(info.get("price_ref", 0) or 0)
     # 주문 남은 수량 상한(큐 #247): 잔고 변화가 주문 수량을 넘는 초과분은 이 주문 체결로 귀속하지 않는다.
-    # 상한을 걸어도 종료는 확정한다 — 계좌 미체결 목록에서 사라진 주문은 이미 끝났으므로,
-    # 여기서 False를 돌려주면 매도 전 매수 대사가 영원히 보류돼 손절 매도까지 막힌다.
+    # 단 주문 수량 상한을 모르면(부이 #267) 체결 귀속 자체가 불가하므로 fail-closed로 보류한다.
     new_fill, _excess = cap_balance_fill(ticker, info, side, new_fill)
+    if new_fill is False:
+        print(f"[잔고대사-보류] {ticker} {side} 주문 수량 상한 미상 → 체결 확정 보류(pending 유지)")
+        return False, 0.0
     applied = record_fill(ticker, side, new_fill, fill_px,
                           avg_price=float(info.get("avg_price", 0) or 0), source="잔고대사") if new_fill > 0 else 0.0
     if applied > 0:
@@ -918,7 +941,7 @@ def count_daily_buy_once(info, ticker: str, note: str = "") -> bool:
 
 
 def mark_half_sold(ticker: str, info: dict = None) -> None:
-    """1차(절반) 익절 매도가 실제 체결로 확정되면 half_sold=True로 바꿔 트레일링 추적으로 넘긴다.
+    """1차(절반) 익절 매도가 실제 체결로 확정되면 half_sold=True로 바꾸고 본절 잠금을 걸어둔다.
 
     즉시 체결이든 reconcile의 지연·부분 체결이든 이 함수를 지나므로 상태가 어긋나지 않는다.
     """
@@ -1238,26 +1261,31 @@ def order_remaining_for_fill_cap(info: dict):
 
 
 def cap_balance_fill(ticker: str, info: dict, side: str, filled_qty, tag: str = "잔고대사") -> tuple:
-    """잔고 변화로 추정한 체결량이 주문 남은 수량을 유의미하게 넘으면 상한까지만 인정한다.
+    """잔고 변화로 추정한 체결량이 주문 남은 수량을 넘으면 상한까지만 인정한다(큐 #247).
 
-    같은 코인 수동 매매·다른 주문 체결이 겹치면 잔고 변화가 내 주문 수량보다 클 수 있다.
-    그 초과분까지 봇 관리 수량·실현손익에 귀속하면 보유가 부풀고 손절·한도 판정이 어긋난다(큐 #247).
-    상한을 걸어도 '종료 확정' 자체는 막지 않는다 — 계좌 미체결 목록에서 사라진 주문은 이미 끝났으므로,
-    남은 수량까지만 반영하고 경고를 남긴 뒤 대사를 끝내야 손절 매도가 영원히 보류되지 않는다.
+    fail-closed(부이 #267): 주문 수량 상한 자체를 알 수 없으면(qty 누락·비정상) 잔고 변화를
+    내 주문 체결로 귀속할 수 없으므로 (False, 0)을 돌려준다 — 호출부는 pending을 보존해야 한다.
 
-    반환: (인정 수량, 초과분)
+    반환: (인정 수량, 초과분) 또는 (False, 0)(=상한 미상 fail-closed)
     """
     try:
         qty = float(filled_qty)
     except Exception:
-        return 0.0, 0.0
+        return False, 0
     if not is_finite_number(qty):
-        return 0.0, 0.0
-    if qty <= 0:
-        return qty, 0.0
+        return False, 0
     cap = order_remaining_for_fill_cap(info)
     if cap is None:
-        return qty, 0.0
+        try:
+            raw_qty = info.get("qty") if isinstance(info, dict) else None
+        except Exception:
+            raw_qty = None
+        print(f"[잔고대사-상한미상] {ticker} {side} {tag} 주문 수량 상한을 알 수 없음(qty={raw_qty!r}) "
+              f"→ 잔고 변화를 체결로 귀속하지 않음(fail-closed: pending 유지·수동 대사 필요)")
+        return False, 0
+    if qty <= 1e-12:
+        print(f"[잔고대사-보류] {ticker} {side} {tag} 잔고 변화 {qty:.8f} 이하 → 체결로 보지 않고 pending 보존")
+        return False, 0
     excess = qty - cap
     if excess <= BALANCE_FILL_OVERFLOW_TOL:
         return qty, 0.0
@@ -1443,8 +1471,15 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
     cumulative = float(q.get("filled_qty", 0) or 0)
     filled_now = max(0.0, cumulative - already)
     # 잔고 변화로 추정한 체결량은 수동 매매·다른 주문 혼입으로 주문 수량을 넘을 수 있다 → 상한(큐 #247)
+    # 주문 수량 상한을 모르면(부이 #267) 잔고 변화를 내 주문 체결로 귀속할 수 없다 → fail-closed(pending 보존)
     if "잔고" in str(q.get("source", "")):
-        filled_now = float(cap_balance_fill(ticker, info, side, filled_now, tag="잔고대조")[0])
+        capped = cap_balance_fill(ticker, info, side, filled_now, tag="잔고대조")
+        if capped[0] is False:
+            print(f"[잔고대조-보류] {ticker} {side} 주문 수량 상한 미상 → 잔고 변화를 체결로 확정하지 않고 "
+                  f"pending 유지(수동 대사 필요)")
+            out["pending_qty"] = float(info.get("remaining_qty", 0) or 0)
+            return out
+        filled_now = float(capped[0])
     fill_price = float(q.get("fill_price") or 0) or float(info.get("price_ref", 0) or 0)
     applied = record_fill(ticker, side, filled_now, fill_price,
                           avg_price=float(info.get("avg_price", 0) or 0), source=str(q.get("source", "")))
@@ -1495,35 +1530,60 @@ def reconcile_pending_orders(positions: dict):
 # =========================================================================
 # 일일정산 메일
 # =========================================================================
+def daily_summary_path(today_str: str) -> pathlib.Path:
+    """일일정산 파일 경로: logs/daily_summary_upbit_YYYY-MM-DD.md"""
+    return pathlib.Path(LOG_DIR) / f"daily_summary_upbit_{today_str}.md"
+
+
 def send_daily_summary(positions: dict):
-    """매일 15:35 이후 하루 1통 일일정산 메일 발송 (DRY_RUN에서는 실제 발송 차단)"""
+    """하루 1회 정산 내역을 파일로 저장한다(이메일 발송은 기본 중지 — 2026-12-01 사용자 지시).
+
+    - 기본 동작: 메일을 보내지 않고 logs/daily_summary_upbit_YYYY-MM-DD.md 에 UTF-8로 기록
+      (사용자는 구글 드라이브 동기화로 이 파일을 직접 확인)
+    - EMAIL_SENDING_ENABLED=True로 명시한 경우에만 기존 SMTP 발송을 수행한다(UTF-8 명시 유지)
+    """
     today_str = now_kst().strftime("%Y-%m-%d")
     lines = [
-        f"[업비트 자동매매 일일정산] {today_str} (DRY_RUN={DRY_RUN})",
+        f"# 업비트 자동매매 일일정산 {today_str}",
+        f"(DRY_RUN={DRY_RUN}, 모드={current_mode_tag()})",
         "",
-        "1. 오늘 체결/로그 내역:",
+        "## 1. 오늘 체결/로그 내역",
     ]
     if daily_trades:
         lines.extend(f"- {t}" for t in daily_trades)
     else:
         lines.append("- 오늘 신규 매수/매도 없음")
     lines.append("")
-    lines.append("2. 현재 봇 관리 보유 코인:")
+    lines.append("## 2. 현재 봇 관리 보유 코인")
     if positions:
         for ticker, pos in positions.items():
             lines.append(f"- {ticker}: {pos['qty']:.4f} (평단 {pos['avg_price']:,.1f}원)")
     else:
         lines.append("- 보유 코인 없음")
+    lines.append("")
+    lines.append("## 3. 오늘 집계")
+    lines.append(f"- 매수 {daily_buys}회 / 손절 {daily_stop_losses}회 / 실현 순손익 {daily_realized_pnl_krw:+,.0f}원")
 
     body = "\n".join(lines)
+    path = daily_summary_path(today_str)
+    try:
+        pathlib.Path(LOG_DIR).mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body + "\n")
+        print(f"[일일정산] 메일 발송 중지 → 파일 저장: {path}")
+    except Exception as e:
+        print(f"[일일정산 파일저장 오류] {type(e).__name__}: {e}")
+
+    if not EMAIL_SENDING_ENABLED:
+        return
     if DRY_RUN:
-        print(f"[DRY_RUN] 일일정산 메일 발송 생략(SMTP 접속 안 함)\n{body}")
+        print("[DRY_RUN] 일일정산 메일 발송 생략(SMTP 접속 안 함)")
         return
     if not (NAVER_EMAIL and NAVER_APP_PW and REPORT_TO_EMAIL):
-        print(f"[일일정산-메일미설정]\n{body}")
+        print("[일일정산-메일미설정] (SUMMARY_EMAIL_ENABLED=true 이지만 SMTP 설정 없음)")
         return
     try:
-        msg = MIMEText(body, _charset="utf-8")
+        msg = MIMEText(body, "plain", "utf-8")
         msg["Subject"] = Header(f"[업비트 자동매매 일일정산] {today_str}", "utf-8")
         msg["From"] = NAVER_EMAIL
         msg["To"] = REPORT_TO_EMAIL
@@ -1615,27 +1675,43 @@ def get_all_positions() -> dict:
     """
     if not account_access_allowed() or not upbit:
         dust_tickers.clear()
+        BALANCE_PARSE_ERROR_TICKERS.clear()
         return {t: {"qty": float(p["qty"]), "avg_price": float(p["avg_price"])}
                 for t, p in dry_run_positions.items() if float(p["qty"]) > 0}
     positions = {}
-    for b in upbit.get_balances():
+    BALANCE_PARSE_ERROR_TICKERS.clear()
+    balances = upbit.get_balances()
+    if not isinstance(balances, list):
+        print(f"[잔고경고] get_balances 응답 형식 이상({type(balances).__name__}) → 기존 상태 보존(포지션 정리 안 함)")
+        raise RuntimeError("get_balances 응답 형식 이상(목록 아님)")
+    for b in balances:
         if not isinstance(b, dict):
+            print(f"[잔고경고] 잔고 항목이 객체가 아님({b!r}) → 이 행은 건넌다(기존 상태 보존)")
             continue
-        cur = b["currency"]
+        cur = str(b.get("currency") or "")
         if cur == "KRW":
             continue
+        if not cur:
+            print(f"[잔고경고] 통화(currency) 누락 잔고 행({b!r}) → 파싱 실패로 기록·기존 상태 보존")
+            continue
+        ticker = f"KRW-{cur}"
         try:
             qty = float(b["balance"]) + float(b["locked"])
             avg = float(b["avg_buy_price"])
-        except Exception:
+        except Exception as e:
+            # 이 코인의 포지션/trailing_state를 지우지 않는다(부이 #267: 비정상 행으로 상태 삭제 금지)
+            print(f"[잔고경고] {ticker} 잔고·평단 파싱 실패({type(e).__name__}: {e}) "
+                  f"→ 이 코인은 보유 계산에서 건너뛰고 기존 포지션·트레일링 상태를 보존")
+            BALANCE_PARSE_ERROR_TICKERS.add(ticker)
             continue
         if not (is_finite_number(qty) and is_finite_price(avg)):
             # NaN·inf 잔고·평단으로 손익/한도를 계산하지 않는다(fail-closed)
-            print(f"[잔고경고] KRW-{cur} 잔고·평단 비정상(balance={b.get('balance')!r}, "
-                  f"avg={b.get('avg_buy_price')!r}) → 보유 계산에서 제외")
+            print(f"[잔고경고] {ticker} 잔고·평단 비정상(balance={b.get('balance')!r}, "
+                  f"avg={b.get('avg_buy_price')!r}) → 보유 계산에서 제외·기존 상태 보존")
+            BALANCE_PARSE_ERROR_TICKERS.add(ticker)
             continue
         if qty > 0 and avg > 0:
-            positions[f"KRW-{cur}"] = {"qty": qty, "avg_price": avg}
+            positions[ticker] = {"qty": qty, "avg_price": avg}
     prices = _current_prices(list(positions.keys()))
     dust = set()
     for tk, p in positions.items():
@@ -1862,6 +1938,10 @@ def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.
     if before_qty is None:
         before_qty = exchange_holding_qty(ticker)   # 체결량 대사 기준 잔고(조회 불가면 None)
     intent_id = make_intent_id("buy", ticker)
+    # 같은 코인에 다른 활성 주문(미체결·접수 미확인)이 살아 있으면 pending을 덮어쓰지 않는다(부이 #267).
+    if not guard_pending_overwrite(ticker, "buy", intent_id):
+        out["blocked"] = True
+        return out
     pending_orders[ticker] = {
         "side": "buy", "qty": est_qty, "remaining_qty": est_qty, "filled_qty": 0.0,
         "ts": time.time(), "order_no": "", "price_ref": float(est_price or 0),
@@ -1991,6 +2071,10 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         out["blocked"] = True
         return out
     intent_id = make_intent_id("sell", ticker, "SL" if stop_loss_flag else "")
+    # 같은 코인에 다른 활성 주문이 살아 있으면 매도 pending으로 덮어쓰지 않는다(부이 #267).
+    if not guard_pending_overwrite(ticker, "sell", intent_id):
+        out["blocked"] = True
+        return out
     pending_orders[ticker] = {
         "side": "sell", "qty": qty, "remaining_qty": qty, "filled_qty": 0.0,
         "ts": time.time(), "order_no": "", "price_ref": float(ref_price or 0),
@@ -2133,6 +2217,40 @@ def has_live_buy_pending(ticker: str) -> bool:
     if float(info.get("remaining_qty", 0) or 0) > 0:
         return True
     return str(info.get("status") or "") in LOCKED_STATUSES
+
+
+def pending_is_active(info) -> bool:
+    """pending 항목이 '살아있는 주문'(미체결 잔량 또는 접수 미확인 잠금)인지 판단한다."""
+    if not isinstance(info, dict):
+        return False
+    try:
+        remain = float(info.get("remaining_qty", 0) or 0)
+    except Exception:
+        remain = 0.0
+    if not is_finite_number(remain):
+        remain = 0.0
+    if remain > 1e-12:
+        return True
+    return str(info.get("status") or "") in LOCKED_STATUSES
+
+
+def guard_pending_overwrite(ticker: str, side: str, intent_id: str) -> bool:
+    """같은 코인의 활성 pending_orders를 신규 주문으로 덮어쓰지 않게 가드한다(부이 #267).
+
+    pending_orders는 코인당 1건만 담을 수 있으므로, 다른 주문(uuid/intent_id)이 살아 있는데
+    새 주문을 등록하면 앞 주문의 체결 추적이 사라진다. True=진행 가능, False=차단(기존 추적 보존).
+    """
+    info = pending_orders.get(ticker)
+    if not pending_is_active(info):
+        return True
+    prev_intent = str(info.get("intent_id") or "")
+    if prev_intent and intent_id and prev_intent == intent_id:
+        return True
+    print(f"[주문차단-덮어쓰기방지] {ticker} 이미 활성 {info.get('side')} 주문 추적이 있습니다"
+          f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
+          f"status={info.get('status')}, 잔량={info.get('remaining_qty')}) "
+          f"→ 신규 {side} 주문을 보내지 않고 기존 추적을 보존")
+    return False
 
 
 def cancel_live_buy_before_sell(ticker: str) -> bool:
@@ -2314,10 +2432,18 @@ def monitor_positions(managed_positions: dict):
     for ticker, pos in list(managed_positions.items()):
         if has_active_pending_order(ticker, side="sell"):
             continue
-        cur_raw = pyupbit.get_current_price(ticker)
+        try:
+            cur_raw = pyupbit.get_current_price(ticker)
+        except Exception as e:
+            note_quote_failure(ticker, f"시세 예외 {type(e).__name__}")
+            print(f"[시세경고] {ticker} 시세 조회 예외({type(e).__name__}: {e}) → 손절·트레일링 판단 건너뜀"
+                  f"(보유 유지·실패 {consecutive_price_failures}/{MAX_QUOTE_FAILURES})")
+            continue
         if not is_finite_price(cur_raw):
             # NaN·inf·0은 비교가 전부 False라 손절이 사라진다 → 판단 건너뛰고 실패 카운터만 올린다
             note_quote_failure(ticker, f"현재가 {cur_raw!r}")
+            print(f"[시세경고] {ticker} 현재가 비정상({cur_raw!r}) → 손절·트레일링 판단 건너뜀"
+                  f"(보유 유지·실패 {consecutive_price_failures}/{MAX_QUOTE_FAILURES})")
             continue
         note_quote_success()
         cur = float(cur_raw)
@@ -2852,9 +2978,13 @@ def _run_bot_inner():
                 save_state(today_str)
 
             for t in list(trailing_state.keys()):
+                if t in BALANCE_PARSE_ERROR_TICKERS:
+                    continue   # 잔고 파싱 실패 = 상태 보존
                 if t not in managed_positions and t not in bot_managed_qty:
                     del trailing_state[t]
             for t in list(bot_managed_qty.keys()):
+                if t in BALANCE_PARSE_ERROR_TICKERS:
+                    continue   # 잔고 파싱 실패 = 봇 관리 수량 보존
                 if t not in positions and not is_order_pending(t):
                     del bot_managed_qty[t]
 
