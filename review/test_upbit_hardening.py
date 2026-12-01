@@ -1258,7 +1258,9 @@ def test_skip_entry_below_half_exit_minimum():
     quotes({"KRW-EB": 1_000.0})
     orig = {n: getattr(up, n) for n in ("analyze_1h_regime", "is_uptrend_pullback_ready",
                                         "get_orderbook_spread_pct", "is_btc_panic",
-                                        "get_adaptive_scale", "is_us_open_volatility_window")}
+                                        "get_adaptive_scale", "is_us_open_volatility_window",
+                                        "upbit_entry_strategy_check")}
+    up.upbit_entry_strategy_check = lambda df, price: (True, 3.0, "테스트")   # 매정 전략 필터는 별도 검증
     up.is_btc_panic = lambda threshold_pct=None: (False, 0.0)
     up.is_us_open_volatility_window = lambda now_kst=None: False
     up.get_orderbook_spread_pct = lambda ticker: 0.05
@@ -1865,8 +1867,131 @@ def test_balance_reconcile_counts_stop_loss_once():
 
 
 # =====================================================================
-# ⑮ 2026-12-01 안전 보완 4건(큐 #278·키링 #277·부이 #267) + 일일정산 파일 저장
+# ⑮ 2026-12-01 매정 트레이더 전략집(ATR 1차익절·본절잠금·Zero Lag MACD) + 안전 보완 4건
 # =====================================================================
+class BarsDF(dict):
+    """df['high'/'low'/'close'].iloc[-1]을 지원하는 15분봉 스텁(len은 봉 개수)."""
+
+    def __init__(self, closes, width=2.0):
+        super().__init__({
+            "open": FakeClose(list(closes)),
+            "high": FakeClose([c + width for c in closes]),
+            "low": FakeClose([c - width for c in closes]),
+            "close": FakeClose(list(closes)),
+            "volume": FakeClose([1000.0] * len(closes)),
+        })
+        self._n = len(closes)
+
+    def __len__(self):
+        return self._n
+
+
+def _scan_stubs(ticker, series, price, width=2.0):
+    """scan_and_buy가 진입 판단까지 도달하도록 필요한 외부 함수를 모두 스텁한다."""
+    orig = {n: getattr(up, n) for n in (
+        "analyze_1h_regime", "is_uptrend_pullback_ready", "get_orderbook_spread_pct",
+        "is_btc_panic", "get_adaptive_scale", "is_us_open_volatility_window",
+        "calc_wilder_rsi", "is_downtrend_bounce_ready")}
+    orig_ohlcv = _pyupbit.get_ohlcv
+    _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: BarsDF(series, width)
+    _pyupbit.get_current_price = lambda t: price
+    up.is_btc_panic = lambda threshold_pct=None: (False, 0.0)
+    up.is_us_open_volatility_window = lambda now_kst=None: False
+    up.get_orderbook_spread_pct = lambda t: 0.05
+    up.calc_wilder_rsi = lambda series_, period=14: 45.0
+    up.analyze_1h_regime = lambda t: (True, 1.0)
+    up.is_uptrend_pullback_ready = lambda df, rsi: (True, -1.5)
+    up.get_adaptive_scale = lambda: (1.0, "정상100%")
+    up.is_downtrend_bounce_ready = lambda df, rsi: False
+
+    def restore():
+        for n, f in orig.items():
+            setattr(up, n, f)
+        _pyupbit.get_ohlcv = orig_ohlcv
+    return restore
+
+
+def test_atr_tp1_and_zl_macd_helpers():
+    reset()
+    flat = [{"high": 10_005.0, "low": 9_995.0, "close": 10_000.0} for _ in range(20)]
+    assert up.atr_take_profit_pct(flat, 10_000.0) == 2.0, up.atr_take_profit_pct(flat, 10_000.0)
+    wide = [{"high": 10_300.0, "low": 9_700.0, "close": 10_000.0} for _ in range(20)]
+    assert up.atr_take_profit_pct(wide, 10_000.0) == 5.0, up.atr_take_profit_pct(wide, 10_000.0)
+    assert up.atr_take_profit_pct(flat[:5], 10_000.0) is None, "봉 부족인데 ATR 계산"
+    ok, reason = up.zerolag_macd_entry_ok([100.0 + i for i in range(10)])
+    assert ok and "폴백" in reason, f"데이터 부족은 폴백이어야 함: {reason}"
+    overheated = [100 + i * 2.0 for i in range(55)] + [210.0] * 5
+    ok2, reason2 = up.zerolag_macd_entry_ok(overheated)
+    assert not ok2, f"과열·모멘텀 꺾임을 통과시킴: {reason2}"
+
+
+def test_scan_entry_filter_passes_and_stores_tp1():
+    reset()
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-MJ", series, price)
+    try:
+        bought = up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-MJ"])
+    finally:
+        restore()
+    assert bought == 1, f"모멘텀 상향 종목이 진입하지 못함: {fake.account_calls}"
+    st = up.trailing_state.get("KRW-MJ") or {}
+    assert 2.0 <= float(st.get("tp1_pct", 0)) <= 5.0, f"ATR 1차 익절 기준 저장 실패: {st}"
+
+
+def test_scan_entry_filter_blocks_overheated():
+    reset()
+    series = [100 + i * 2.0 for i in range(55)] + [210.0] * 4 + [210.0]
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-OV", series, price)
+    try:
+        bought = up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-OV"])
+    finally:
+        restore()
+    assert bought == 0, "과열 종목의 모멘텀 꺾임을 통과시킴"
+    assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), fake.account_calls
+
+
+def test_monitor_uses_stored_tp1_pct_upbit():
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"T": [100.0, 1000.0]}, price=1035.0)
+    up.upbit = fake
+    quotes({"KRW-T": 1035.0})
+    up.bot_managed_qty["KRW-T"] = 100.0
+    up.trailing_state["KRW-T"] = {"half_sold": False, "peak_pnl": 3.0, "entered_at": time.time(), "tp1_pct": 4.5}
+    up.monitor_positions({"KRW-T": {"qty": 100.0, "avg_price": 1000.0}})
+    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+        f"tp1(4.5%) 미도달인데 1차 익절: {fake.account_calls}"
+    quotes({"KRW-T": 1047.0})
+    fake.price = 1047.0
+    up.trailing_state["KRW-T"] = {"half_sold": False, "peak_pnl": 3.0, "entered_at": time.time(), "tp1_pct": 4.5}
+    up.monitor_positions({"KRW-T": {"qty": 100.0, "avg_price": 1000.0}})
+    assert any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+        f"tp1 도달인데 1차 익절 없음: {fake.account_calls}"
+    st = up.trailing_state["KRW-T"]
+    assert st["half_sold"] is True
+    assert float(st.get("trail_floor", -999)) >= up.BEP_LOCK_PCT - 1e-9, f"본절 잠금 미적용: {st}"
+
+
+def test_bep_lock_sells_remaining_above_breakeven_upbit():
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"B": [50.0, 1000.0]}, price=1002.0)
+    up.upbit = fake
+    quotes({"KRW-B": 1002.0})
+    up.bot_managed_qty["KRW-B"] = 50.0
+    up.trailing_state["KRW-B"] = {"half_sold": True, "peak_pnl": 4.0, "entered_at": time.time(), "trail_floor": 0.3}
+    up.monitor_positions({"KRW-B": {"qty": 50.0, "avg_price": 1000.0}})
+    assert any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+        f"본절 바닥(+0.3%) 이탈인데 잔여 매도 없음: {fake.account_calls}"
+    st = up.trailing_state.get("KRW-B") or {}
+    assert float(st.get("trail_floor", -999)) >= up.BEP_LOCK_PCT - 1e-9
+
+
 def test_zero_balance_change_keeps_pending_in_confirm_upbit():
     reset()
     fake = FakeUpbit(cash=0.0, balances={"Z": [10.0, 900.0]}, price=900.0)
@@ -2045,6 +2170,11 @@ if __name__ == "__main__":
         ("⑬ 수량 이내 체결은 상한 없이 반영", test_balance_fill_within_remaining_not_capped),
         ("⑬ confirm 잔고 대조 경로도 수량 상한", test_confirm_pending_balance_overflow_capped),
         ("⑬ 잔고 대사 손절 집계 1회(중복 없음)", test_balance_reconcile_counts_stop_loss_once),
+        ("⑮ ATR 1차익절·Zero Lag MACD 헬퍼", test_atr_tp1_and_zl_macd_helpers),
+        ("⑮ 스캔: 모멘텀 통과 + ATR 1차익절 저장", test_scan_entry_filter_passes_and_stores_tp1),
+        ("⑮ 스캔: 과열·모멘텀 꺾임 진입 차단", test_scan_entry_filter_blocks_overheated),
+        ("⑮ 모니터: 진입 시 고정한 tp1_pct로 1차 익절", test_monitor_uses_stored_tp1_pct_upbit),
+        ("⑮ 모니터: 1차 익절 후 본절 잠금(+0.3%) 청산", test_bep_lock_sells_remaining_above_breakeven_upbit),
         ("⑮ 잔고 무변화 0 → 종료 확정 금지·pending 보존(confirm)", test_zero_balance_change_keeps_pending_in_confirm_upbit),
         ("⑮ 주문 수량 상한 미상 → fail-closed", test_cap_balance_fill_fail_closed_unknown_qty_upbit),
         ("⑮ 활성 pending 덮어쓰기 차단 가드", test_guard_pending_overwrite_blocks_active_order_upbit),

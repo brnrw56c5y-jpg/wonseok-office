@@ -62,6 +62,13 @@
  26) 트레일링 청산 기준을 '실제 원화 가격'(trailing_stop_price)으로 저장: 업비트 원화 호가 단위로 내림(floor)
      하고 max(이전, 신규)로 강제해 재시작 후에도 청산 기준 가격이 절대 낮아지지 않는다.
  27) 절반 익절 하한: 총 평가 12,000원 미만이거나 절반 매도 후 잔여가 6,000원 미만이면 극소액 주문을 스킵한다.
+- 매정 트레이더 전략집(Trend Standard Pro) 반영(2026-12-01):
+ 28) ATR(14) 기반 동적 1차 익절(#1TP): 진입 시 15분봉 ATR(14)로 tp1_pct = ATR%×2.5(2.0~5.0% 클램프)를
+     계산해 trailing_state[ticker]["tp1_pct"]에 고정 저장한다(계산 불가 시 3.0% 폴백).
+ 29) 1차 익절 후 본절 잠금(B안): half_sold=True가 되는 순간 트레일링 바닥을 최소 +0.3%로 고정하고,
+     이후 추적 중에도 0.3% 아래로 내려가지 않게 보장한다.
+ 30) Zero Lag MACD(12/26/12) + 확정봉([-2]) 모멘텀 필터: hist[-2] > hist[-3](모멘텀 상향) 또는
+     macd[-2] < 0(과열 아님)일 때만 진입하다. 데이터 부족은 기존 로직으로 안전 폴백한다.
 - 일일정산(2026-12-01 사용자 지시):
  31) 이메일 발송을 중지하고 logs/daily_summary_upbit_YYYY-MM-DD.md 파일로 정산 내역을 남긴다(UTF-8).
 - 안전 보완(셋톡 큐 #278·키링 #277·부이 #267):
@@ -113,6 +120,16 @@ FINAL_TAKE_PROFIT_PCT = 15.0# 최종 목표 익절 (%)
 TRAILING_DROP_PCT = 1.5     # 1차 익절 후 고점 대비 하락 매도 (% · +3~5% 구간)
 TRAILING_DROP_WIDE_PCT = 2.5# +6% 이상 급등 코인 트레일링 여유폭 (%)
 STOP_LOSS_PCT = -2.5        # 손절률 (%)
+# 매정 트레이더 전략집(Trend Standard Pro) 반영 (2026-12-01)
+ATR_PERIOD = 14             # ATR 기간(15분봉 14)
+TP1_ATR_MULT = 2.5          # 1차 익절 = ATR(%) × 2.5
+TP1_MIN_PCT = 2.0           # 1차 익절 하한(%)
+TP1_MAX_PCT = 5.0           # 1차 익절 상한(%)
+BEP_LOCK_PCT = 0.3          # 1차 익절 후 본절 잠금(수수료 포함 최소 +0.3%)
+ZL_MACD_FAST = 12           # Zero Lag MACD 단기
+ZL_MACD_SLOW = 26           # Zero Lag MACD 장기
+ZL_MACD_SIGNAL = 12         # Zero Lag MACD 시그널
+ZL_MACD_MIN_BARS = 45       # 이보다 적으면 기존 로직으로 안전 폴백
 MIN_24H_CHANGE_PCT = 1.0    # 24시간 등락률 하한 (%) — 상승 중인 주도 코인만
 MAX_24H_CHANGE_PCT = 12.0   # 24시간 등락률 상한 (%) — 과열 급등 추격 금지
 RSI_PULLBACK_MAX = 65.0     # 눌림 진입 시 15분봉 RSI 상한 (과열 구간 제외)
@@ -949,8 +966,9 @@ def mark_half_sold(ticker: str, info: dict = None) -> None:
     if st.get("half_sold"):
         return
     st["half_sold"] = True
+    lock_breakeven_floor(st)      # 본절 잠금(최소 +0.3%)
     record_learning_outcome(ticker, 1, "1차익절확정")
-    print(f"[1차익절확정] {ticker} 절반 매도 체결 확인 → 트레일링 스탑 추적 시작")
+    print(f"[1차익절확정] {ticker} 절반 매도 체결 확인 → 트레일링 스탑 추적 시작(본절 잠금 +{BEP_LOCK_PCT}%)")
     daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [1차익절확정] {ticker} 절반 매도 체결 → 트레일링 추적")
 
 
@@ -1563,6 +1581,7 @@ def send_daily_summary(positions: dict):
     lines.append("")
     lines.append("## 3. 오늘 집계")
     lines.append(f"- 매수 {daily_buys}회 / 손절 {daily_stop_losses}회 / 실현 순손익 {daily_realized_pnl_krw:+,.0f}원")
+    lines.append(f"- 1차 익절은 ATR 기반 동적 기준 · 1차 익절 후 본절 잠금 +{BEP_LOCK_PCT}%")
 
     body = "\n".join(lines)
     path = daily_summary_path(today_str)
@@ -2154,6 +2173,202 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
 consecutive_price_failures = 0
 
 
+def _tp1_pct_of(st: dict) -> float:
+    """trailing_state에 진입 시 고정된 1차 익절 기준(ATR 기반). 없거나 비정상이면 기본 3.0%."""
+    raw = st.get("tp1_pct") if isinstance(st, dict) else None
+    try:
+        val = float(raw) if raw is not None else float(FIRST_TAKE_PROFIT_PCT)
+    except Exception:
+        val = float(FIRST_TAKE_PROFIT_PCT)
+    if not is_finite_number(val) or val <= 0:
+        val = float(FIRST_TAKE_PROFIT_PCT)
+    return max(float(TP1_MIN_PCT), min(float(TP1_MAX_PCT), val))
+
+
+def ema_series(values, length: int) -> list:
+    """EMA 시리즈(초기값 = 첫 length개 단순평균). 앞부분은 None이며 길이는 입력과 같다."""
+    if length <= 0:
+        return []
+    try:
+        vals = [float(v) for v in values]
+    except Exception:
+        return []
+    if len(vals) < length or any(not is_finite_number(v) for v in vals):
+        return []
+    out = [None] * len(vals)
+    prev = sum(vals[:length]) / float(length)
+    out[length - 1] = prev
+    alpha = 2.0 / (length + 1.0)
+    for i in range(length, len(vals)):
+        prev = (vals[i] - prev) * alpha + prev
+        out[i] = prev
+    return out
+
+
+def _ema_running(values, length: int) -> list:
+    """첫 값을 시드로 하는 지수평활 EMA(이력이 짧은 두 번째 EMA용 — Zero Lag 식 보존)."""
+    if length <= 0 or not values:
+        return []
+    try:
+        vals = [float(v) for v in values]
+    except Exception:
+        return []
+    if any(not is_finite_number(v) for v in vals):
+        return []
+    alpha = 2.0 / (length + 1.0)
+    out = [vals[0]]
+    prev = vals[0]
+    for v in vals[1:]:
+        prev = (v - prev) * alpha + prev
+        out.append(prev)
+    return out
+
+
+def zerolag_ema(values, length: int) -> list:
+    """Zero Lag EMA = 2×EMA(series) − EMA(EMA(series)) (매정 트레이더 전략집 방식)."""
+    first = ema_series(values, length)
+    if not first:
+        return []
+    valid = [v for v in first if v is not None]
+    second = _ema_running(valid, length)
+    if not second or len(second) != len(valid):
+        return []
+    offset = len(first) - len(valid)
+    second_full = [None] * len(first)
+    for i, v in enumerate(second):
+        second_full[offset + i] = v
+    return [None if (a is None or b is None) else (2.0 * a - b) for a, b in zip(first, second_full)]
+
+
+def compute_zerolag_macd(closes) -> dict:
+    """Zero Lag MACD(12/26/12): macd = ZL_EMA12 − ZL_EMA26, signal = ZL_EMA(macd,12), hist = macd − signal."""
+    try:
+        vals = [float(c) for c in closes]
+    except Exception:
+        return {}
+    if any(not is_finite_number(v) for v in vals):
+        return {}
+    fast = zerolag_ema(vals, ZL_MACD_FAST)
+    slow = zerolag_ema(vals, ZL_MACD_SLOW)
+    if not fast or not slow:
+        return {}
+    macd = [None if (f is None or s is None) else (f - s) for f, s in zip(fast, slow)]
+    macd_valid = [m for m in macd if m is not None]
+    if len(macd_valid) < ZL_MACD_SIGNAL + 3:
+        return {}
+    sig_valid = zerolag_ema(macd_valid, ZL_MACD_SIGNAL)
+    if not sig_valid or len(sig_valid) != len(macd_valid):
+        return {}
+    offset = len(macd) - len(macd_valid)
+    signal = [None] * len(macd)
+    for i, v in enumerate(sig_valid):
+        signal[offset + i] = v
+    hist = [None if (m is None or s is None) else (m - s) for m, s in zip(macd, signal)]
+    return {"macd": macd, "signal": signal, "hist": hist}
+
+
+def zerolag_macd_entry_ok(closes) -> tuple[bool, str]:
+    """확정봉([-2]) 모멘텀 필터: hist[-2] > hist[-3](상향 전환) 또는 macd[-2] < 0(과열 아님)."""
+    try:
+        vals = [float(c) for c in closes]
+    except Exception:
+        return True, "계산불가-기존로직폴백"
+    if len(vals) < ZL_MACD_MIN_BARS:
+        return True, f"데이터부족({len(vals)}봉<{ZL_MACD_MIN_BARS})-기존로직폴백"
+    state = compute_zerolag_macd(vals)
+    hist = state.get("hist") or []
+    macd = state.get("macd") or []
+    if len(hist) < 3 or len(macd) < 3 or hist[-2] is None or hist[-3] is None or macd[-2] is None:
+        return True, "확정봉부족-기존로직폴백"
+    hist_up = hist[-2] > hist[-3]
+    not_overheated = macd[-2] < 0.0
+    reason = (f"hist[-2]={hist[-2]:+.6f} vs hist[-3]={hist[-3]:+.6f}"
+              f"({'상향' if hist_up else '하향'}), macd[-2]={macd[-2]:+.6f}"
+              f"({'과열아님' if not_overheated else '과열'})")
+    return bool(hist_up or not_overheated), reason
+
+
+def _ohlc_lists(df):
+    """DataFrame 또는 테스트용 리스트 스텁에서 (high, low, close) 리스트를 꺼낸다."""
+    highs = [float(v) for v in list(df["high"])]
+    lows = [float(v) for v in list(df["low"])]
+    closes = [float(v) for v in list(df["close"])]
+    return highs, lows, closes
+
+
+def compute_atr14(bars, period: int = ATR_PERIOD):
+    """Wilder ATR(14). bars=[{"high","low","close"}...] 오래된→최신. 불가능하면 None."""
+    if not isinstance(bars, list) or len(bars) < period + 1:
+        return None
+    trs = []
+    for i in range(1, len(bars)):
+        try:
+            h = float(bars[i]["high"])
+            l = float(bars[i]["low"])
+            pc = float(bars[i - 1]["close"])
+        except Exception:
+            return None
+        if not (is_finite_number(h) and is_finite_number(l) and is_finite_number(pc)):
+            return None
+        if h <= 0 or l <= 0 or h < l:
+            return None
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    if len(trs) < period:
+        return None
+    atr = sum(trs[:period]) / float(period)
+    for tr in trs[period:]:
+        atr = (atr * (period - 1) + tr) / float(period)
+    return atr
+
+
+def atr_take_profit_pct(bars, entry_price):
+    """ATR(14) 기반 1차 익절(%): ATR/진입가×100 × 2.5를 2.0~5.0%로 클램프. 불가능하면 None."""
+    atr = compute_atr14(bars)
+    if atr is None or not is_finite_price(entry_price):
+        return None
+    atr_pct = (atr / float(entry_price)) * 100.0
+    if not is_finite_number(atr_pct) or atr_pct <= 0:
+        return None
+    return max(TP1_MIN_PCT, min(TP1_MAX_PCT, round(atr_pct * TP1_ATR_MULT, 2)))
+
+
+def upbit_entry_strategy_check(df, entry_price) -> tuple[bool, float, str]:
+    """매정 전략 필터(업비트 15분봉): (진입 허용, 1차 익절 %, 사유).
+
+    - 봉 부족·계산 불가 → 기존 로직 폴백(진입 허용) — df 조회 자체의 실패는 호출부에서 이미 fail-closed
+    - ATR 계산 불가 → 1차 익절 3.0% 폴백
+    """
+    fallback_tp1 = float(FIRST_TAKE_PROFIT_PCT)
+    try:
+        highs, lows, closes = _ohlc_lists(df)
+    except Exception as e:
+        print(f"[진입보류-ZLMACD] OHLCV 파싱 실패({type(e).__name__}: {e}) → fail-closed(매수 보류)")
+        return False, fallback_tp1, "OHLCV파싱실패"
+    ok, reason = zerolag_macd_entry_ok(closes)
+    if not ok:
+        print(f"[진입제외-ZLMACD] 확정봉 모멘텀 미충족({reason}) → 떨어지는 칼날 회피로 매수 보류")
+        return False, fallback_tp1, "ZLMACD미충족"
+    bars = [{"high": h, "low": l, "close": c} for h, l, c in zip(highs, lows, closes)]
+    tp1 = atr_take_profit_pct(bars, entry_price)
+    if tp1 is None:
+        tp1 = fallback_tp1
+    return True, float(tp1), reason
+
+
+def lock_breakeven_floor(st: dict) -> float:
+    """1차 익절 확정 순간 트레일링 바닥을 최소 +0.3%(본절 이상)로 고정한다(본절 잠금·B안)."""
+    try:
+        prev = float(st.get("trail_floor"))
+    except Exception:
+        prev = None
+    if prev is None or not is_finite_number(prev) or prev <= -900.0:
+        prev = float(BEP_LOCK_PCT)
+    floor = max(prev, float(BEP_LOCK_PCT))
+    st["trail_floor"] = floor
+    print(f"[본절잠금] {st.get('ticker', '')} 트레일링 바닥 {floor:+.2f}% 고정(잔여 수량은 최소 본전 이상 청산)")
+    return floor
+
+
 def is_finite_number(x) -> bool:
     """NaN·inf·문자 오류를 걸러내는 숫자 검증."""
     try:
@@ -2361,6 +2576,12 @@ def _resolve_trail_floor(st: dict) -> float:
         st["trail_floor"] = trail_floor
     else:
         trail_floor = stored_val if (stored_val is not None and stored_val > -900.0) else calc_floor
+    # 1차 익절 후 본절 잠금(B안): half_sold 이후에는 바닥이 +0.3% 아래로 내려가지 않는다
+    if st.get("half_sold"):
+        if trail_floor <= -900.0 or not is_finite_number(trail_floor):
+            trail_floor = float(BEP_LOCK_PCT)
+        trail_floor = max(trail_floor, float(BEP_LOCK_PCT))
+        st["trail_floor"] = trail_floor
     return trail_floor
 
 
@@ -2370,6 +2591,7 @@ def _resolve_trailing_stop_price(st: dict, avg_price: float) -> float:
     - 후보가 = 평단 × (1 + trail_floor%) 를 업비트 원화 호가 단위로 **내림(floor)**
     - 저장된 값과 비교해 max()로 강제 → 재시작(상태 파일 복원) 후에도 청산 기준이 낮아지지 않음
     - 비활성(바닥 -999) 또는 평단 미상이면 기존 저장값을 그대로 돌려준다(0원이면 미설정)
+    - 1차 익절(half_sold) 이후에는 본절 잠금 +0.3%가 최소 하한이다(매정 전략집 B안).
     """
     floor_pct = _resolve_trail_floor(st)
     try:
@@ -2389,7 +2611,7 @@ def _resolve_trailing_stop_price(st: dict, avg_price: float) -> float:
         floor_pct = -999.0
     if avg <= 0 or floor_pct <= -900.0:
         return prev
-    cand = floor_to_upbit_tick(avg * (1.0 + floor_pct / 100.0))
+    cand = floor_to_upbit_tick(round(avg * (1.0 + floor_pct / 100.0), 8))
     stop = max(prev, cand) if prev > 0 else cand
     st["trailing_stop_price"] = round(float(stop), 4)
     return st["trailing_stop_price"]
@@ -2487,22 +2709,25 @@ def monitor_positions(managed_positions: dict):
             _sell(qty, f"목표익절 {pnl:+.2f}%")
             continue
 
-        if not st["half_sold"] and pnl >= FIRST_TAKE_PROFIT_PCT:
+        if not st["half_sold"] and pnl >= _tp1_pct_of(st):
+            tp1_pct = _tp1_pct_of(st)
             sell_qty = qty * 0.5
             total_value = qty * cur
             remain_value = (qty - sell_qty) * cur
             # 지시서 4-1: 절반 익절 후 잔여가 6,000원 미만인 극소액(총 12,000원 미만)은 분할익절 스킵
             if (total_value >= MIN_HALF_TP_TOTAL_KRW and remain_value >= MIN_HALF_TP_REMAINDER_KRW
                     and (sell_qty * cur) >= MIN_UPBIT_ORDER_KRW):
-                print(f"🎯 {ticker} 1차 익절({FIRST_TAKE_PROFIT_PCT}%) -> 절반 매도")
+                print(f"🎯 {ticker} 1차 익절({tp1_pct:.2f}%, ATR 기반) -> 절반 매도")
                 res = _sell(sell_qty, f"1차익절 {pnl:+.2f}%", half_tp=True)
                 if res["filled_qty"] > 0:
                     st["half_sold"] = True
+                    lock_breakeven_floor(st)
             else:
-                print(f"🎯 {ticker} +{FIRST_TAKE_PROFIT_PCT}% 도달 (총 {total_value:,.0f}원·잔여 {remain_value:,.0f}원 → "
+                print(f"🎯 {ticker} 1차 익절 기준 {tp1_pct:.2f}% 도달 (총 {total_value:,.0f}원·잔여 {remain_value:,.0f}원 → "
                       f"최소 주문금액(총 {MIN_HALF_TP_TOTAL_KRW:,}원/잔여 {MIN_HALF_TP_REMAINDER_KRW:,}원) 보호로 "
                       f"절반매도 생략, 트레일링 추적 시작)")
                 st["half_sold"] = True
+                lock_breakeven_floor(st)
             continue
 
         elapsed = time.time() - float(st["entered_at"])
@@ -2750,6 +2975,14 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             if quote_failure_should_stop(ticker, "추정가 비정상"):
                 break
             continue
+        # 매정 전략 필터: 확정봉 Zero Lag MACD 모멘텀 + ATR(14) 기반 1차 익절 기준 확정
+        ok_entry, tp1_pct, zl_note = upbit_entry_strategy_check(df, est_price)
+        if not ok_entry:
+            continue
+        st = trailing_state.setdefault(ticker, {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time()})
+        st["tp1_pct"] = float(tp1_pct)
+        st["entered_at"] = time.time()
+        print(f"[ZLMACD] {ticker} 진입 통과({zl_note}) · 1차 익절 {tp1_pct:.2f}%(ATR)")
         res = execute_buy(ticker, order_budget, reason=reason_tag, est_price=est_price,
                           before_qty=float((all_positions.get(ticker) or {}).get("qty", 0) or 0))
         if res["accepted"]:

@@ -517,12 +517,14 @@ class NhFinalDirectiveTest(unittest.TestCase):
         """예산으로 2주가 안 되는 고가주는 스킵, 2주 이상이면 매수"""
         orig = {"quote": nh.get_nh_quote_full, "trend": nh.check_5d_trend_and_surge,
                 "bounce": nh.is_bounce_confirmed, "buywin": nh.is_buy_window,
-                "order": nh.place_order, "cash": nh.get_holdings_and_cash}
+                "order": nh.place_order, "cash": nh.get_holdings_and_cash,
+                "strat": nh.entry_strategy_check_nh}
         placed = []
         nh.is_buy_window = lambda: True
         nh.is_market_panic = lambda: (False, "")
         nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
         nh.is_bounce_confirmed = lambda code, cur: True
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")   # 매정 전략 필터는 별도 테스트
         nh.get_adaptive_scale = lambda: (1.0, "정상100%")
         nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
             placed.append((side, code, qty, price)) or {"accepted": True, "filled_qty": qty,
@@ -545,6 +547,7 @@ class NhFinalDirectiveTest(unittest.TestCase):
             nh.is_buy_window = orig["buywin"]
             nh.place_order = orig["order"]
             nh.get_holdings_and_cash = orig["cash"]
+            nh.entry_strategy_check_nh = orig["strat"]
 
     # ---------------- 공통: 원화 trailing_stop_price ----------------
     def test_trailing_stop_price_krw_tick_and_no_retreat(self):
@@ -1168,6 +1171,183 @@ class NhQueue247Test(unittest.TestCase):
         self.assertEqual(nh.daily_stop_losses, 0, "매수 체결을 손절로 집계함")
 
 
+class NhMaejeongStrategyTest(unittest.TestCase):
+    """매정 트레이더 전략집(Trend Standard Pro) 반영 검증.
+
+    ① ATR(14) 기반 동적 1차 익절(tp1_pct 2.0~5.0% 클램프 · 계산 불가 시 3.0% 폴백)
+    ② 1차 익절 후 본절 잠금(+0.3% 최소 바닥 · 트레일링 중 후퇴 금지)
+    ③ Zero Lag MACD(12/26/12) + 직전 확정봉([-2]) 모멘텀 필터(데이터 부족 시 폴백, 조회 실패는 진입 보류)
+    """
+
+    def setUp(self):
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
+            "LOG_DIR_STR": str(nh.LOG_DIR), "get_nh_quote": nh.get_nh_quote,
+            "place_order": nh.place_order, "fetch_daily": nh.fetch_daily_bars_naver,
+            "is_eod": nh.is_eod_close_window,
+        }
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_maejeong_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.DRY_RUN = True
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.last_order_ts.clear()
+        nh.daily_trades.clear()
+        nh._DAILY_BAR_CACHE.clear()
+        self.sold = []
+        nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
+            self.sold.append((side, code, qty, reason))
+            or {"accepted": True, "filled_qty": qty, "fill_price": float(kw.get("ref_price") or 0),
+                "pending_qty": 0})
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            if k == "LOG_DIR_STR":
+                continue
+            setattr(nh, k, v)
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.daily_trades.clear()
+        nh._DAILY_BAR_CACHE.clear()
+
+    @staticmethod
+    def _bars(closes, width=2.0):
+        return [{"open": c, "high": c + width, "low": c - width, "close": c} for c in closes]
+
+    # ---------------- ③ Zero Lag MACD ----------------
+    def test_zerolag_ema_matches_formula(self):
+        vals = [100 + (i % 7) * 0.5 for i in range(60)]
+        zl = nh.zerolag_ema(vals, 12)
+        first = nh.ema_series(vals, 12)
+        valid = [v for v in first if v is not None]
+        second = nh._ema_running(valid, 12)
+        self.assertEqual(len(zl), len(vals))
+        self.assertAlmostEqual(zl[-1], 2.0 * first[-1] - second[-1], places=9)
+
+    def test_zerolag_macd_uses_confirmed_bar_only(self):
+        """진행 중인 봉([-1])이 아니라 직전 확정봉([-2]) 기준으로 판정해야 한다."""
+        closes = [100 + (i % 11) * 0.8 for i in range(60)]
+        m = nh.compute_zerolag_macd(closes)
+        self.assertTrue(m.get("hist"), "MACD 계산 실패")
+        base_ok, base_reason = nh.zerolag_macd_entry_ok(closes)
+        expect_ok = bool(m["hist"][-2] > m["hist"][-3] or m["macd"][-2] < 0)
+        self.assertEqual(base_ok, expect_ok, f"확정봉 판정 불일치: {base_reason}")
+        # 마지막 봉(형성 중)만 크게 바꿔도 판정은 그대로여야 한다
+        wild = list(closes)
+        wild[-1] = closes[-1] * 1.35
+        self.assertEqual(nh.zerolag_macd_entry_ok(wild)[0], base_ok,
+                         "형성 중 봉([-1])이 필터 판정에 영향을 줌")
+
+    def test_zerolag_macd_blocks_overheated_stall(self):
+        """MACD가 과열(>0)인데 확정봉 모멘텀이 꺾이면 진입을 막는다."""
+        overheated = [100 + i * 2.0 for i in range(55)] + [210.0] * 5
+        ok, reason = nh.zerolag_macd_entry_ok(overheated)
+        self.assertFalse(ok, f"과열 종목의 모멘텀 꺾임을 통과시킴: {reason}")
+        self.assertIn("hist[-2]", reason)
+
+    def test_zerolag_macd_allows_momentum_turn_up_or_not_overheated(self):
+        """hist 상향 전환 또는 과열 아님(macd<0)이면 통과 — 둘 다 아닐 때만 막는다."""
+        dip_then_accel = ([100 + i * 1.0 for i in range(50)]
+                          + [150.0, 147.0, 146.0, 150.0, 156.0, 163.0, 171.0, 180.0])
+        self.assertTrue(nh.zerolag_macd_entry_ok(dip_then_accel)[0],
+                        "확정봉 모멘텀 상향 전환인데 막음")
+        steady_down = [300 - i * 1.5 for i in range(60)]
+        macd_state = nh.compute_zerolag_macd(steady_down)
+        if macd_state and macd_state["macd"][-2] < 0:
+            self.assertTrue(nh.zerolag_macd_entry_ok(steady_down)[0],
+                            "과열 아님(macd<0) 조건이 적용되지 않음")
+
+    def test_zerolag_macd_short_data_falls_back(self):
+        ok, reason = nh.zerolag_macd_entry_ok([100.0 + i for i in range(10)])
+        self.assertTrue(ok, f"데이터 부족은 기존 로직 폴백이어야 함: {reason}")
+        self.assertIn("폴백", reason)
+
+    # ---------------- ① ATR 1차 익절 ----------------
+    def test_atr_tp1_clamped_between_2_and_5(self):
+        low = self._bars([10_000] * 20, width=5.0)      # ATR 5원 → 0.05%×2.5 = 0.13% → 하한 2.60
+        self.assertEqual(nh.atr_take_profit_pct(low, 10_000), 2.0)
+        mid = self._bars([10_000] * 20, width=60.0)     # ATR 120원 → 1.2%×2.5 = 3.0%
+        self.assertEqual(nh.atr_take_profit_pct(mid, 10_000), 3.0)
+        high = self._bars([10_000] * 20, width=300.0)   # ATR 600원 → 6.0%×2.5 = 15% → 상한 5.0
+        self.assertEqual(nh.atr_take_profit_pct(high, 10_000), 5.0)
+        self.assertIsNone(nh.atr_take_profit_pct(self._bars([10_000] * 5), 10_000),
+                          "봉 부족인데 ATR을 계산함")
+
+    def test_entry_filter_stores_atr_tp1_and_fails_closed(self):
+        closes = [100 + (i % 9) * 0.6 for i in range(60)]
+        nh.fetch_daily_bars_naver = lambda code, count=60: self._bars(closes, width=40.0)
+        ok, tp1, _ = nh.entry_strategy_check_nh("005930", 10_000)
+        self.assertTrue(ok)
+        self.assertTrue(2.0 <= tp1 <= 5.0, f"ATR 1차 익절이 범위를 벗어남: {tp1}")
+        self.assertAlmostEqual(tp1, round(nh.compute_atr14(self._bars(closes, width=40.0))
+                                         / 10_000 * 100 * 2.5, 2))
+        # 일봉 조회 실패 → 진입 보류(fail-closed)
+        nh.fetch_daily_bars_naver = lambda code, count=60: None
+        ok, tp1, why = nh.entry_strategy_check_nh("005930", 10_000)
+        self.assertFalse(ok, "일봉 조회 실패인데 진입 허용(fail-closed 위반)")
+        self.assertEqual(tp1, nh.FIRST_TAKE_PROFIT_PCT)
+        self.assertEqual(why, "일봉조회실패")
+        # 봉 부족 → MACD 필터 폴백(허용) + ATR 불가 → 3.0% 폴백
+        nh.fetch_daily_bars_naver = lambda code, count=60: self._bars(closes[:10], width=40.0)
+        ok, tp1, _ = nh.entry_strategy_check_nh("005930", 10_000)
+        self.assertTrue(ok)
+        self.assertEqual(tp1, 3.0)
+
+    def test_monitor_uses_stored_tp1_pct(self):
+        """진입 시 고정한 tp1_pct(4.5%)를 기준으로 1차 익절한다(고정 3.0% 아님)"""
+        nh.get_nh_quote = lambda code: (10_350, 10_400)      # +3.5%
+        nh.trailing_state["005930"] = {"half_sold": False, "trailing_active": False,
+                                       "peak_pnl": 3.5, "tp1_pct": 4.5}
+        nh.monitor_positions({"005930": {"qty": 4, "avg_price": 10_000.0}})
+        self.assertEqual(self.sold, [], f"tp1(4.5%) 미도달인데 1차 익절함: {self.sold}")
+        nh.get_nh_quote = lambda code: (10_470, 10_500)      # +4.7%
+        nh.trailing_state["005930"] = {"half_sold": False, "trailing_active": False,
+                                       "peak_pnl": 3.5, "tp1_pct": 4.5}
+        nh.monitor_positions({"005930": {"qty": 4, "avg_price": 10_000.0}})
+        self.assertEqual(len(self.sold), 1, f"tp1 도달인데 1차 익절 없음: {self.sold}")
+        self.assertIn("1차익절", self.sold[0][3])
+        self.assertTrue(nh.trailing_state["005930"]["half_sold"])
+
+    # ---------------- ② 본절 잠금 ----------------
+    def test_bep_lock_floor_after_half_sold(self):
+        st = {"half_sold": True, "trailing_active": True, "peak_pnl": 1.0}
+        self.assertAlmostEqual(nh._resolve_trail_floor(st), nh.BEP_LOCK_PCT, places=6)
+        self.assertAlmostEqual(st["trail_floor"], nh.BEP_LOCK_PCT, places=6)
+        # 고점이 낮아져도(추적 중) 0.3% 아래로 내려가지 않는다
+        st["peak_pnl"] = -0.5
+        self.assertAlmostEqual(nh._resolve_trail_floor(st), nh.BEP_LOCK_PCT, places=6)
+        # 원화 기준가도 평단×1.003으로 계산된다
+        stop = nh._resolve_trailing_stop_price({"half_sold": True, "peak_pnl": 1.0}, 10_000.0)
+        self.assertEqual(stop, nh.floor_to_krx_tick(10_030.0))
+
+    def test_bep_lock_not_applied_before_half_sold(self):
+        st = {"half_sold": False, "trailing_active": False, "peak_pnl": 0.2}
+        floor = nh._resolve_trail_floor(st)
+        self.assertAlmostEqual(floor, 0.2 - nh.TRAILING_DROP_PCT, places=6,
+                               msg=f"1차 익절 전 바닥이 기존 계산식과 다름: {floor}")
+        self.assertLess(floor, nh.BEP_LOCK_PCT, "1차 익절 전인데 본절 잠금이 걸림")
+        self.assertAlmostEqual(st["trail_floor"], floor, places=6)
+
+    def test_half_sold_sets_lock_and_keeps_remaining_above_breakeven(self):
+        """1차 절반 익절 체결 → 본절 잠금, 이후 +0.2%면 잔여 매도(본전 이상 청산)"""
+        nh.get_nh_quote = lambda code: (10_500, 10_600)     # +5.0%
+        nh.trailing_state["005930"] = {"half_sold": False, "trailing_active": False,
+                                       "peak_pnl": 5.0, "tp1_pct": 3.0}
+        nh.monitor_positions({"005930": {"qty": 4, "avg_price": 10_000.0}})
+        st = nh.trailing_state["005930"]
+        self.assertTrue(st["half_sold"])
+        self.assertGreaterEqual(st["trail_floor"], nh.BEP_LOCK_PCT - 1e-9,
+                                f"본절 잠금 미적용: {st}")
+        self.sold.clear()
+        nh.get_nh_quote = lambda code: (10_020, 10_100)     # +0.2% → 본절 바닥 아래
+        nh.monitor_positions({"005930": {"qty": 2, "avg_price": 10_000.0}})
+        self.assertEqual(len(self.sold), 1, f"본절 바닥 이탈인데 잔여 매도 없음: {self.sold}")
+        self.assertIn("트레일링", self.sold[0][3])
+
+
 class NhSafetyPatchTest(unittest.TestCase):
     """셋톡 AI비서실 안전 보완 4건(큐 #278·키링 #277·부이 #267) + 일일정산 메일 중지."""
 
@@ -1367,8 +1547,6 @@ class NhSafetyPatchTest(unittest.TestCase):
         self.assertIn("NH 자동매매 일일정산", text)
         self.assertIn("005930", text)
         self.assertIn("오늘 집계", text)
-
-
 
 
 if __name__ == "__main__":
