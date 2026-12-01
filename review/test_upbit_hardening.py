@@ -1494,7 +1494,7 @@ def test_sell_parks_live_buy_pending_instead_of_overwriting():
 
 
 def test_duplicate_sell_pending_blocks_second_sell_upbit():
-    """같은 코인에 살아있는 매도 추적이 있으면 중복 매도는 막는다(부이 #310)"""
+    """같은 코인에 살아있는 매도 추적(sell·ask)이 있으면 중복 매도는 막는다(부이 #310)"""
     reset()
     fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
     up.upbit = fake
@@ -1509,6 +1509,11 @@ def test_duplicate_sell_pending_blocks_second_sell_upbit():
     assert out.get("blocked") is True, f"중복 매도가 차단되지 않음: {out}"
     assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), "매도 중복 주문을 보냄"
     assert up.pending_orders["KRW-Z"]["order_no"] == "SL1", "기존 매도 추적이 덮어써짐"
+    # 거래소 복원 등으로 내부 표기가 'ask'인 매도 추적도 중복 매도로 차단한다
+    up.pending_orders["KRW-Z"]["side"] = "ask"
+    up.last_order_ts.clear()
+    out2 = up.execute_sell("KRW-Z", 100.0, reason="손절 -12%", avg_price=1000.0, ref_price=870.0)
+    assert out2.get("blocked") is True, f"ask 매도 추적을 덮어씀: {out2}"
 
 
 def test_parked_buy_fill_recorded_and_cleared_upbit():

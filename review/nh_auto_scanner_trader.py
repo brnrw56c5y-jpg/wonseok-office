@@ -795,10 +795,10 @@ def guard_pending_overwrite(code: str, side: str, intent_id: str) -> bool:
         return True
     prev_side = str(info.get("side") or "")
     if side == "sell":
-        if prev_side != "sell":
+        if prev_side == "buy":
             # 살아있는 매수 추적은 보존 목록으로 옮겨 체결 대사를 잃지 않게 하고 매도는 진행한다.
             park_buy_pending(code, info)
-            print(f"[매도진행] {code} 활성 {prev_side or '미상'} 추적은 보존 → 매도 주문 계속")
+            print(f"[매도진행] {code} 활성 매수 추적은 보존 → 매도 주문 계속")
             return True
         print(f"[매도중복차단] {code} 이미 살아있는 매도 추적이 있습니다"
               f"(order_no={info.get('order_no') or '미확인'}, intent={prev_intent or '없음'}, "
