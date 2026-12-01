@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import pathlib
 import sys
@@ -576,6 +577,216 @@ class NhFinalDirectiveTest(unittest.TestCase):
             nh.get_nh_quote = orig_quote
         self.assertTrue(any("트레일링" in t for t in nh.daily_trades), nh.daily_trades)
         self.assertEqual(nh.trailing_state["005930"]["trailing_stop_price"], 10_670)
+
+
+class NhReviewPatchTest(unittest.TestCase):
+    """부이(#229)·키링·큐 리뷰 반영분: 분봉 누적거래량 차분 / NaN 시세 방어 /
+    매도 전 매수 미체결 대사(덮어쓰기 방지) / 보유 0개 시세 실패 차단 / 긴급매도 쿨다운 예외."""
+
+    def setUp(self):
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
+            "requests": nh.requests, "LOCK_FILE": nh.LOCK_FILE, "USE_MOCK": nh.USE_MOCK,
+            "call": nh.call,
+        }
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_patch_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.LOCK_FILE = os.path.join(self.tmpdir, "locks", "nh_bot.lock")
+        nh.DRY_RUN = True
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.last_order_ts.clear()
+        nh._prev_scan_prices.clear()
+        nh._MINUTE_BAR_CACHE.clear()
+        nh._MINUTE_BAR_SOURCE.clear()
+        nh._NH_MINUTE_INSUFFICIENT.clear()
+        nh.daily_trades.clear()
+        nh.daily_buys = 0
+        nh.daily_stop_losses = 0
+        nh.daily_realized_pnl_krw = 0.0
+        nh.consecutive_price_failures = 0
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+
+    # ---------------- 5번: 네이버 분봉 거래량 ----------------
+    @staticmethod
+    def _naver_rows(vols, last_open=9_990.0, last_close=10_100.0):
+        rows = []
+        for i, v in enumerate(vols):
+            if i == len(vols) - 2:
+                op, cp, hp = last_open, last_close, last_close
+            else:
+                op = cp = hp = 10_000.0
+            rows.append({"localDateTime": f"2026120111{i:02d}00", "openPrice": op,
+                         "highPrice": hp, "currentPrice": cp,
+                         "accumulatedTradingVolume": v})
+        return rows
+
+    def _serve(self, rows):
+        class _Resp:
+            def json(self_inner):
+                return rows
+        nh.requests = types.SimpleNamespace(get=lambda url, headers=None, timeout=5: _Resp())
+
+    def test_naver_cumulative_volume_is_diffed_before_1_2x_check(self):
+        """누적거래량 응답이면 직전 봉 차분으로 바꿔 1.2배 비교가 의미를 갖게 한다"""
+        # 누적: 1000→1100→1200→1300→1400→1520→1560 (마지막 분 120, 그 전 분 100)
+        cum = [1000, 1100, 1200, 1300, 1400, 1520, 1560]
+        self._serve(self._naver_rows(cum))
+        bars = nh._bars_from_naver("005930")
+        self.assertEqual([b["vol"] for b in bars], [1000, 100, 100, 100, 100, 120, 40])
+
+        self._serve(self._naver_rows(cum))
+        nh._MINUTE_BAR_CACHE.clear()
+        nh._prev_scan_prices["005930"] = (10_100, time.time())
+        self.assertTrue(nh.is_bounce_confirmed("005930", 10_100),
+                        "누적거래량 차분 후 1.2배 조건을 만족하는데 불통과")
+
+        # 누적이지만 마지막 분 거래량이 직전 분과 같은 경우 → 1.2배 미달로 통과되지 않는다
+        cum2 = [1000, 1100, 1200, 1300, 1400, 1500, 1510]
+        self._serve(self._naver_rows(cum2))
+        nh._MINUTE_BAR_CACHE.clear()
+        nh._prev_scan_prices["005930"] = (10_100, time.time())
+        self.assertFalse(nh.is_bounce_confirmed("005930", 10_100),
+                         "누적거래량을 그대로 비교해 거래량 조건이 무력화됨")
+
+    def test_naver_per_bar_volume_not_modified(self):
+        """실측대로 봉별(증감 반복) 거래량이면 값을 그대로 파생해 쓴다"""
+        per_bar = [786_535, 151_299, 89_240, 37_344, 17_316, 26_420, 1_236]
+        self._serve(self._naver_rows(per_bar))
+        bars = nh._bars_from_naver("005930")
+        self.assertEqual([b["vol"] for b in bars], [float(v) for v in per_bar])
+
+    # ---------------- 3번: NaN 시세 방어 ----------------
+    def test_nan_quote_skips_judgement_and_counts_failure(self):
+        for bad in (float("nan"), float("inf"), 0, -1):
+            nh.consecutive_price_failures = 0
+            orig = nh.get_nh_quote
+            nh.get_nh_quote = lambda code: (bad, 0)
+            nh.bot_managed_qty["005930"] = 5
+            try:
+                nh.monitor_positions({"005930": {"qty": 5, "avg_price": 10_000.0}})
+            finally:
+                nh.get_nh_quote = orig
+            self.assertEqual(nh.consecutive_price_failures, 1, f"시세 {bad!r} 실패 카운터")
+            self.assertFalse(any("매도" in t for t in nh.daily_trades), f"시세 {bad!r}로 매도 판단")
+
+    def test_nan_fill_price_rejected_and_to_amount_safe(self):
+        self.assertEqual(nh.to_amount("NaN"), 0)
+        self.assertEqual(nh.to_amount("inf"), 0)
+        self.assertEqual(nh.to_amount("1,234"), 1234)
+        self.assertEqual(nh.record_fill("005930", "buy", 5, float("nan")), 0)
+        self.assertNotIn("005930", nh.bot_managed_qty)
+
+    # ---------------- 4번: 보유 0개 시세 실패 차단 ----------------
+    def test_quote_failures_block_buys_with_zero_holdings(self):
+        orig = (nh.get_nh_quote_full, nh.is_buy_window, nh.is_market_panic)
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        nh.get_nh_quote_full = lambda code: (0, 0, 0, 0, 0)
+        try:
+            nh.scan_and_buy({}, {}, 10_000_000,
+                            candidates=[{"code": c, "name": c} for c in ("005930", "000660", "035420")])
+            self.assertGreaterEqual(nh.consecutive_price_failures, nh.MAX_QUOTE_FAILURES,
+                                    f"보유 0개인데 실패 카운터 {nh.consecutive_price_failures}")
+            bought = nh.scan_and_buy({}, {}, 10_000_000, candidates=[{"code": "051910", "name": "LG화학"}])
+            self.assertEqual(bought, 0, "시세 장애 상태인데 신규 매수")
+        finally:
+            nh.get_nh_quote_full, nh.is_buy_window, nh.is_market_panic = orig
+
+    # ---------------- 1·2번: 매도 전 매수 미체결 대사 ----------------
+    def _seed_buy_pending(self, order_no="B1", qty=5):
+        nh.pending_orders["005930"] = {
+            "side": "buy", "qty": qty, "remaining_qty": qty, "filled_qty": 0,
+            "ts": time.time(), "order_no": order_no, "price_ref": 10_000.0,
+            "avg_price": 0.0, "before_qty": None, "reason": "테스트매수",
+            "status": nh.ORDER_STATUS_ACCEPTED, "intent_id": "SUB-BUY-005930-1",
+            "is_stop_loss": False, "stop_loss_counted": False,
+        }
+
+    def test_sell_blocked_when_buy_unfilled_still_open(self):
+        nh.DRY_RUN = False
+        self._seed_buy_pending()
+        sent = []
+        orig_fetch, orig_call = nh.fetch_unfilled_rows, nh.call
+        nh.fetch_unfilled_rows = lambda: [{"iem_cd": "005930", "sby_dit_cd_nm": "매수 주문",
+                                           "orr_qty": "5", "ny_cns_qty": "5", "itg_orr_no": "B1"}]
+        nh.call = lambda path, payload=None, **kw: (sent.append(path) or {})
+        try:
+            out = nh.place_order("sell", "005930", 5, price=0, reason="손절 -3.0%",
+                                 ref_price=9_700.0, avg_price=10_000.0)
+        finally:
+            nh.fetch_unfilled_rows, nh.call = orig_fetch, orig_call
+        self.assertFalse(out["accepted"])
+        self.assertTrue(out.get("blocked"), f"매도 보류 표시가 없음: {out}")
+        self.assertEqual(sent, [], "매수 미체결이 살아 있는데 매도 주문을 보냄")
+        self.assertEqual(nh.pending_orders["005930"]["side"], "buy", "매수 추적이 덮어써짐")
+
+    def test_sell_blocked_when_unfilled_query_unknown(self):
+        nh.DRY_RUN = False
+        self._seed_buy_pending()
+        orig_fetch = nh.fetch_unfilled_rows
+        nh.fetch_unfilled_rows = lambda: None      # 조회 불가 = 알 수 없음 → fail-closed
+        try:
+            out = nh.place_order("sell", "005930", 5, price=0, reason="손절 -3.0%",
+                                 ref_price=9_700.0, avg_price=10_000.0)
+        finally:
+            nh.fetch_unfilled_rows = orig_fetch
+        self.assertTrue(out.get("blocked"))
+        self.assertEqual(nh.pending_orders["005930"]["side"], "buy")
+
+    def test_sell_proceeds_after_buy_pending_reconciled(self):
+        nh.DRY_RUN = False
+        self._seed_buy_pending(order_no="B2")
+        orig = (nh.fetch_unfilled_rows, nh.query_order_fill, nh.call,
+                nh.save_state, nh.confirm_pending_order, nh.status_of)
+        nh.fetch_unfilled_rows = lambda: []        # 계좌에 매수 미체결 없음(체결/취소 확정)
+        nh.query_order_fill = lambda code, order_no, qty: {"filled_qty": 5, "fill_price": 10_000.0,
+                                                           "remaining_qty": 0, "source": "테스트"}
+        nh.call = lambda path, payload=None, **kw: {"rsp_cd": "00000", "rsp_msg": "성공",
+                                                   "Output_0": {"mkt_orr_no": "S1"}}
+        nh.status_of = lambda res: ("00000", "성공")
+        nh.save_state = lambda *a, **k: None
+        nh.confirm_pending_order = lambda code, before_qty=None, out=None: out
+        try:
+            out = nh.place_order("sell", "005930", 5, price=0, reason="손절 -3.0%",
+                                 ref_price=9_700.0, avg_price=10_000.0)
+        finally:
+            (nh.fetch_unfilled_rows, nh.query_order_fill, nh.call,
+             nh.save_state, nh.confirm_pending_order, nh.status_of) = orig
+        self.assertTrue(out["accepted"], f"대사 완료 후 매도가 막힘: {out}")
+        self.assertEqual(nh.bot_managed_qty.get("005930"), 5, "매수 체결분이 반영되지 않음")
+        self.assertEqual(nh.pending_orders["005930"]["side"], "sell")
+
+    def test_urgent_sell_skips_cooldown_but_respects_sell_pending(self):
+        """긴급 매도(손절·장마감)는 180초 쿨다운 예외(의도된 설계), 매도 미체결은 여전히 차단"""
+        nh.DRY_RUN = True
+        nh.last_order_ts["005930"] = time.time()     # 방금 매수 → 180초 쿨다운 중
+        out = nh.place_order("sell", "005930", 3, price=0, reason="손절 -3.0%",
+                             ref_price=9_700.0, avg_price=10_000.0)
+        self.assertTrue(out["accepted"], "쿨다운 중 긴급 손절이 막힘")
+
+        nh.last_order_ts["005930"] = time.time()
+        out2 = nh.place_order("sell", "005930", 3, price=0, reason="목표익절 +5.0%",
+                              ref_price=10_500.0, avg_price=10_000.0)
+        self.assertFalse(out2["accepted"], "일반 매도(익절)는 쿨다운에 막혀야 한다")
+
+        # 매도 주문 자체가 이미 미체결이면 긴급 매도도 막힌다
+        nh.pending_orders["005930"] = {"side": "sell", "qty": 3, "remaining_qty": 3, "filled_qty": 0,
+                                       "ts": time.time(), "order_no": "S1", "status": nh.ORDER_STATUS_ACCEPTED,
+                                       "is_stop_loss": True, "stop_loss_counted": False}
+        out3 = nh.place_order("sell", "005930", 3, price=0, reason="손절 -4.0%",
+                              ref_price=9_600.0, avg_price=10_000.0)
+        self.assertFalse(out3["accepted"])
+
+    def test_log_dir_is_pathlib_path(self):
+        self.assertIsInstance(nh.LOG_DIR, pathlib.Path)
+        nh.record_learning_outcome("005930", 1, "테스트")
+        self.assertTrue((pathlib.Path(self.tmpdir) / "nh_learning_log.jsonl").exists())
 
 
 if __name__ == "__main__":

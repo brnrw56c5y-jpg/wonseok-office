@@ -53,6 +53,7 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
 """
 
 import json
+import math
 import os
 import re
 import time
@@ -95,6 +96,7 @@ MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 �
 MAX_DAILY_LOSS_KRW = -50_000     # 하루 누적 손절액 한도 (초과 시 당일 신규 매수 중단)
 MIN_CASH_RESERVE_KRW = 10_000    # 최소 남겨둘 여유 예수금 (수수료/세금 대비)
 CHECK_INTERVAL_SEC = 60          # 감시 주기 (초)
+MAX_QUOTE_FAILURES = 3           # 시세 조회 연속 실패 이 값 이상이면 신규 매수 중단(보유 0개일 때도 동작)
 ORDER_COOLDOWN_SEC = 180         # 동일 종목 중복 주문 방지 잠금 시간 (초)
 
 # 익절 / 트레일링 / 손절 설정
@@ -296,6 +298,8 @@ def compute_net_pnl(avg_price, fill_price, qty) -> dict:
         return out
     if avg <= 0 or fill <= 0 or q <= 0:
         return out
+    if not (math.isfinite(avg) and math.isfinite(fill) and math.isfinite(q)):
+        return out   # NaN·inf면 손익을 만들지 않는다(0 반환 = 미집계)
     buy_amount = avg * q
     sell_amount = fill * q
     gross = sell_amount - buy_amount
@@ -311,6 +315,38 @@ def compute_net_pnl(avg_price, fill_price, qty) -> dict:
                fee_and_tax_pct=round(((buy_fee + sell_fee + sell_tax) / buy_amount) * 100.0, 4)
                if buy_amount > 0 else 0.0)
     return out
+
+
+def is_finite_number(x) -> bool:
+    """NaN·inf·문자 오류를 걸러내는 숫자 검증."""
+    try:
+        return math.isfinite(float(x))
+    except Exception:
+        return False
+
+
+def is_valid_price(x) -> bool:
+    """'쓸 수 있는 시세'인지: 유한한 숫자이고 0보다 크다.
+
+    NaN은 비교가 전부 False라 손절·트레일링·시간외매도 판단이 통째로 건너뛰어진다(fail-open)
+    → 판단을 멈추고 시세 실패 카운터만 올린다(fail-closed).
+    """
+    return is_finite_number(x) and float(x) > 0
+
+
+def to_amount(x, default: int = 0) -> int:
+    """API 문자열/숫자를 안전하게 정수 금액·수량으로 바꾼다.
+
+    int(float('NaN'))·int(float('inf'))는 예외가 나 시세 파싱 전체가 중단되므로 0으로 낙하시킨다
+    (0은 호출부에서 '시세 실패'로 처리된다).
+    """
+    try:
+        v = float(str(x).replace(",", "").strip() or 0)
+    except Exception:
+        return default
+    if not math.isfinite(v):
+        return default
+    return int(v)
 
 
 def risk_based_budget(price: float) -> int:
@@ -400,6 +436,72 @@ def is_order_pending(code: str) -> bool:
     if ts and (time.time() - ts) < ORDER_COOLDOWN_SEC:
         return True
     return False
+
+
+def has_live_buy_pending(code: str) -> bool:
+    """같은 종목에 '살아있는 매수' 미체결/잠금이 있는지.
+
+    pending_orders는 종목 1개당 1개 항목이라, 매도 pending이 매수 pending 자리를 덮어쓰면
+    나중에 체결된 매수가 미관리 포지션으로 남는다.
+    """
+    info = pending_orders.get(code)
+    if not isinstance(info, dict) or info.get("side") != "buy":
+        return False
+    if float(info.get("remaining_qty", 0) or 0) > 0:
+        return True
+    return str(info.get("status") or "") in LOCKED_STATUSES
+
+
+def reconcile_buy_before_sell(code: str) -> bool:
+    """매도 주문 전에 같은 종목의 살아있는 매수 미체결을 대사한다(매도 pending 덮어쓰기 방지).
+
+    NH Open API에는 주문취소 경로가 없으므로 '계좌 미체결 조회'로 확인한다.
+    - 계좌에 매수 미체결이 없다 → 체결·취소·거절 확정: 체결분만 반영하고 pending을 정리한 뒤 True
+    - 아직 남아 있거나 확인 불가 → False. 호출부는 매도를 보류하고 매수 추적을 보존한다
+    - 주문번호 없는 uncertain 잠금은 자동 해소하지 않는다(수동 대사) → 보류
+    """
+    if not has_live_buy_pending(code):
+        return True
+    info = pending_orders.get(code) or {}
+    order_no = str(info.get("order_no") or "").strip()
+    rows = fetch_unfilled_rows()
+    if rows is None:
+        print(f"[매도보류] {code} 계좌 미체결을 조회할 수 없어 매수 미체결 여부 확인 불가 → 매도 보류(추적 보존)")
+        return False
+    still_open = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("iem_cd", "") or "").strip() != code:
+            continue
+        if "매수" not in str(r.get("sby_dit_cd_nm", "") or ""):
+            continue
+        if to_amount(r.get("ny_cns_qty")) > 0:
+            still_open += 1
+    if still_open:
+        print(f"[매도보류] {code} 매수 미체결 {still_open}건이 계좌에 남아 있음 "
+              f"→ 매도 pending으로 덮어쓰지 않고 다음 순회에서 재확인")
+        return False
+    if not order_no:
+        print(f"[매도보류] {code} 매수 주문번호 미확인(status={info.get('status')}) "
+              f"→ 자동 대사 불가(수동 확인 필요), 매도 보류")
+        return False
+    q = query_order_fill(code, order_no, to_amount(info.get("qty")))
+    if q is not None:
+        remain = q.get("remaining_qty")
+        if remain is not None and is_finite_number(remain) and float(remain) > 0:
+            print(f"[매도보류] {code} 매수 주문 잔량 {float(remain):.0f}주가 남아 있음 → 매도 보류(추적 보존)")
+            return False
+        filled_now = max(0.0, float(q.get("filled_qty", 0) or 0) - float(info.get("filled_qty", 0) or 0))
+        if filled_now > 0:
+            fill_px = q.get("fill_price") if is_valid_price(q.get("fill_price")) else float(info.get("price_ref", 0) or 0)
+            record_fill(code, "buy", int(filled_now), float(fill_px), source="매도전 매수미체결 대사")
+    else:
+        print(f"[매수대사] {code} 계좌 미체결은 없지만 주문체결 조회 불가 → pending만 정리(체결 수량은 잔고 대사 필요)")
+    pending_orders.pop(code, None)
+    save_state(today_str_now())
+    print(f"[매수대사] {code} 계좌에 매수 미체결 없음 확인 → 체결분 반영 후 추적 정리, 매도 진행")
+    return True
 
 
 def count_open_positions(managed_holdings: dict) -> int:
@@ -652,7 +754,19 @@ def record_fill(code: str, side: str, filled_qty, fill_price, avg_price: float =
         return 0
     if filled_qty <= 0:
         return 0
-    fill_price = float(fill_price or 0)
+    try:
+        fill_price = float(fill_price or 0)
+    except Exception:
+        fill_price = 0.0
+    try:
+        avg_price = float(avg_price or 0)
+    except Exception:
+        avg_price = 0.0
+    if not math.isfinite(fill_price):
+        print(f"[체결반영-거부] {code} {side}: 체결가가 NaN/inf({fill_price!r}) → 보유·손익 미반영(거래소 대사 필요)")
+        return 0
+    if not math.isfinite(avg_price):
+        avg_price = 0.0
     prev = int(bot_managed_qty.get(code, 0))
     if side == "buy":
         bot_managed_qty[code] = prev + filled_qty
@@ -1094,11 +1208,11 @@ def get_nh_quote_full(code: str) -> tuple[int, int, int, int, int]:
     o0 = res.get("Output_0") if isinstance(res, dict) else None
     if not isinstance(o0, dict):
         return 0, 0, 0, 0, 0
-    cur = int(float(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0))
-    high = int(float(o0.get("stck_hgpr") or o0.get("hgpr") or cur))
-    low = int(float(o0.get("stck_lwpr") or o0.get("lwpr") or 0))
-    open_p = int(float(o0.get("stck_oprc") or o0.get("oprc") or 0))
-    vol = int(float(o0.get("acml_vol") or o0.get("acc_trdvol") or 0))
+    cur = to_amount(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0)
+    high = to_amount(o0.get("stck_hgpr") or o0.get("hgpr") or cur)
+    low = to_amount(o0.get("stck_lwpr") or o0.get("lwpr") or 0)
+    open_p = to_amount(o0.get("stck_oprc") or o0.get("oprc") or 0)
+    vol = to_amount(o0.get("acml_vol") or o0.get("acc_trdvol") or 0)
     return cur, high, low, open_p, vol
 
 
@@ -1112,15 +1226,15 @@ def get_nh_quote(code: str) -> tuple[int, int]:
         )
         r.raise_for_status()
         d = r.json()
-        cur = int(str(d.get("closePrice") or "0").replace(",", "") or 0)
-        high = int(str(d.get("highPrice") or cur).replace(",", "") or cur)
+        cur = to_amount(d.get("closePrice") or "0")
+        high = to_amount(d.get("highPrice") or cur)
         return cur, high
     res = call("/krstock/quote/v1/currentPrice", {"iem_cd": code, "market_cd": "KRX"})
     o0 = res.get("Output_0") if isinstance(res, dict) else None
     if not isinstance(o0, dict):
         return 0, 0
-    cur = int(float(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0))
-    high = int(float(o0.get("stck_hgpr") or o0.get("hgpr") or cur))
+    cur = to_amount(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0)
+    high = to_amount(o0.get("stck_hgpr") or o0.get("hgpr") or cur)
     return cur, high
 
 
@@ -1133,9 +1247,9 @@ def get_nh_quote_with_open(code: str) -> tuple[int, int, int]:
     o0 = res.get("Output_0") if isinstance(res, dict) else None
     if not isinstance(o0, dict):
         return 0, 0, 0
-    cur = int(float(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0))
-    high = int(float(o0.get("stck_hgpr") or o0.get("hgpr") or cur))
-    open_p = int(float(o0.get("stck_oprc") or o0.get("oprc") or 0))
+    cur = to_amount(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0)
+    high = to_amount(o0.get("stck_hgpr") or o0.get("hgpr") or cur)
+    open_p = to_amount(o0.get("stck_oprc") or o0.get("oprc") or 0)
     return cur, high, open_p
 
 
@@ -1214,6 +1328,9 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
     if qty <= 0:
         return out
     is_urgent_sell = (side == "sell") and ("손절" in reason or "장마감" in reason)
+    # 긴급 매도(손절·장마감)는 180초 중복주문 쿨다운을 '의도적으로' 건너뛴다.
+    # 손실 확대를 막는 것이 같은 종목 재주문 방지보다 우선하는 설계이므로, 쿨다운은
+    # 매도 미체결/잠금(is_sell_order_pending)만 보고 판단한다.
     if (is_sell_order_pending(code) if is_urgent_sell else is_order_pending(code)):
         print(f"[중복방지] {code} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
@@ -1250,6 +1367,13 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
 
     # ---------- ① 주문 의도 선기록 + 즉시 저장 (API 호출 직전) ----------
     # 여기서 저장이 실패하면 StateSaveError가 전파되어 주문은 전송되지 않는다(fail-closed).
+    if side == "sell" and has_live_buy_pending(code):
+        # 매도가 매수 pending 자리를 덮어쓰면 나중에 체결된 매수가 손절·트레일링 없이 방치된다
+        # → 계좌 미체결 조회로 매수 주문 종료를 확인한 뒤에만 진행한다.
+        if not reconcile_buy_before_sell(code):
+            print(f"[매도보류] {code} 매수 미체결 종료가 확인되지 않아 매도를 보류합니다(매수 추적 보존)")
+            out["blocked"] = True
+            return out
     intent_id = f"SUB-{side.upper()}-{code}-{int(time.time() * 1000)}"
     pending_orders[code] = {
         "side": side,
@@ -1357,6 +1481,26 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
 consecutive_price_failures = 0
 
 
+def note_quote_failure(code: str, why: str = "") -> int:
+    """시세 조회 연속 실패 카운터 증가.
+
+    보유 종목 0개인 날에도 스캔 루프에서 호출되어 MAX_QUOTE_FAILURES 도달 시 신규 매수를 막는다
+    (기존에는 보유 종목 감시 루프 안에서만 올라가 보유 0개이면 영원히 0이었다).
+    """
+    global consecutive_price_failures
+    consecutive_price_failures += 1
+    if consecutive_price_failures >= MAX_QUOTE_FAILURES:
+        print(f"[시세경고] {code} 시세 조회 연속 {consecutive_price_failures}회 실패"
+              f"{f'({why})' if why else ''} → 신규 매수 중단")
+    return consecutive_price_failures
+
+
+def note_quote_success() -> None:
+    """정상 시세를 받으면 연속 실패 카운터를 초기화한다."""
+    global consecutive_price_failures
+    consecutive_price_failures = 0
+
+
 def _resolve_trail_floor(st: dict) -> float:
     """트레일링 청산 바닥을 계산하고 trailing_state[code]["trail_floor"]에 영구 저장한다.
 
@@ -1366,6 +1510,8 @@ def _resolve_trail_floor(st: dict) -> float:
     - 고점이 +6% 미만이면 -999(비활성) 센티넬을 쓰고, 유효한 바닥이 이미 저장돼 있으면 그 값을 유지한다.
     """
     peak = float(st.get("peak_pnl", 0.0) or 0.0)
+    if not math.isfinite(peak):
+        peak = 0.0   # NaN 고점이면 트레일링 바닥 계산이 무력화된다
     drop_limit = TRAILING_DROP_WIDE_PCT if peak >= 6.0 else TRAILING_DROP_PCT
     calc_floor = max(peak - drop_limit, 4.5 if peak >= 6.0 else -999.0)
     stored = st.get("trail_floor")
@@ -1422,6 +1568,10 @@ def _resolve_trailing_stop_price(st: dict, avg_price: float) -> int:
         avg = float(avg_price or 0)
     except Exception:
         avg = 0.0
+    if not math.isfinite(avg):
+        avg = 0.0
+    if not math.isfinite(floor_pct):
+        floor_pct = -999.0
     prev = 0
     try:
         prev = int(float(st.get("trailing_stop_price") or 0))
@@ -1437,31 +1587,40 @@ def _resolve_trailing_stop_price(st: dict, avg_price: float) -> int:
 
 def monitor_positions(managed_holdings: dict):
     """봇이 실제로 산 수량만 분할 익절 / 트레일링 스탑 / 손절 감시"""
-    global daily_stop_losses, consecutive_price_failures
+    global daily_stop_losses
     for code, pos in list(managed_holdings.items()):
         if is_sell_order_pending(code):
             continue
         cur, _ = get_nh_quote(code)
-        if cur <= 0:
-            consecutive_price_failures += 1
-            if consecutive_price_failures >= 3:
-                print(f"[시세경고] {code} 시세 조회 연속 {consecutive_price_failures}회 실패 → 신규 매수 일시 중단")
+        if not is_valid_price(cur):
+            # NaN·0 시세는 비교가 전부 False라 손절이 사라진다 → 판단 건너뛰고 실패 카운터만 올린다
+            note_quote_failure(code, f"현재가 {cur!r}")
             continue
-        consecutive_price_failures = 0
+        note_quote_success()
         qty = int(pos["qty"])
         if qty <= 0:
             continue
-        pnl = ((cur - pos["avg_price"]) / pos["avg_price"]) * 100 if pos["avg_price"] > 0 else 0.0
+        avg = float(pos["avg_price"] or 0)
+        if not is_valid_price(avg):
+            print(f"[시세경고] {code} 평단가 비정상({pos['avg_price']!r}) → 손절·트레일링 판단 건너뜀(수동 확인 필요)")
+            note_quote_failure(code, "평단가 비정상")
+            continue
+        pnl = ((cur - avg) / avg) * 100 if avg > 0 else 0.0
+        if not is_finite_number(pnl):
+            note_quote_failure(code, "손익률 계산 불가")
+            continue
         st = trailing_state.setdefault(code, {"half_sold": False, "trailing_active": False, "peak_pnl": pnl})
+        if not is_finite_number(st.get("peak_pnl")):
+            st["peak_pnl"] = pnl
         if pnl > st["peak_pnl"]:
             st["peak_pnl"] = pnl
 
-        print(f"[보유] {code} {qty}주 | 평단 {pos['avg_price']:,.0f} | 현재 {cur:,} "
+        print(f"[보유] {code} {qty}주 | 평단 {avg:,.0f} | 현재 {cur:,} "
               f"({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%)")
 
         def _sell(sell_qty: int, why: str) -> dict:
             return place_order("sell", code, sell_qty, price=0, reason=why,
-                               ref_price=cur, avg_price=pos["avg_price"], before_qty=pos["qty"])
+                               ref_price=cur, avg_price=avg, before_qty=pos["qty"])
 
         # 장 마감 전(15:14~15:18) 당일 단타 전량 정리 (오버나이트 갭 리스크 차단)
         if is_eod_close_window():
@@ -1548,7 +1707,9 @@ def fetch_minute_bars_nh(code: str, array_cnt: int = 300):
             vol = float(r.get("cntg_vol") or 0)
         except Exception:
             continue
-        if price <= 0:
+        if not (is_finite_number(price) and is_finite_number(vol)):
+            continue   # NaN·inf 체결은 봉 집계에서 제외
+        if price <= 0 or vol < 0:
             continue
         b = buckets.get(key)
         if b is None:
@@ -1564,6 +1725,41 @@ def fetch_minute_bars_nh(code: str, array_cnt: int = 300):
         print(f"[분봉출처] {code} NH 공식 당일시간대별체결은 최근 체결 {len(rows)}건뿐이라 1분봉 5개를 만들 수 없음 "
               f"→ 네이버 분봉 사용(이후 이 종목은 공식 조회 생략)")
         return None
+    return bars
+
+
+def _normalize_naver_volumes(bars: list) -> list:
+    """네이버 분봉 거래량 필드가 '누적'인지 '봉별'인지 판별해 봉당 거래량으로 맞춘다(부이 지적 5).
+
+    실측(2026-12-01 12:21 KST, 005930 1분봉): `accumulatedTradingVolume`은 이름과 달리
+    **분당(봉별) 거래량**이다 — 09:00 786,535 → 09:01 151,299 → 09:02 89,240 …처럼 증감을 반복한다.
+    그래서 지금도 1.2배 비교는 성립하지만, 필드 이름이 누적을 뜻하므로 응답이 바뀔 경우를 대비해
+    '거의 모든 단계에서 증가하는' 명백한 누적 시퀀스만 직전 봉 차분으로 바꾼다.
+    (봉별 데이터는 증가/감소가 섞여 있어 이 조건에 걸리지 않는다 → 정상값은 그대로 둔다)
+    """
+    if not isinstance(bars, list) or len(bars) < 3:
+        return bars
+    try:
+        vols = [float(b.get("vol") or 0) for b in bars]
+    except Exception:
+        return bars
+    if any(not math.isfinite(v) or v < 0 for v in vols):
+        return bars
+    diffs = [vols[i + 1] - vols[i] for i in range(len(vols) - 1)]
+    rises = sum(1 for d in diffs if d > 0)
+    if diffs and rises >= 0.9 * len(diffs) and rises >= 2:
+        # 누적거래량으로 보임 → 직전 봉과의 차분으로 1분봉 거래량 계산(첫 봉은 그대로)
+        out = []
+        prev = 0.0
+        for i, b in enumerate(bars):
+            cur = vols[i]
+            nb = dict(b)
+            nb["vol"] = cur if i == 0 else max(0.0, cur - prev)
+            out.append(nb)
+            prev = cur
+        print(f"[분봉거래량] 네이버 응답이 누적거래량으로 판단되어 차분으로 변환({len(bars)}봉, "
+              f"첫봉 {vols[0]:.0f} → 마지막 {vols[-1]:.0f})")
+        return out
     return bars
 
 
@@ -1591,7 +1787,9 @@ def _bars_from_naver(code: str):
             })
         except Exception:
             continue
-    return bars
+    # 시세 NaN·0 봉은 버리고, 거래량 필드가 누적형이면 봉별로 차분한다(부이 지적 5)
+    bars = [b for b in bars if is_valid_price(b.get("close")) and is_valid_price(b.get("open"))]
+    return _normalize_naver_volumes(bars)
 
 
 def get_minute_bars(code: str):
@@ -1707,9 +1905,13 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
         t0 = time.monotonic()
         cur, high, low_p, open_p, acml_vol = get_nh_quote_full(code)
         if time.monotonic() - t0 > MAX_DATA_DELAY_SEC:
+            note_quote_failure(code, "시세 응답 지연")
             continue
-        if cur <= 0 or high <= 0 or cur > high:
+        if not (is_valid_price(cur) and is_valid_price(high)) or cur > high:
+            # 시세가 NaN·0이거나 고가가 현재가보다 낮은 비정상 응답으로는 진입 판단을 하지 않는다
+            note_quote_failure(code, f"시세 비정상(cur={cur!r}, high={high!r})")
             continue
+        note_quote_success()   # 보유 0개여도 스캔 루프에서 실패 카운터가 초기화/누적된다
         track = c.get("track", "leader")
         if track == "rebound":
             if low_p <= 0 or ((cur - low_p) / low_p) * 100.0 < 1.0:

@@ -69,7 +69,9 @@
 import hashlib
 import inspect
 import json
+import math
 import os
+import pathlib
 import time
 import smtplib
 import uuid
@@ -113,6 +115,7 @@ TOP_N_VOLUME = 25           # 거래대금 상위 25개 감시 (유의종목·50
 MIN_24H_TRADING_VALUE_KRW = 5_000_000_000  # 24시간 최소 거래대금 50억원 이상
 STABLECOINS = {"KRW-USDT", "KRW-USDC"}  # 단타 제외 스테이블코인
 CHECK_INTERVAL_SEC = 30
+MAX_QUOTE_FAILURES = 3      # 시세 조회 연속 실패 이 값 이상이면 신규 매수 중단(보유 0개일 때도 동작)
 ORDER_COOLDOWN_SEC = 180    # 동일 코인 중복 주문 방지 (초)
 MIN_UPBIT_ORDER_KRW = 5_500 # 업비트 최소 주문 금액(5,000원) 안전 여유치
 MAX_DAILY_LOSS_KRW = -10_000# 하루 누적 손절액 한도 (초과 시 당일 신규 매수 중단)
@@ -151,6 +154,8 @@ MIN_ENTRY_BUDGET_KRW = 12_000   # 절반 익절 후 잔량 6,000원 이상을 �
 DRY_RUN_START_KRW = 300_000.0
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# 로그 디렉터리(학습·손절 로그). BASE_DIR는 문자열이므로 Path로 감싸서 쓴다(문자열 / 문자열 TypeError 방지).
+LOG_DIR = pathlib.Path(BASE_DIR) / "logs"
 # LIVE/DRY_RUN 상태 파일 분리: 모드를 바꿔 실행해도 다른 모드의 미결 주문 잠금을 건드리지 않는다.
 STATE_FILE_LIVE = os.path.join(BASE_DIR, "bot_state_upbit.json")
 STATE_FILE_DRY = os.path.join(BASE_DIR, "bot_state_upbit_dry.json")
@@ -211,6 +216,17 @@ def current_mode_tag() -> str:
 def account_access_allowed() -> bool:
     """계좌/외부 계정 접근 허용 여부. DRY_RUN에서는 기본 차단(공개 시세만 허용)."""
     return (not DRY_RUN) or DRY_RUN_ALLOW_ACCOUNT_READ
+
+
+def get_upbit():
+    """실계좌 업비트 클라이언트(전역 upbit). DRY_RUN·계좌 차단 시 None.
+
+    ※ 이 함수가 없던 동안 손절 전 '매수 미체결 취소'는 NameError로 조용히 실패했다
+      (except Exception이 삼켜 '취소 실패 → 손절 계속 진행'으로 보였다). 취소 요청을 실제로 보내기 위해 추가.
+    """
+    if not account_access_allowed():
+        return None
+    return upbit
 
 
 def state_file_path() -> str:
@@ -388,12 +404,14 @@ def is_order_pending(ticker: str) -> bool:
 
 
 def pending_stop_loss_reserve() -> int:
-    """손절 매도가 아직 '전송 중/미체결/불확실'로 살아 있으면 일일 손절 카운트를 잠정 +1로 본다(지시서 2-1).
+    """손절 매도가 아직 '전송 중/미체결/불확실'인 건수를 새어 돌려준다(지시서 2-1).
 
-    손절 주문을 보낸 직후·체결 대사 전에 같은 틱에서 신규 매수가 나가면, 손절 2회 한도를 피해가는
-    레이스 컨디션이 생긴다. 그 구간에서는 새 매수를 잠정 차단하고, 체결로 확정되면
-    daily_stop_losses가 실제로 오르면서 잠정치가 자연스럽게 해제된다(거절·취소 시에도 해제).
+    손절 주문을 보낸 직후·체결 대사 전에 같은 틱에서 신규 매수가 나가면 손절 2회 한도를 피해가는
+    레이스 컨디션이 생긴다. 그 구간에서는 미집계 손절 주문을 모두 합산해 잠정 차단하고,
+    체결로 확정되면 daily_stop_losses가 실제로 오르면서 잠정치가 자연스럽게 해제된다.
+    (기존에는 최대 1건만 세어 동시에 2건이 떠 있으면 한도보다 적게 보였다)
     """
+    reserve = 0
     for _t, o in pending_orders.items():
         if not isinstance(o, dict):
             continue
@@ -406,12 +424,12 @@ def pending_stop_loss_reserve() -> int:
         status = str(o.get("status") or "")
         remaining = float(o.get("remaining_qty", 0) or 0)
         if remaining > 0 or status in LOCKED_STATUSES or status in ("open", "wait"):
-            return 1
-    return 0
+            reserve += 1
+    return reserve
 
 
 def get_effective_daily_stop_losses() -> int:
-    """실효 일일 손절 횟수 = 확정 집계 + 전송 중/미체결 손절 주문(최대 +1).
+    """실효 일일 손절 횟수 = 확정 집계 + 전송 중/미체결 손절 주문 건수(복수 합산).
 
     scan_and_buy()는 이 값을 한도(MAX_DAILY_STOP_LOSSES)와 비교한다(지시서 2-1).
     """
@@ -432,10 +450,13 @@ def risk_budget_cap(seed: int = None, risk_pct: float = None) -> int:
 
 
 def sync_manual_liquidations(positions: dict) -> int:
-    """사용자가 거래소 앱에서 직접 전량 매도한 코인을 내부 포지션에서도 정리한다(지시서 2-2).
+    """사용자가 거래소 앱에서 직접 매도한 코인을 내부 포지션에서도 정리·동기화한다(지시서 2-2 확장).
 
-    조건: 거래소 잔고가 0으로 확인(또는 보유 목록에 없음) + 미체결/불확실 주문 없음.
-    이때 재매도 주문을 보내지 않고 bot_managed_qty·trailing_state 만 즉시 정리한다.
+    - 잔고 0 확인(또는 보유 목록에 없음) + 미체결/불확실 주문 없음
+      → 재매도 주문 없이 bot_managed_qty·trailing_state 정리 `[수동청산동기화]`
+    - 잔고가 봇 관리 수량보다 줄었음(부분 수동 매도) → bot_managed_qty를 실제 잔고로 동기화
+      `[수동부분청산동기화]`. 단 평가금액이 먼지 기준(DUST_MIN_KRW) 미만이면 잔량 추적 가치가 없어 포지션 정리.
+    - 봇 주문(전송 중·미체결·쿨다운)이 살아 있으면 우리 체결과 구분할 수 없어 판단을 미룬다.
     """
     cleared = 0
     for ticker in list(bot_managed_qty.keys()):
@@ -444,10 +465,37 @@ def sync_manual_liquidations(positions: dict) -> int:
             exch_qty = float(pos.get("qty", 0) or 0)
         except Exception:
             exch_qty = 0.0
-        if exch_qty > 0:
-            continue
         if is_order_pending(ticker) or has_active_pending_order(ticker):
             continue   # 봇 주문이 살아 있으면(전송 중·미체결·쿨다운) 판단을 미룬다
+        managed = float(bot_managed_qty.get(ticker, 0) or 0)
+        if exch_qty > 0:
+            # 부분 수동 청산: 거래소 실제 잔고 < 봇 관리 수량 (미체결 매도 없음이 위에서 확인됨)
+            if not (managed > 0 and exch_qty < managed - max(1e-9, managed * 1e-6)):
+                continue
+            dust = pos.get("dust")
+            if dust is None and "eval_krw" in pos:
+                try:
+                    dust = float(pos.get("eval_krw", 0) or 0) < DUST_MIN_KRW
+                except Exception:
+                    dust = False
+            if dust:
+                bot_managed_qty.pop(ticker, None)
+                trailing_state.pop(ticker, None)
+                print(f"[수동부분청산동기화] {ticker} 거래소 잔고 {exch_qty:.8f} < 봇관리 {managed:.8f} "
+                      f"+ 먼지 기준 {DUST_MIN_KRW:,}원 미만 → 포지션 정리(재매도 없음)")
+                daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [수동부분청산동기화] {ticker} "
+                                    f"잔고 {exch_qty:.8f}(먼지) → 포지션 정리")
+                cleared += 1
+                continue
+            bot_managed_qty[ticker] = exch_qty
+            print(f"[수동부분청산동기화] {ticker} 거래소 잔고 {exch_qty:.8f} < 봇관리 {managed:.8f} "
+                  f"(미체결 없음) → 봇 관리 수량을 실제 잔고로 동기화(수동 부분매도 반영)")
+            daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [수동부분청산동기화] {ticker} "
+                                f"봇관리 {managed:.8f} → {exch_qty:.8f}")
+            cleared += 1
+            continue
+        if managed <= 1e-9:
+            continue
         had_qty = float(bot_managed_qty.pop(ticker, 0) or 0)
         had_state = trailing_state.pop(ticker, None) is not None
         if had_qty <= 0 and not had_state:
@@ -674,7 +722,7 @@ def record_learning_outcome(ticker: str, outcome: int, reason: str = "") -> None
     if len(recent_outcomes) > 10:
         del recent_outcomes[:-10]
     try:
-        log_dir = BASE_DIR / "logs"
+        log_dir = LOG_DIR
         log_dir.mkdir(parents=True, exist_ok=True)
         entry = {
             "ts": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1056,8 +1104,17 @@ def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float
         return 0.0
     if filled_qty <= 0:
         return 0.0
-    fill_price = float(fill_price or 0)
+    try:
+        fill_price = float(fill_price or 0)
+    except Exception:
+        fill_price = 0.0
+    if not (math.isfinite(filled_qty) and math.isfinite(fill_price)):
+        print(f"[체결반영-거부] {ticker} {side}: 수량·체결가가 NaN/inf(filled={filled_qty!r}, price={fill_price!r}) "
+              f"→ 보유·손익을 반영하지 않음(거래소 대사 필요)")
+        return 0.0
     prev = float(bot_managed_qty.get(ticker, 0.0))
+    if not math.isfinite(prev):
+        prev = 0.0
     if side == "buy":
         bot_managed_qty[ticker] = prev + filled_qty
         if DRY_RUN:
@@ -1315,21 +1372,19 @@ def _current_prices(tickers) -> dict:
         res = pyupbit.get_current_price(list(tickers))
         if isinstance(res, dict):
             for k, v in res.items():
-                try:
-                    if v:
-                        out[k] = float(v)
-                except Exception:
-                    continue
+                if is_finite_price(v):
+                    out[k] = float(v)
             if out:
                 return out
         elif isinstance(res, (int, float)) and len(tickers) == 1:
-            return {tickers[0]: float(res)}
+            if is_finite_price(res):
+                return {tickers[0]: float(res)}
     except Exception:
         pass
     for t in tickers:
         try:
             px = pyupbit.get_current_price(t)
-            if px:
+            if is_finite_price(px):
                 out[t] = float(px)
         except Exception:
             continue
@@ -1353,8 +1408,16 @@ def get_all_positions() -> dict:
         cur = b["currency"]
         if cur == "KRW":
             continue
-        qty = float(b["balance"]) + float(b["locked"])
-        avg = float(b["avg_buy_price"])
+        try:
+            qty = float(b["balance"]) + float(b["locked"])
+            avg = float(b["avg_buy_price"])
+        except Exception:
+            continue
+        if not (is_finite_number(qty) and is_finite_price(avg)):
+            # NaN·inf 잔고·평단으로 손익/한도를 계산하지 않는다(fail-closed)
+            print(f"[잔고경고] KRW-{cur} 잔고·평단 비정상(balance={b.get('balance')!r}, "
+                  f"avg={b.get('avg_buy_price')!r}) → 보유 계산에서 제외")
+            continue
         if qty > 0 and avg > 0:
             positions[f"KRW-{cur}"] = {"qty": qty, "avg_price": avg}
     prices = _current_prices(list(positions.keys()))
@@ -1541,6 +1604,13 @@ def place_market_order(side: str, ticker: str, krw: float = None, qty: float = N
 def execute_buy(ticker: str, krw: float, reason: str = "", est_price: float = 0.0) -> dict:
     """시장가 매수 주문 후 실제 체결을 확인해 반환. 접수만으로는 보유·손익을 갱신하지 않는다."""
     out = {"accepted": False, "filled_qty": 0.0, "fill_price": 0.0, "pending_qty": 0.0, "order_no": ""}
+    if not is_finite_number(krw) or float(krw) <= 0:
+        print(f"[주문거부] {ticker} 매수금액 비정상({krw!r}) → 주문하지 않음")
+        return out
+    if not is_finite_number(est_price) or float(est_price) <= 0:
+        print(f"[주문거부] {ticker} 추정가 비정상({est_price!r}) → 주문하지 않음(NaN 주문 금지)")
+        return out
+    est_price = float(est_price)
     if is_order_pending(ticker):
         print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
@@ -1652,22 +1722,22 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         return out
     stop_loss_flag = bool(is_stop_loss) if is_stop_loss is not None else is_stop_loss_reason(reason)
     half_tp_flag = bool(is_half_tp)
+    if not is_finite_number(ref_price):
+        ref_price = 0.0
+    if not is_finite_number(avg_price):
+        avg_price = 0.0
     if (has_active_pending_order(ticker, side="sell") if stop_loss_flag else is_order_pending(ticker)):
         print(f"[중복방지] {ticker} 주문 진행/쿨다운 중({ORDER_COOLDOWN_SEC}초)")
         return out
-    if stop_loss_flag and has_active_pending_order(ticker, side="buy"):
-        buy_info = pending_orders.get(ticker) or {}
-        buy_uuid = str(buy_info.get("order_no") or "").strip()
-        if buy_uuid and not DRY_RUN:
-            try:
-                u = get_upbit()
-                if u is not None:
-                    u.cancel_order(buy_uuid)
-                    print(f"[손절우선] {ticker} 기존 매수 미체결({buy_uuid}) 취소 요청 후 손절 진행")
-            except Exception as ce:
-                print(f"[손절우선] {ticker} 매수 미체결 취소 실패({ce}) → 손절 계속 진행")
-        elif buy_info:
-            print(f"[손절우선] {ticker} 기존 매수 미체결 잠금 정리 후 손절 진행")
+    if has_live_buy_pending(ticker):
+        # 손절·일반 매도 모두: 같은 코인의 매수 미체결을 '취소 요청 → 종료 확인' 후에만 진행한다.
+        # 확인되지 않으면 매도를 보류하고 매수 추적을 보존한다(부이 지적 1: 덮어쓰기·미확인 취소).
+        if not cancel_live_buy_before_sell(ticker):
+            print(f"[매도보류] {ticker} 매수 미체결 취소/체결 종료가 확인되지 않아 매도를 보류합니다 "
+                  f"→ 다음 순회에서 재확인·재시도(매수 추적 보존)")
+            out["blocked"] = True
+            return out
+        # 매도 자체가 매수 미체결로 막혀서는 안 된다(가격 위험 우선) → 잠금이 확실히 끝났으면 계속
     now_str = now_kst().strftime("%H:%M:%S")
 
     if DRY_RUN:
@@ -1686,6 +1756,11 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
         return out
 
     # ---------- ① 주문 의도 선기록 + 즉시 저장 (API 호출 직전) ----------
+    if has_live_buy_pending(ticker):
+        # 안전망: 매수 추적이 살아 있는데 매도로 덮어쓰면 그 주문의 체결을 영영 놓친다.
+        print(f"[덮어쓰기차단] {ticker} 살아있는 매수 미체결 추적이 있어 매도 pending으로 덮어쓰지 않습니다")
+        out["blocked"] = True
+        return out
     intent_id = make_intent_id("sell", ticker)
     pending_orders[ticker] = {
         "side": "sell", "qty": qty, "remaining_qty": qty, "filled_qty": 0.0,
@@ -1766,6 +1841,129 @@ def execute_sell(ticker: str, qty: float, reason: str = "", avg_price: float = 0
 consecutive_price_failures = 0
 
 
+def is_finite_number(x) -> bool:
+    """NaN·inf·문자 오류를 걸러내는 숫자 검증."""
+    try:
+        return math.isfinite(float(x))
+    except Exception:
+        return False
+
+
+def is_finite_price(x) -> bool:
+    """'쓸 수 있는 시세'인지: 유한한 숫자이고 0보다 크다.
+
+    NaN은 모든 비교가 False라서 NaN 시세로 손절·트레일링·시간청산 판단이 통째로 건너뛰어진다(fail-open).
+    시세가 이상하면 판단을 멈추고 실패 카운터만 올린다(fail-closed).
+    """
+    if not is_finite_number(x):
+        return False
+    return float(x) > 0
+
+
+def note_quote_failure(ticker: str, why: str = "") -> int:
+    """시세 조회 연속 실패 카운터 증가.
+
+    보유 종목 0개인 날에도 스캔 루프에서 호출되어 MAX_QUOTE_FAILURES 도달 시 신규 매수를 막는다
+    (기존에는 보유 종목 루프 안에서만 올라가 보유 0개이면 영원히 0이었다).
+    """
+    global consecutive_price_failures
+    consecutive_price_failures += 1
+    if consecutive_price_failures >= MAX_QUOTE_FAILURES:
+        print(f"[시세경고] {ticker} 시세 조회 연속 {consecutive_price_failures}회 실패"
+              f"{f'({why})' if why else ''} → 신규 매수 중단")
+    return consecutive_price_failures
+
+
+def note_quote_success() -> None:
+    """정상 시세를 받으면 연속 실패 카운터를 초기화한다."""
+    global consecutive_price_failures
+    consecutive_price_failures = 0
+
+
+def has_live_buy_pending(ticker: str) -> bool:
+    """같은 코인에 '살아있는 매수' 미체결/잠금이 있는지.
+
+    pending_orders는 코인 1개당 1개 항목이라, 매도 pending이 매수 pending 자리를 덮어쓰면
+    나중에 체결된 매수가 미관리 포지션으로 남는다(부이 지적 1).
+    """
+    info = pending_orders.get(ticker)
+    if not isinstance(info, dict) or info.get("side") != "buy":
+        return False
+    if float(info.get("remaining_qty", 0) or 0) > 0:
+        return True
+    return str(info.get("status") or "") in LOCKED_STATUSES
+
+
+def cancel_live_buy_before_sell(ticker: str) -> bool:
+    """손절·긴급 매도 전에 같은 코인의 매수 미체결을 취소하고 '종료'를 확인한다.
+
+    - 취소 요청만 보내고 매도로 넘어가지 않는다. 주문조회 또는 계좌 미체결 목록으로
+      잔량 0(취소·전량체결·거절)을 확인해야 True를 돌려준다.
+    - 확인되지 않으면 False → 호출부는 매도를 보류하고 기존 매수 추적을 그대로 보존한다
+      (추적을 잃으면 나중에 체결된 매수가 손절·트레일링 없이 방치된다).
+    """
+    if not has_live_buy_pending(ticker):
+        return True
+    info = pending_orders.get(ticker) or {}
+    buy_uuid = str(info.get("order_no") or "").strip()
+    if DRY_RUN:
+        pending_orders.pop(ticker, None)
+        print(f"[손절우선] {ticker} DRY_RUN 가상 매수 잠금 정리 후 매도 진행")
+        return True
+    if not buy_uuid:
+        print(f"[손절보류] {ticker} 매수 주문번호 미확인(status={info.get('status')}) "
+              f"→ 취소·종료 확인 불가, 매도 보류(추적 보존·수동 대사 필요)")
+        return False
+    u = get_upbit()
+    if u is None:
+        print(f"[손절보류] {ticker} 업비트 클라이언트 없음 → 매수 미체결 취소 확인 불가, 매도 보류")
+        return False
+    try:
+        u.cancel_order(buy_uuid)
+        print(f"[손절우선] {ticker} 기존 매수 미체결({buy_uuid}) 취소 요청")
+    except Exception as ce:
+        print(f"[손절우선] {ticker} 매수 미체결({buy_uuid}) 취소 요청 실패({type(ce).__name__}: {ce}) "
+              f"→ 종료 여부를 계좌로 확인")
+    q = query_upbit_order(buy_uuid, "buy", float(info.get("qty", 0) or 0), float(info.get("price_ref", 0) or 0))
+    if q is None:
+        # pyupbit 개별조회가 비면 identifier(서명 GET /v1/order)로 상태를 확인한다
+        row = query_order_by_intent(str(info.get("intent_id") or ""))
+        if isinstance(row, dict) and str(row.get("uuid", "") or ""):
+            _qty_r, remain_r, filled_r = order_row_volume(row)
+            state_r = str(row.get("state") or "")
+            if state_r in ("wait", "watch"):
+                print(f"[손절보류] {ticker} 매수 미체결({buy_uuid})이 아직 살아 있음(state={state_r}) → 매도 보류(추적 보존)")
+                return False
+            q = {"filled_qty": filled_r, "fill_price": 0.0,
+                 "remaining_qty": 0.0 if state_r in ("done", "cancel", "cancel_wait") else remain_r,
+                 "source": f"identifier 조회({state_r})"}
+    if q is None:
+        rows = fetch_open_orders()
+        if rows is None:
+            print(f"[손절보류] {ticker} 매수 미체결({buy_uuid}) 상태 확인 불가(조회 실패) → 매도 보류(추적 보존)")
+            return False
+        still_open = any(str(r.get("uuid", "") or "").strip() == buy_uuid for r in rows if isinstance(r, dict))
+        if still_open:
+            print(f"[손절보류] {ticker} 매수 미체결({buy_uuid})이 계좌에 아직 남아 있음 → 매도 보류(추적 보존)")
+            return False
+        q = {"filled_qty": None, "fill_price": 0.0, "remaining_qty": 0.0, "source": "계좌 미체결 목록에 없음"}
+    remain = q.get("remaining_qty")
+    if remain is not None and is_finite_number(remain) and float(remain) > 0:
+        print(f"[손절보류] {ticker} 매수 미체결 잔량 {float(remain):.8f}이 남아 있음 → 매도 보류(추적 보존)")
+        return False
+    # 종료 확인: 부분체결분만 반영하고 매수 추적을 정리한다(이후 매도 pending이 이 자리를 쓴다)
+    filled_now = 0.0
+    if is_finite_number(q.get("filled_qty")):
+        filled_now = max(0.0, float(q.get("filled_qty")) - float(info.get("filled_qty", 0) or 0))
+    if filled_now > 0:
+        fill_px = q.get("fill_price") if is_finite_price(q.get("fill_price")) else float(info.get("price_ref", 0) or 0)
+        record_fill(ticker, "buy", filled_now, float(fill_px), source="손절전 매수취소 대사")
+    pending_orders.pop(ticker, None)
+    save_state(today_str_now())
+    print(f"[손절우선] {ticker} 매수 미체결 종료 확인(잔량 0) → 추적 정리 후 매도 진행")
+    return True
+
+
 def _resolve_trail_floor(st: dict) -> float:
     """트레일링 청산 바닥을 계산하고 상태(trailing_state[ticker]["trail_floor"])에 영구 저장한다.
 
@@ -1774,6 +1972,8 @@ def _resolve_trail_floor(st: dict) -> float:
     - 고점이 +6% 미만이면 -999(비활성) 센티넬을 쓰고, 유효한 바닥이 이미 저장돼 있으면 그 값을 유지한다.
     """
     peak = float(st.get("peak_pnl", 0.0) or 0.0)
+    if not math.isfinite(peak):
+        peak = 0.0   # NaN 고점이면 트레일링 바닥 계산이 통째로 무력화된다
     drop_limit = TRAILING_DROP_WIDE_PCT if peak >= 6.0 else TRAILING_DROP_PCT
     calc_floor = max(peak - drop_limit, 4.5 if peak >= 6.0 else -999.0)
     stored = st.get("trail_floor")
@@ -1801,11 +2001,17 @@ def _resolve_trailing_stop_price(st: dict, avg_price: float) -> float:
         avg = float(avg_price or 0)
     except Exception:
         avg = 0.0
+    if not math.isfinite(avg):
+        avg = 0.0
     prev = 0.0
     try:
         prev = float(st.get("trailing_stop_price") or 0)
     except Exception:
         prev = 0.0
+    if not math.isfinite(prev):
+        prev = 0.0
+    if not math.isfinite(floor_pct):
+        floor_pct = -999.0
     if avg <= 0 or floor_pct <= -900.0:
         return prev
     cand = floor_to_upbit_tick(avg * (1.0 + floor_pct / 100.0))
@@ -1823,6 +2029,10 @@ def evaluate_time_exit(st: dict, pnl: float, elapsed_sec: float) -> dict:
     반환: {"action": "hold"|"exit", "reason": 사유, "log": 로그문장, "kind": "peak_short"|"momentum"}
     """
     peak = float(st.get("peak_pnl", 0.0) or 0.0)
+    if not math.isfinite(peak):
+        peak = 0.0
+    if not math.isfinite(pnl):
+        return {"action": "hold", "reason": "", "log": "", "kind": ""}
     if elapsed_sec < TIME_EXIT_SEC:
         return {"action": "hold", "reason": "", "log": "", "kind": ""}
     if pnl >= TIME_EXIT_PNL_PCT:
@@ -1843,33 +2053,42 @@ def evaluate_time_exit(st: dict, pnl: float, elapsed_sec: float) -> dict:
 
 
 def monitor_positions(managed_positions: dict):
-    global consecutive_price_failures
     now_str = now_kst().strftime("%H:%M:%S")
     for ticker, pos in list(managed_positions.items()):
         if has_active_pending_order(ticker, side="sell"):
             continue
-        cur = pyupbit.get_current_price(ticker)
-        if not cur:
-            consecutive_price_failures += 1
-            if consecutive_price_failures >= 3:
-                print(f"[시세경고] {ticker} 시세 조회 연속 {consecutive_price_failures}회 실패 → 신규 매수 일시 중단")
+        cur_raw = pyupbit.get_current_price(ticker)
+        if not is_finite_price(cur_raw):
+            # NaN·inf·0은 비교가 전부 False라 손절이 사라진다 → 판단 건너뛰고 실패 카운터만 올린다
+            note_quote_failure(ticker, f"현재가 {cur_raw!r}")
             continue
-        consecutive_price_failures = 0
+        note_quote_success()
+        cur = float(cur_raw)
         qty = float(pos["qty"])
         if qty <= 0:
             continue
-        pnl = ((cur - pos["avg_price"]) / pos["avg_price"]) * 100 if pos["avg_price"] > 0 else 0.0
+        avg = float(pos["avg_price"] or 0)
+        if not is_finite_price(avg):
+            print(f"[시세경고] {ticker} 평단가 비정상({pos['avg_price']!r}) → 손절·트레일링 판단 건너뜀(수동 확인 필요)")
+            note_quote_failure(ticker, "평단가 비정상")
+            continue
+        pnl = ((cur - avg) / avg) * 100 if avg > 0 else 0.0
+        if not is_finite_number(pnl):
+            note_quote_failure(ticker, "손익률 계산 불가")
+            continue
         st = trailing_state.setdefault(ticker, {"half_sold": False, "peak_pnl": pnl, "entered_at": time.time()})
         if "entered_at" not in st:
             st["entered_at"] = time.time()
+        if not is_finite_number(st.get("peak_pnl")):
+            st["peak_pnl"] = pnl
         if pnl > st["peak_pnl"]:
             st["peak_pnl"] = pnl
 
-        print(f"[{now_str}] [보유] {ticker} | 평단 {pos['avg_price']:,.1f} | 현재 {cur:,.1f} "
+        print(f"[{now_str}] [보유] {ticker} | 평단 {avg:,.1f} | 현재 {cur:,.1f} "
               f"({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%)")
 
         def _sell(sell_qty: float, why: str, half_tp: bool = False) -> dict:
-            return execute_sell(ticker, sell_qty, reason=why, avg_price=pos["avg_price"],
+            return execute_sell(ticker, sell_qty, reason=why, avg_price=avg,
                                 ref_price=float(cur), before_qty=pos["qty"], is_half_tp=half_tp)
 
         if pnl <= STOP_LOSS_PCT:
@@ -2085,12 +2304,23 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         t0 = time.monotonic()
         df = pyupbit.get_ohlcv(ticker, interval="minute15", count=60)
         if time.monotonic() - t0 > MAX_DATA_DELAY_SEC:
+            note_quote_failure(ticker, "OHLCV 응답 지연")
             continue
         if df is None or len(df) < 25:
+            note_quote_failure(ticker, "OHLCV 없음")
             continue
         # 최근 15분봉 +3% 초과 급등 추격 금지
-        prev_open = float(df["open"].iloc[-1])
-        prev_close = float(df["close"].iloc[-1])
+        try:
+            prev_open = float(df["open"].iloc[-1])
+            prev_close = float(df["close"].iloc[-1])
+        except Exception:
+            note_quote_failure(ticker, "OHLCV 파싱 실패")
+            continue
+        if not (is_finite_number(prev_open) and is_finite_number(prev_close)):
+            # NaN 봉으로 손익률·눌림 판단을 하는 것을 막는다(fail-closed)
+            note_quote_failure(ticker, "OHLCV NaN/inf")
+            continue
+        note_quote_success()   # 보유 0개여도 스캔 루프에서 실패 카운터가 초기화/누적된다(부이 지적 4)
         if prev_open > 0 and ((prev_close - prev_open) / prev_open) * 100.0 > MAX_RECENT_15M_SURGE_PCT:
             continue
         # 호가 스프레드 체크 (평시 0.20%, 새벽 저유동성 0.12% 초과 또는 조회 실패 시 제외)
@@ -2098,8 +2328,11 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         if spread is None or spread > spread_limit:
             continue
         rsi = calc_wilder_rsi(df["close"].iloc[:-1], 14)
+        if not (is_finite_number(rsi) and 0.0 <= float(rsi) <= 100.0):
+            note_quote_failure(ticker, "RSI 비정상")
+            continue
         uptrend_1h, vol_scale = analyze_1h_regime(ticker)
-        if vol_scale <= 0.0:
+        if not is_finite_number(vol_scale) or vol_scale <= 0.0:
             continue
         pullback_ok, pullback_pct = (is_uptrend_pullback_ready(df, rsi) if uptrend_1h else (False, 0.0))
         if uptrend_1h and pullback_ok:
@@ -2125,6 +2358,9 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         print(f"⚡ [{now_kst().strftime('%H:%M:%S')}] [{track_label}] {ticker} "
               f"(1h 20EMA{'↑' if uptrend_1h else '↓'}, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
         est_price = float(df["close"].iloc[-1])
+        if not is_finite_price(est_price):
+            note_quote_failure(ticker, "추정가 비정상")
+            continue
         res = execute_buy(ticker, order_budget, reason=reason_tag, est_price=est_price)
         if res["accepted"]:
             # daily_buys는 execute_buy가 주문 접수 시 count_daily_buy_once로 정확히 1회 집계한다

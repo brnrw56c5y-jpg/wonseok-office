@@ -19,6 +19,7 @@ import inspect
 import io
 import json
 import os
+import pathlib
 import sys
 import tempfile
 import time
@@ -101,6 +102,7 @@ class FakeUpbit:
         self.next_created_at = None     # 새 주문의 created_at(epoch) 강제 지정
         self.order_by_identifier = {}   # identifier -> order dict (identifier 조회 지원 흉내)
         self.sent_identifiers = []      # 실제 주문 요청에 실린 identifier 기록
+        self.cancel_behavior = "ok"     # ok | fail  (fail = 취소가 무시되어 주문이 살아있는 상황)
 
     # --- 계좌 ---
     def get_balances(self):
@@ -170,6 +172,18 @@ class FakeUpbit:
             self._fill(o, done)
             self.cash += done * self.price
         return {"uuid": o["uuid"], "market": ticker, "side": "ask"}
+
+    # --- 취소 ---
+    def cancel_order(self, uuid):
+        self.account_calls.append(("cancel", uuid))
+        if self.cancel_behavior == "fail":
+            return {"error": {"name": "order_not_found", "message": "취소 실패(테스트)"}}
+        o = self.orders.get(uuid)
+        if not isinstance(o, dict):
+            return {"error": {"name": "order_not_found", "message": "없는 주문"}}
+        o["state"] = "cancel"
+        o["remaining_volume"] = "0"
+        return {"uuid": uuid, "state": "cancel"}
 
     # --- 조회 ---
     def get_order(self, uuid=None, state=None, market=None, identifier=None):
@@ -1313,6 +1327,225 @@ def test_functions_exist():
     assert "daily_stop_losses += 1" not in src, "monitor_positions에 즉시 집계가 남아 중복 집계 위험"
 
 
+# =====================================================================
+# ⑫ 부이(#229)·키링·큐 리뷰 반영분: 로그 경로 / NaN 방어 / 매수취소 확인·덮어쓰기 방지 /
+#    보유 0개 시세 실패 차단 / 수동 부분청산 동기화 / 미결 손절 복수 합산
+# =====================================================================
+def test_log_dir_is_path_and_learning_log_written():
+    """BASE_DIR(문자열) / "logs" TypeError로 학습 로그가 통째로 삼켜지던 문제"""
+    reset()
+    tmp = tempfile.mkdtemp(prefix="upbit_logs_")
+    orig = up.LOG_DIR
+    up.LOG_DIR = pathlib.Path(tmp)
+    try:
+        up.record_learning_outcome("KRW-Z", -1, "테스트손절")
+        path = os.path.join(tmp, "upbit_learning_log.jsonl")
+        assert os.path.exists(path), "학습 로그가 생성되지 않음(로그 디렉터리 경로 오류)"
+        entry = json.loads(open(path, encoding="utf-8").read().strip().splitlines()[-1])
+        assert entry["ticker"] == "KRW-Z" and entry["outcome"] == -1, entry
+    finally:
+        up.LOG_DIR = orig
+    assert isinstance(up.LOG_DIR, pathlib.Path), f"LOG_DIR가 Path가 아님: {type(up.LOG_DIR)}"
+    assert up.LOG_DIR == pathlib.Path(up.BASE_DIR) / "logs", up.LOG_DIR
+    assert 'BASE_DIR / "logs"' not in inspect.getsource(up.record_learning_outcome)
+
+
+def test_nan_or_inf_price_skips_judgement_and_counts_failure():
+    """NaN·inf 시세는 비교가 전부 False라 손절이 사라진다 → 판단 건너뜜 + 실패 카운터"""
+    for bad in (float("nan"), float("inf"), 0.0, None):
+        reset()
+        fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+        up.upbit = fake
+        quotes({"KRW-Z": bad})
+        up.bot_managed_qty["KRW-Z"] = 100.0
+        up.consecutive_price_failures = 0
+        up.monitor_positions({"KRW-Z": {"qty": 100.0, "avg_price": 1000.0}})
+        assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+            f"시세 {bad!r}로 매도 주문이 나감"
+        assert up.consecutive_price_failures == 1, f"시세 {bad!r} 실패 카운터 {up.consecutive_price_failures}"
+
+    # 평단가가 NaN이면 손익률을 만들지 않고 건너뛰며 카운터를 올린다
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    quotes({"KRW-Z": 900.0})
+    up.bot_managed_qty["KRW-Z"] = 100.0
+    up.consecutive_price_failures = 0
+    up.monitor_positions({"KRW-Z": {"qty": 100.0, "avg_price": float("nan")}})
+    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls)
+    assert up.consecutive_price_failures == 1
+
+
+def test_nan_fill_and_nan_order_price_rejected():
+    reset()
+    up.upbit = FakeUpbit(cash=0.0, price=1000.0)
+    assert up.record_fill("KRW-N", "buy", 10.0, float("nan")) == 0.0, "NaN 체결가가 보유에 반영됨"
+    assert "KRW-N" not in up.bot_managed_qty
+    assert up.record_fill("KRW-N", "buy", float("nan"), 1000.0) == 0.0
+    out = up.execute_buy("KRW-N", 100_000, reason="NaN", est_price=float("inf"))
+    assert out["accepted"] is False, "inf 추정가로 매수 주문 접수"
+    assert "KRW-N" not in up.pending_orders
+
+
+def test_quote_failures_block_buys_with_zero_holdings():
+    """보유 0개일 때도 스캔 루프에서 실패 카운터가 올라 MAX_QUOTE_FAILURES에서 매수가 멈춰야 한다"""
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    up.upbit = fake
+    orig_ohlcv = _pyupbit.get_ohlcv
+    orig_btc = up.is_btc_panic
+    _pyupbit.get_ohlcv = lambda *a, **k: None     # 봉(시세) 조회 연속 실패
+    up.is_btc_panic = lambda *a, **k: (False, 0.0)
+    up.consecutive_price_failures = 0
+    try:
+        up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-A", "KRW-B", "KRW-C"])
+    finally:
+        _pyupbit.get_ohlcv = orig_ohlcv
+        up.is_btc_panic = orig_btc
+    assert up.consecutive_price_failures >= up.MAX_QUOTE_FAILURES, \
+        f"보유 0개인데 실패 카운터 {up.consecutive_price_failures} (기준 {up.MAX_QUOTE_FAILURES})"
+    bought = up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-N"])
+    assert bought == 0, "시세 장애 상태인데 신규 매수가 나감"
+    assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), fake.account_calls
+
+    # 정상 시세가 들어오면 카운터가 초기화된다
+    up.note_quote_success()
+    assert up.consecutive_price_failures == 0
+
+
+def _seed_live_buy_pending(ticker, fake, qty=10.0, price=900.0):
+    order = fake.add_order(ticker, "bid", qty, state="wait", identifier=f"SUB-BUY-{ticker}-1")
+    up.pending_orders[ticker] = {
+        "side": "buy", "qty": qty, "remaining_qty": qty, "filled_qty": 0.0,
+        "ts": time.time(), "order_no": order["uuid"], "price_ref": price,
+        "avg_price": 0.0, "before_qty": None, "reason": "테스트매수",
+        "status": up.ORDER_STATUS_ACCEPTED, "intent_id": f"SUB-BUY-{ticker}-1",
+        "is_stop_loss": False, "stop_loss_counted": False,
+    }
+    return order
+
+
+def test_stop_loss_cancels_and_confirms_buy_order_first():
+    """손절 전 기존 매수 미체결을 실제로 취소하고 종료를 확인한 뒤 매도한다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    quotes({"KRW-Z": 900.0})
+    up.bot_managed_qty["KRW-Z"] = 100.0
+    order = _seed_live_buy_pending("KRW-Z", fake)
+    up.monitor_positions({"KRW-Z": {"qty": 100.0, "avg_price": 1000.0}})
+    assert ("cancel", order["uuid"]) in fake.account_calls, f"매수 미체결 취소를 호출하지 않음: {fake.account_calls}"
+    assert fake.orders[order["uuid"]]["state"] == "cancel", "취소가 실제로 적용되지 않음"
+    assert any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+        f"취소 확인 후 손절 매도가 나가지 않음: {fake.account_calls}"
+    assert up.daily_stop_losses == 1, f"손절 집계 {up.daily_stop_losses}"
+    assert not up.pending_orders, f"전량 체결 후 pending 잔존: {up.pending_orders}"
+
+
+def test_stop_loss_blocked_when_buy_cancel_not_confirmed():
+    """취소가 실패해 매수 주문이 살아 있으면 매도를 보류하고 매수 추적을 보존한다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    fake.cancel_behavior = "fail"
+    up.upbit = fake
+    quotes({"KRW-Z": 900.0})
+    up.bot_managed_qty["KRW-Z"] = 100.0
+    _seed_live_buy_pending("KRW-Z", fake)
+    up.monitor_positions({"KRW-Z": {"qty": 100.0, "avg_price": 1000.0}})
+    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+        "매수 미체결이 살아 있는데 손절 매도가 나감"
+    assert up.pending_orders["KRW-Z"]["side"] == "buy", "매수 pending 추적이 사라짐(덮어쓰기)"
+    assert up.pending_orders["KRW-Z"]["order_no"] == list(fake.orders.keys())[0]
+    assert up.daily_stop_losses == 0
+
+
+def test_sell_never_overwrites_live_buy_pending():
+    """안전망: 취소 확인을 건너뛰는 경로가 생기더라도 살아있는 매수 pending을 덮어쓰지 않는다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    quotes({"KRW-Z": 900.0})
+    up.bot_managed_qty["KRW-Z"] = 100.0
+    _seed_live_buy_pending("KRW-Z", fake)
+    orig = up.cancel_live_buy_before_sell
+    up.cancel_live_buy_before_sell = lambda ticker: True     # 이상 상황 강제
+    try:
+        out = up.execute_sell("KRW-Z", 100.0, reason="손절 -10%", avg_price=1000.0, ref_price=900.0)
+    finally:
+        up.cancel_live_buy_before_sell = orig
+    assert out.get("blocked") is True, f"덮어쓰기 차단이 동작하지 않음: {out}"
+    assert up.pending_orders["KRW-Z"]["side"] == "buy"
+    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls)
+
+
+def test_manual_partial_liquidation_syncs_managed_qty():
+    """거래소 잔고 < 봇 관리 수량(미체결 없음) → 봇 관리 수량을 실제 잔고로 동기화, 먼지면 정리"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"P": [30.0, 1000.0]}, price=1000.0)
+    up.upbit = fake
+    quotes({"KRW-P": 1000.0})
+    up.bot_managed_qty["KRW-P"] = 100.0
+    up.trailing_state["KRW-P"] = {"half_sold": False, "peak_pnl": 1.0, "entered_at": time.time()}
+    cleared = up.sync_manual_liquidations(up.get_all_positions())
+    assert cleared == 1, f"부분청산 동기화 건수 {cleared}"
+    assert up.bot_managed_qty["KRW-P"] == 30.0, f"봇ᅡ리 {up.bot_managed_qty['KRW-P']} (기대 30.0)"
+    assert any("[수동부분청산동기화]" in str(t) for t in up.daily_trades), up.daily_trades
+    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), "수동 부분청산에 매도 주문"
+
+    # 남은 잔량이 먼지 기준(5,500원) 미만이면 포지션 정리
+    up.bot_managed_qty["KRW-P"] = 10.0
+    fake.balances["P"] = [2.0, 1000.0]
+    up.last_order_ts.clear()
+    up.sync_manual_liquidations(up.get_all_positions())
+    assert "KRW-P" not in up.bot_managed_qty, "먼지 잔량인데 포지션이 남음"
+    assert "KRW-P" not in up.trailing_state
+
+
+def test_effective_stop_losses_sums_multiple_pending_orders():
+    """미집계 손절 주문이 2건 동시에 떠 있으면 둘 다 합산해 신규 매수를 막는다"""
+    reset()
+    up.daily_stop_losses = 0
+    for t in ("KRW-S1", "KRW-S2"):
+        up.pending_orders[t] = {
+            "side": "sell", "qty": 1.0, "remaining_qty": 1.0, "filled_qty": 0.0,
+            "ts": time.time(), "order_no": "", "status": up.ORDER_STATUS_SUBMITTING,
+            "is_stop_loss": True, "stop_loss_counted": False,
+        }
+    assert up.pending_stop_loss_reserve() == 2, up.pending_stop_loss_reserve()
+    assert up.get_effective_daily_stop_losses() == 2, up.get_effective_daily_stop_losses()
+    up.pending_orders["KRW-S2"]["stop_loss_counted"] = True       # 이미 집계된 1건은 세지 않는다
+    assert up.pending_stop_loss_reserve() == 1
+    up.pending_orders["KRW-S2"]["stop_loss_counted"] = False
+
+    fake = FakeUpbit(cash=1_000_000.0, price=1_000.0)
+    up.upbit = fake
+    quotes({"KRW-N": 1_000.0})
+    assert up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-N"]) == 0
+    assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls)
+
+
+def test_stop_loss_uses_identifier_when_order_query_fails():
+    """pyupbit 개별 조회가 비어도 identifier(서명 조회)로 종료를 확인해 손절이 막히지 않는다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    quotes({"KRW-Z": 900.0})
+    up.bot_managed_qty["KRW-Z"] = 100.0
+    order = _seed_live_buy_pending("KRW-Z", fake)
+    fake.fill_order(order["uuid"], 10.0)          # 실제로는 이미 체결 완료
+    orig_q = up.query_upbit_order
+    up.query_upbit_order = lambda *a, **k: None    # pyupbit 개별 조회 불가 상황
+    try:
+        up.monitor_positions({"KRW-Z": {"qty": 100.0, "avg_price": 1000.0}})
+    finally:
+        up.query_upbit_order = orig_q
+    assert any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
+        f"identifier 대사 후에도 손절이 막힘: {fake.account_calls}"
+    # 매수 체결분이 반영되고, 매도 pending이 그 자리를 이어받는다(추적 유지)
+    assert up.bot_managed_qty.get("KRW-Z") == 110.0, up.bot_managed_qty.get("KRW-Z")
+    assert up.pending_orders["KRW-Z"]["side"] == "sell"
+
+
 if __name__ == "__main__":
     tests = [
         ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
@@ -1364,6 +1597,16 @@ if __name__ == "__main__":
         ("⑪ 원화 trailing_stop_price 호가 내림·후퇴 방지", test_trailing_stop_price_is_krw_floored_and_never_retreats),
         ("⑪ 절반익절 극소액(12,000원) 하한", test_half_take_profit_skips_micro_position),
         ("⑪ 최소 진입금액(12,000원) 미달 스킵", test_skip_entry_below_half_exit_minimum),
+        ("⑫ 로그 디렉터리 Path·학습 로그 기록", test_log_dir_is_path_and_learning_log_written),
+        ("⑫ NaN/inf 시세 판단 스킵·실패 카운터", test_nan_or_inf_price_skips_judgement_and_counts_failure),
+        ("⑫ NaN 체결가·NaN 주문가 거부", test_nan_fill_and_nan_order_price_rejected),
+        ("⑫ 보유 0개 시세 실패 차단", test_quote_failures_block_buys_with_zero_holdings),
+        ("⑫ 손절 전 매수취소·종료확인 후 매도", test_stop_loss_cancels_and_confirms_buy_order_first),
+        ("⑫ 개별조회 불가 시 identifier로 종료 확인", test_stop_loss_uses_identifier_when_order_query_fails),
+        ("⑫ 매수취소 미확인 → 매도 보류·추적 보존", test_stop_loss_blocked_when_buy_cancel_not_confirmed),
+        ("⑫ 살아있는 매수 pending 덮어쓰기 금지", test_sell_never_overwrites_live_buy_pending),
+        ("⑫ 수동 부분청산 동기화", test_manual_partial_liquidation_syncs_managed_qty),
+        ("⑫ 미결 손절 복수 합산 차단", test_effective_stop_losses_sums_multiple_pending_orders),
         ("④ py_compile 통과", test_py_compile),
         ("④ 민감정보 하드코딩 0건", test_no_hardcoded_secrets),
         ("④ 필수 함수·중복집계 제거 확인", test_functions_exist),
