@@ -974,5 +974,189 @@ class NhReviewPatchTest(unittest.TestCase):
         self.assertNotIn("2.73%", src, "2.73% 혼재 문구 미정리")
 
 
+class NhQueue247Test(unittest.TestCase):
+    """셋톡 큐(#247·#248) 잔여 지적 2건.
+
+    ① 잔고 대사 체결량을 주문 남은 수량으로 상한 대조(초과분은 봇 보유·손익에 귀속 금지,
+       단 매도/손절 전 매수 대사가 무한 보류되지 않게 상한까지만 반영하고 진행·경고)
+    ② NH 잔고 대사 경로에서 손절 횟수(daily_stop_losses) 누락·중복 없이 1회 집계
+    """
+
+    def setUp(self):
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "LOCK_FILE": nh.LOCK_FILE,
+            "DRY_RUN": nh.DRY_RUN, "get_holdings": nh.get_holdings, "save_state": nh.save_state,
+            "fetch_unfilled_rows": nh.fetch_unfilled_rows, "query_order_fill": nh.query_order_fill,
+            "balance_based_fill": nh.balance_based_fill,
+            "record_learning_outcome": nh.record_learning_outcome,
+            "ORDER_FILL_WAIT_SEC": nh.ORDER_FILL_WAIT_SEC,
+            "ORDER_FILL_RETRIES": nh.ORDER_FILL_RETRIES,
+            "ORDER_FILL_RETRY_INTERVAL_SEC": nh.ORDER_FILL_RETRY_INTERVAL_SEC,
+        }
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_q247_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.LOCK_FILE = os.path.join(self.tmpdir, "locks", "nh_bot.lock")
+        nh.DRY_RUN = False                      # 계좌 접근 허용 경로(실호출은 전부 스텁)
+        nh.ORDER_FILL_WAIT_SEC = 0
+        nh.ORDER_FILL_RETRIES = 1
+        nh.ORDER_FILL_RETRY_INTERVAL_SEC = 0
+        nh.save_state = lambda *a, **k: None
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.last_order_ts.clear()
+        nh.daily_trades.clear()
+        nh.daily_stop_loss_codes.clear()
+        nh.daily_buys = 0
+        nh.daily_stop_losses = 0
+        nh.daily_realized_pnl_krw = 0.0
+        nh.record_learning_outcome = lambda *a, **k: None   # 학습 로그 파일 미기록
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+        # 다음 테스트 클래스로 상태가 새지 않게 전역 상태를 비운다(손절 종목·pending 잔존 방지)
+        nh.pending_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.last_order_ts.clear()
+        nh.daily_trades.clear()
+        nh.daily_stop_loss_codes.clear()
+        nh.daily_buys = 0
+        nh.daily_stop_losses = 0
+        nh.daily_realized_pnl_krw = 0.0
+
+    def _seed(self, side="buy", qty=5, is_stop_loss=False, before_qty=0, avg_price=0.0,
+              age_sec=0.0):
+        nh.pending_orders["005930"] = {
+            "side": side, "qty": qty, "remaining_qty": qty, "filled_qty": 0,
+            "ts": time.time() - age_sec, "order_no": "Q247", "price_ref": 10_000.0,
+            "avg_price": avg_price, "before_qty": before_qty,
+            "reason": "손절 -3.00%" if is_stop_loss else "테스트매수",
+            "status": nh.ORDER_STATUS_ACCEPTED, "intent_id": "SUB-Q247",
+            "is_stop_loss": is_stop_loss, "stop_loss_counted": False,
+        }
+        return nh.pending_orders["005930"]
+
+    @staticmethod
+    def _holdings(qty):
+        return lambda: {"005930": {"qty": qty, "avg_price": 10_000.0}}
+
+    # ---------------- ① 수량 상한 대조 ----------------
+    def test_balance_fill_over_remaining_capped_and_warns(self):
+        """잔고 변화 8주 > 주문 5주(수동 매수 3주 혼입) → 5주만 반영·경고·종료는 확정"""
+        import io
+        from contextlib import redirect_stdout
+
+        self._seed(qty=5, before_qty=0)
+        nh.get_holdings = self._holdings(8)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ok, applied = nh.reconcile_closed_order_with_balance("005930", nh.pending_orders["005930"])
+        log = buf.getvalue()
+        self.assertTrue(ok, "잔고 무변화가 아닌데 종료 확정을 막음(매도가 영원히 보류됨)")
+        self.assertEqual(applied, 5, f"초과분까지 이 주문 체결로 반영: {applied}")
+        self.assertEqual(nh.bot_managed_qty.get("005930"), 5, f"봇 보유 부풀림: {nh.bot_managed_qty}")
+        self.assertEqual(nh.pending_orders["005930"]["filled_qty"], 5)
+        self.assertIn("수량초과경고", log, f"초과 경고 로그 없음: {log!r}")
+        self.assertTrue(any("수량초과경고" in str(t) for t in nh.daily_trades), nh.daily_trades)
+
+    def test_balance_overflow_before_sell_proceeds_capped(self):
+        """매도/손절 전 매수 대사: 상한 초과라도 매수 취소가 종료 확인됐다면 상한 반영 후 매도 진행"""
+        import io
+        from contextlib import redirect_stdout
+
+        self._seed(qty=5, before_qty=0)
+        nh.fetch_unfilled_rows = lambda: []
+        nh.query_order_fill = lambda code, order_no, qty: None
+        nh.get_holdings = self._holdings(9)          # 주문 5주보다 4주 더 늘어 있음
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ok = nh.reconcile_buy_before_sell("005930")
+        log = buf.getvalue()
+        self.assertTrue(ok, "상한 초과에서 매도가 영원히 보류됨(손절 불가)")
+        self.assertEqual(nh.bot_managed_qty.get("005930"), 5, f"초과분까지 반영: {nh.bot_managed_qty}")
+        self.assertNotIn("005930", nh.pending_orders, "종료 확인됐는데 매수 추적이 남음")
+        self.assertIn("수량초과경고", log, f"초과 경고 로그 없음: {log!r}")
+
+    def test_balance_fill_within_remaining_not_capped(self):
+        """잔고 변화가 주문 남은 수량 이내(4주 ≤ 5주)면 기존처럼 그대로 반영·경고 없음"""
+        import io
+        from contextlib import redirect_stdout
+
+        self._seed(qty=5, before_qty=0)
+        nh.get_holdings = self._holdings(4)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ok, applied = nh.reconcile_closed_order_with_balance("005930", nh.pending_orders["005930"])
+        self.assertTrue(ok)
+        self.assertEqual(applied, 4)
+        self.assertEqual(nh.bot_managed_qty.get("005930"), 4)
+        self.assertNotIn("수량초과경고", buf.getvalue(), "정상 체결인데 초과 경고")
+
+    def test_confirm_pending_balance_overflow_capped(self):
+        """confirm_pending_order의 잔고 대조(잔고대조 소스) 경로도 수량 상한을 지킨다"""
+        import io
+        from contextlib import redirect_stdout
+
+        self._seed(qty=5, before_qty=0)
+        nh.query_order_fill = lambda code, order_no, qty: None
+        nh.get_holdings = self._holdings(12)           # 잔고로는 12주 체결로 보이지만 주문은 5주
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            out = nh.confirm_pending_order("005930")
+        self.assertEqual(nh.bot_managed_qty.get("005930"), 5, f"봇 보유 부풀림: {nh.bot_managed_qty}")
+        self.assertEqual(out.get("filled_qty"), 5, f"반영 수량 {out}")
+        self.assertIn("수량초과경고", buf.getvalue())
+
+    # ---------------- ② 손절 집계 누락 방지 ----------------
+    def test_balance_reconcile_counts_stop_loss_once(self):
+        """손절 매도가 잔고 대사로 확정돼도 오늘 손절 1회 집계(중복 없음)"""
+        import io
+        from contextlib import redirect_stdout
+
+        info = self._seed(side="sell", qty=5, is_stop_loss=True, before_qty=5, avg_price=10_000.0)
+        nh.get_holdings = self._holdings(0)            # 5주 → 0주 (손절 매도 5주 전량 체결)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ok, applied = nh.reconcile_closed_order_with_balance("005930", info)
+        self.assertTrue(ok)
+        self.assertEqual(applied, 5)
+        self.assertEqual(nh.daily_stop_losses, 1, f"잔고 대사 손절 집계 누락: {nh.daily_stop_losses}")
+        self.assertTrue(info["stop_loss_counted"])
+        self.assertIn("005930", nh.daily_stop_loss_codes)
+        self.assertIn("손절카운트", buf.getvalue())
+        # 같은 주문이 다른 경로에서 다시 확정돼도 중복 집계되지 않는다
+        nh.count_stop_loss_once("005930", info, 5)
+        self.assertEqual(nh.daily_stop_losses, 1, "손절 중복 집계")
+
+    def test_confirm_pending_balance_path_counts_stop_loss(self):
+        """확인 경로 전체: 주문체결·단순 잔고대조가 빈 뒤 잔고 대사(reconcile)로 손절이 확정돼도 1회 집계"""
+        import io
+        from contextlib import redirect_stdout
+
+        self._seed(side="sell", qty=5, is_stop_loss=True, before_qty=5, avg_price=10_000.0,
+                   age_sec=nh.PENDING_STALE_SEC * 3)
+        nh.fetch_unfilled_rows = lambda: []
+        nh.query_order_fill = lambda code, order_no, qty: None
+        nh.balance_based_fill = lambda *a, **k: None      # 이 단계 잔고 대조 실패 → reconcile 경로로
+        nh.get_holdings = self._holdings(0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            nh.confirm_pending_order("005930")
+        self.assertEqual(nh.daily_stop_losses, 1,
+                         f"잔고 대사로 손절이 확정됐는데 집계 누락: {nh.daily_stop_losses}")
+        self.assertNotIn("005930", nh.pending_orders, "종료 확정 후에도 pending 잔존")
+        self.assertIn("손절카운트", buf.getvalue())
+
+    def test_buy_balance_reconcile_does_not_count_stop_loss(self):
+        """매수(일반) 잔고 대사는 손절로 집계되지 않는다(오집계 방지)"""
+        self._seed(qty=5, before_qty=0)
+        nh.get_holdings = self._holdings(5)
+        nh.reconcile_closed_order_with_balance("005930", nh.pending_orders["005930"])
+        self.assertEqual(nh.daily_stop_losses, 0, "매수 체결을 손절로 집계함")
+
+
 if __name__ == "__main__":
     unittest.main()

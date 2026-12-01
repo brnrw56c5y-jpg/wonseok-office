@@ -86,7 +86,7 @@ MAX_BUDGET_PER_STOCK = 350_000   # 종목당 매수 금액 (원) - 수익성·�
 NH_SEED_KRW = int(os.getenv("NH_SEED_KRW", "1200000") or 1_200_000)   # 실계좌 운용 시드(원)
 RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.8") or 0.8)  # 거래당 허용 손실(% of 시드)
 MIN_SHARES_PER_TRADE = 2          # 산출 예산으로 2주 미만이면 절반 익절이 불가해 스킵
-MAX_HOLDINGS = 3                 # 동시 최대 보유 종목 수 (이관 종목 포함)
+MAX_HOLDINGS = 5                 # 동시 최대 보유 종목 수 (이관 종목 포함)
 MAX_DAILY_BUYS = 10              # 하루 최대 신규 매수 횟수 (익절 후 회전 포함, 손절2회/-5만원 시 중단)
 MAX_DAILY_STOP_LOSSES = 2        # 하루 손절 2회 발생 시 당일 신규 매수 자동 중단
 # 일일 손실 한도 검토(2026-12-01 지시서 3-3): -50,000원은 종목당 35만원·손절 -2.5%(약 8,750원) 기준
@@ -721,6 +721,72 @@ def query_order_fill(code: str, order_no: str, ordered_qty: int):
     return None
 
 
+# 잔고 대사 체결량을 주문 남은 수량과 비교할 때 허용하는 오차(주식은 정수 단위)
+BALANCE_FILL_OVERFLOW_TOL = 1e-6
+
+
+def order_remaining_for_fill_cap(info: dict):
+    """잔고 대사로 이 주문에 귀속할 수 있는 '남은 수량' 상한. 알 수 없으면 None(상한 없음).
+
+    qty(주문수량) - filled_qty(이미 반영한 체결량)를 기본으로 하고, remaining_qty가 더 작으면 그 값을 쓴다.
+    """
+    if not isinstance(info, dict):
+        return None
+    try:
+        qty = float(info.get("qty", 0) or 0)
+    except Exception:
+        return None
+    if not is_finite_number(qty) or qty <= 0:
+        return None
+    try:
+        already = float(info.get("filled_qty", 0) or 0)
+    except Exception:
+        already = 0.0
+    if not is_finite_number(already):
+        already = 0.0
+    remain_by_qty = max(0.0, qty - already)
+    rem_raw = info.get("remaining_qty")
+    try:
+        remain_by_rem = float(rem_raw) if rem_raw is not None else remain_by_qty
+    except Exception:
+        remain_by_rem = remain_by_qty
+    if not is_finite_number(remain_by_rem) or remain_by_rem < 0:
+        remain_by_rem = remain_by_qty
+    return min(remain_by_qty, remain_by_rem)
+
+
+def cap_balance_fill(code: str, info: dict, side: str, filled_qty, tag: str = "잔고대사") -> tuple:
+    """잔고 변화로 추정한 체결량이 주문 남은 수량을 유의미하게 넘으면 상한까지만 인정한다.
+
+    같은 종목 수동 매매·다른 주문 체결이 겹치면 잔고 변화가 내 주문 수량보다 클 수 있다.
+    그 초과분까지 봇 관리 수량·실현손익에 귀속하면 보유가 부풀고 손절·한도 판정이 어긋난다(큐 #247).
+    상한을 걸어도 '종료 확정' 자체는 막지 않는다 — 계좌 미체결 목록에서 사라진 주문은 이미 끝났으므로,
+    남은 수량까지만 반영하고 경고를 남긴 뒤 대사를 끝내야 손절 매도가 영원히 보류되지 않는다.
+
+    반환: (인정 수량, 초과분)
+    """
+    try:
+        qty = float(filled_qty)
+    except Exception:
+        return 0.0, 0.0
+    if not is_finite_number(qty):
+        return 0.0, 0.0
+    if qty <= 0:
+        return qty, 0.0
+    cap = order_remaining_for_fill_cap(info)
+    if cap is None:
+        return qty, 0.0
+    excess = qty - cap
+    if excess <= BALANCE_FILL_OVERFLOW_TOL:
+        return qty, 0.0
+    print(f"[잔고대사-수량초과경고] {code} {side} {tag} 체결 추정 {qty:.0f}주 > 주문 남은 수량 {cap:.0f}주 "
+          f"(초과 {excess:.0f}주) → 수동 매매·다른 주문 혼입 가능. 초과분은 이 주문에 귀속하지 않고 "
+          f"최대 {cap:.0f}주만 반영")
+    daily_trades.append(f"{now_kst().strftime('%H:%M:%S')} [수량초과경고] {code} {side.upper()} "
+                        f"잔고 대사 {qty:.0f}주 > 주문 {cap:.0f}주 → {cap:.0f}주만 반영(수동 대사 확인)")
+    return cap, excess
+
+
 def balance_based_fill(code: str, side: str, before_qty):
     """주문체결조회가 안 될 때 잔고 변화로 체결수량 대조"""
     try:
@@ -798,13 +864,44 @@ def reconcile_closed_order_with_balance(code: str, info: dict) -> tuple:
                   f"→ 종료 확정 금지(fail-closed: pending 유지·매도 보류·수동 대사 필요)")
             return False, 0
         return True, 0
+    # 주문 남은 수량 상한(큐 #247): 잔고 변화가 주문 수량을 넘는 초과분은 이 주문 체결로 귀속하지 않는다.
+    # 상한을 걸어도 종료는 확정한다 — 계좌 미체결 목록에서 사라진 주문은 이미 끝났으므로,
+    # 여기서 False를 돌려주면 매도 전 매수 대사가 영원히 보류돼 손절 매도까지 막힌다.
+    new_fill, _excess = cap_balance_fill(code, info, side, new_fill)
+    new_fill = int(new_fill)
     fill_px = float(info.get("price_ref", 0) or 0)
     applied = record_fill(code, side, new_fill, fill_px,
-                          avg_price=float(info.get("avg_price", 0) or 0), source="잔고대사")
+                          avg_price=float(info.get("avg_price", 0) or 0), source="잔고대사") if new_fill > 0 else 0
     if applied > 0:
         info["filled_qty"] = already + applied
+        # 손절 매도가 잔고 대사로 확정돼도 오늘 손절 횟수 집계가 누락되지 않게 1회 반영(큐 #247)
+        count_stop_loss_once(code, info, applied)
         print(f"[잔고대사] {code} {side} 주문체결 조회 불가 → 잔고 변화로 체결 {applied}주 확인·반영")
     return True, applied
+
+
+def count_stop_loss_once(code: str, info: dict, applied_qty=0) -> bool:
+    """손절 매도 주문의 '첫 확인 체결'에서만 daily_stop_losses를 1회 집계한다.
+
+    즉시 체결(place_order→confirm)·지연 체결(confirm_pending_order)·잔고 대사
+    (reconcile_closed_order_with_balance) 어느 경로로 확정돼도 stop_loss_counted 플래그로
+    중복 집계를 막는다(재시작 후에도 상태 파일에서 복원).
+    """
+    global daily_stop_losses
+    if not isinstance(info, dict) or info.get("side") != "sell" or not info.get("is_stop_loss"):
+        return False
+    if info.get("stop_loss_counted"):
+        print(f"[손절카운트-중복방지] {code} 이미 집계된 손절 주문 → 오늘 손절 {daily_stop_losses}회 유지")
+        return False
+    info["stop_loss_counted"] = True
+    daily_stop_losses += 1
+    daily_stop_loss_codes.add(code)
+    record_learning_outcome(code, -1, str(info.get("reason", "손절")))
+    print(f"[손절카운트] {code} 손절 체결 {int(applied_qty)}주 확인 → 오늘 손절 {daily_stop_losses}회 "
+          f"(당일 한도 {MAX_DAILY_STOP_LOSSES}회)")
+    if daily_stop_losses >= MAX_DAILY_STOP_LOSSES:
+        print(f"[서킷브레이커] 오늘 손절 {daily_stop_losses}회 도달 → 당일 신규 매수 중단")
+    return True
 
 
 def record_learning_outcome(code: str, outcome: int, reason: str = "") -> None:
@@ -1091,18 +1188,16 @@ def confirm_pending_order(code: str, before_qty=None, out: dict = None) -> dict:
     already = int(float(info.get("filled_qty", 0) or 0))
     cumulative = int(q.get("filled_qty", 0) or 0)
     filled_now = max(0, cumulative - already)
+    # 잔고 변화로 추정한 체결량은 수동 매매·다른 주문 혼입으로 주문 수량을 넘을 수 있다 → 상한(큐 #247)
+    if "잔고" in str(q.get("source", "")):
+        filled_now = int(cap_balance_fill(code, info, info.get("side", "buy"), filled_now, tag="잔고대조")[0])
     fill_price = float(q.get("fill_price") or 0) or float(info.get("price_ref", 0) or 0)
     applied = record_fill(
         code, info.get("side", "buy"), filled_now, fill_price,
         avg_price=float(info.get("avg_price", 0) or 0), source=str(q.get("source", "")),
     )
-    if applied > 0 and info.get("side") == "sell" and info.get("is_stop_loss") and not info.get("stop_loss_counted"):
-        global daily_stop_losses
-        daily_stop_losses += 1
-        daily_stop_loss_codes.add(code)
-        info["stop_loss_counted"] = True
-        record_learning_outcome(code, -1, str(info.get("reason", "손절")))
-        print(f"[손절카운트] {code} 손절 체결 확인 → 오늘 손절 {daily_stop_losses}회")
+    if applied > 0:
+        count_stop_loss_once(code, info, applied)
     # 지시서 3-2: 손절 체결 품질(요청→체결 소요시간·기준가 대비 슬리피지) 기록
     if applied > 0 and info.get("is_stop_loss"):
         record_stop_loss_fill_quality(code, info, applied, fill_price)

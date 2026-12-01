@@ -1266,8 +1266,8 @@ def test_skip_entry_below_half_exit_minimum():
     up.is_uptrend_pullback_ready = lambda df, rsi: (True, -1.5)
     up.get_adaptive_scale = lambda: (1.0, "정상100%")
     try:
-        # 변동성 배수 0.1 → 예산 10,000원 < 12,000원 → 스킵
-        up.analyze_1h_regime = lambda ticker: (True, 0.1)
+        # 변동성 배수 0.05 → 예산 10,000원 < 12,000원 → 스킵
+        up.analyze_1h_regime = lambda ticker: (True, 0.05)
         assert up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-EB"]) == 0, \
             "12,000원 미만 예산인데 진입함"
         assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), \
@@ -1761,6 +1761,108 @@ def test_scan_stops_when_quote_failure_limit_reached():
     assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls)
 
 
+def test_balance_fill_over_remaining_capped_and_warns():
+    """큐 #247: 잔고 변화가 주문 수량을 넘으면 남은 수량까지만 반영하고 경고(초과분 봇 귀속 금지)"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake, qty=10.0)
+    up.pending_orders["KRW-Z"]["before_qty"] = 100.0
+    fake.balances["Z"] = [112.0, 1000.0]        # 잔고로는 12개 체결(수동 매수 2개 혼입)
+    fake.orders.pop(order["uuid"], None)
+    fake.order_by_identifier.clear()
+    captured = {}
+    log = capture_stdout(lambda: captured.__setitem__(
+        "res", up.reconcile_closed_order_with_balance("KRW-Z", up.pending_orders["KRW-Z"])))
+    ok, applied = captured["res"]
+    assert ok is True, "상한 초과에서 종료 확정을 막음(매도가 영원히 보류됨)"
+    assert abs(applied - 10.0) < 1e-9, f"초과분까지 이 주문 체결로 반영: {applied}"
+    assert abs(up.bot_managed_qty.get("KRW-Z", 0.0) - 10.0) < 1e-9, f"봇 보유 부풀림: {up.bot_managed_qty}"
+    assert abs(float(up.pending_orders.get("KRW-Z", {}).get("filled_qty", 10.0)) - 10.0) < 1e-9
+    assert "수량초과경고" in log, f"초과 경고 로그 없음: {log!r}"
+    assert any("수량초과경고" in str(t) for t in up.daily_trades), up.daily_trades
+
+
+def test_balance_overflow_before_sell_proceeds_capped():
+    """큐 #247: 손절 전 매수 취소 대사는 상한 초과라도 종료 확인됐으면 상한 반영 후 매도 진행"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake, qty=10.0)
+    up.pending_orders["KRW-Z"]["before_qty"] = 100.0
+    fake.balances["Z"] = [115.0, 1000.0]        # 주문 10개보다 5개 더 늘어 있음
+    fake.orders.pop(order["uuid"], None)
+    fake.order_by_identifier.clear()
+    captured = {}
+    log = capture_stdout(lambda: captured.__setitem__("ok", up.cancel_live_buy_before_sell("KRW-Z")))
+    assert captured["ok"] is True, "상한 초과에서 매도가 영원히 보류됨(손절 불가)"
+    assert abs(up.bot_managed_qty.get("KRW-Z", 0.0) - 10.0) < 1e-9, f"초과분까지 반영: {up.bot_managed_qty}"
+    assert "KRW-Z" not in up.pending_orders, "종료 확인됐는데 매수 추적이 남음"
+    assert "수량초과경고" in log, f"초과 경고 로그 없음: {log!r}"
+
+
+def test_balance_fill_within_remaining_not_capped():
+    """큐 #247 회귀: 잔고 변화가 주문 남은 수량 이내면 그대로 반영하고 경고하지 않는다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake, qty=10.0)
+    up.pending_orders["KRW-Z"]["before_qty"] = 100.0
+    fake.balances["Z"] = [108.0, 1000.0]        # 10개 중 8개 체결
+    fake.orders.pop(order["uuid"], None)
+    fake.order_by_identifier.clear()
+    captured = {}
+    log = capture_stdout(lambda: captured.__setitem__(
+        "res", up.reconcile_closed_order_with_balance("KRW-Z", up.pending_orders["KRW-Z"])))
+    ok, applied = captured["res"]
+    assert ok is True
+    assert abs(applied - 8.0) < 1e-9, f"체결량 {applied}"
+    assert abs(up.bot_managed_qty.get("KRW-Z", 0.0) - 8.0) < 1e-9
+    assert "수량초과경고" not in log, f"정상 체결인데 초과 경고: {log!r}"
+
+
+def test_confirm_pending_balance_overflow_capped():
+    """큐 #247: confirm_pending_order의 잔고 대조 경로도 수량 상한을 지킨다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [100.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    order = _seed_live_buy_pending("KRW-Z", fake, qty=10.0)
+    up.pending_orders["KRW-Z"]["before_qty"] = 100.0
+    fake.balances["Z"] = [125.0, 1000.0]        # 잔고로는 25개 체결로 보이지만 주문은 10개
+    fake.orders.pop(order["uuid"], None)
+    fake.order_by_identifier.clear()
+    captured = {}
+    log = capture_stdout(lambda: captured.__setitem__("out", up.confirm_pending_order("KRW-Z")))
+    assert abs(up.bot_managed_qty.get("KRW-Z", 0.0) - 10.0) < 1e-9, f"봇 보유 부풀림: {up.bot_managed_qty}"
+    assert abs(float(captured["out"].get("filled_qty", 0.0)) - 10.0) < 1e-9, f"반영 수량 {captured['out']}"
+    assert "수량초과경고" in log, f"초과 경고 로그 없음: {log!r}"
+
+
+def test_balance_reconcile_counts_stop_loss_once():
+    """큐 #247 회귀: 잔고 대사로 확정된 손절도 daily_stop_losses에 정확히 1회 집계"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"Z": [20.0, 1000.0]}, price=900.0)
+    up.upbit = fake
+    up.pending_orders["KRW-Z"] = {
+        "side": "sell", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+        "ts": time.time(), "order_no": "sl-247", "price_ref": 900.0, "avg_price": 1000.0,
+        "before_qty": 20.0, "reason": "손절 -3.00%", "status": up.ORDER_STATUS_ACCEPTED,
+        "intent_id": "SUB-SL-247", "is_stop_loss": True, "stop_loss_counted": False,
+    }
+    fake.balances["Z"] = [10.0, 1000.0]          # 20 → 10 : 손절 매도 10개 전량 체결
+    captured = {}
+    capture_stdout(lambda: captured.__setitem__(
+        "res", up.reconcile_closed_order_with_balance("KRW-Z", up.pending_orders["KRW-Z"])))
+    ok, applied = captured["res"]
+    assert ok is True
+    assert abs(applied - 10.0) < 1e-9, f"반영 수량 {applied}"
+    assert up.daily_stop_losses == 1, f"잔고 대사 손절 집계 {up.daily_stop_losses}"
+    assert up.pending_orders["KRW-Z"]["stop_loss_counted"] is True
+    # 같은 주문이 다시 확정돼도 중복 집계하지 않는다
+    capture_stdout(lambda: up.count_stop_loss_once(up.pending_orders["KRW-Z"], "KRW-Z", 10.0))
+    assert up.daily_stop_losses == 1, f"손절 중복 집계 {up.daily_stop_losses}"
+
+
 if __name__ == "__main__":
     tests = [
         ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
@@ -1836,6 +1938,11 @@ if __name__ == "__main__":
         ("④ py_compile 통과", test_py_compile),
         ("④ 민감정보 하드코딩 0건", test_no_hardcoded_secrets),
         ("④ 필수 함수·중복집계 제거 확인", test_functions_exist),
+        ("⑬ 잔고 대사 수량 상한(초과분 미귀속·경고)", test_balance_fill_over_remaining_capped_and_warns),
+        ("⑬ 상한 초과라도 손절 전 매수 대사는 매도 진행", test_balance_overflow_before_sell_proceeds_capped),
+        ("⑬ 수량 이내 체결은 상한 없이 반영", test_balance_fill_within_remaining_not_capped),
+        ("⑬ confirm 잔고 대조 경로도 수량 상한", test_confirm_pending_balance_overflow_capped),
+        ("⑬ 잔고 대사 손절 집계 1회(중복 없음)", test_balance_reconcile_counts_stop_loss_once),
     ]
     for name, fn in tests:
         check(name, fn)
