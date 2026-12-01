@@ -107,6 +107,18 @@
  47) 잔고 응답에 dict가 아닌 행이 섞이면 완전 스냅샷으로 보지 않는다(BALANCE_SNAPSHOT_OK=False·누락 연속 초기화).
  48) 3번째 진입 50% 할인은 보유+미체결 매수(count_open_positions) 기준으로 판정하고, 동시위험 초과는
      이 후보만 건너뛰게 continue 처리한다(다른 후보 기회 보존).
+- 수익성+안정성 최종 통합 패치(2026-12-01 사용자 확정: 45분 회전·20위 정예화·VWAP·매도벽/호가깊이·야간반비중):
+ 49) 2단계 시간 감쇠 기회비용 회전(Freqtrade minimal_roi 방식): 30분(1,800초) 경과·1차 익절 전·현재 >= +1.5%면
+     `🔄 [기회비용회전-30m]`, 45분(2,700초) 경과·1차 익절 전·현재 >= +0.5%면 `🔄 [기회비용회전-45m]`으로 전량 익절 회전해
+     다음 주도 코인 슬롯을 비운다(60분 시간청산은 손실/미약 방어 담당).
+ 50) 거래대금 상위 20위 정예화: TOP_N_VOLUME 25 → 20(호가가 두껍고 수급이 몰리는 대장 코인만 감시).
+ 51) 트랙 A VWAP 위 진입: 최근 24시간 15분봉 확정봉(96봉) VWAP = sum(typical×volume)/sum(volume)을
+     구해 현재가 >= VWAP일 때만 트랙 A 진입을 허용한다(계산 불가 시 안전 패스 + [VWAP스킵] 로그).
+ 52) 거대 매도벽 회피: 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × 3.0 이면 [매도벽회피]로 신규 진입 스킵.
+ 53) 호가 깊이 3배 슬리피지 방어: 매도 1~3호가 원화 잔량 합 >= 주문 예정 금액 × 3.0 일 때만 진입([호가깊이부족]).
+ 54) 익절 30분 뒤 재눌림 허용: 1차/최종/트레일링 익절로 마감한 코인은 profit_exit_ts에 시각을 남기고
+     30분(PROFIT_REENTRY_COOLDOWN_SEC) 뒤부터 트랙 A 눌림 조건이 다시 뜨면 재진입을 허용한다(손절 24시간 금지는 유지).
+ 55) KST 02:00~07:00 야간 반비중: 신규 진입 금액에 50% 방어 배수를 곱하고, 최소 진입금액 미달이면 스킵.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -166,7 +178,7 @@ RSI_PULLBACK_MAX = 65.0     # 눌림 진입 시 15분봉 RSI 상한 (과열 구�
 PULLBACK_MIN_PCT = -3.5     # 15분봉 최근 2시간 고점 대비 최소 눌림 (%)
 PULLBACK_MAX_PCT = -0.5     # 15분봉 최근 2시간 고점 대비 최대 눌림 (%)
 RSI_BUY_THRESHOLD = 42.0    # (레거시 참조용 유지)
-TOP_N_VOLUME = 25           # 거래대금 상위 25개 감시 (유의종목·50억 미만 잡코인 제외)
+TOP_N_VOLUME = 20           # 2026-12-01 정예화: 거래대금 상위 20개만 감시(25 → 20, 호가 두껍고 수급 몰리는 대장 코인 집중)
 MIN_24H_TRADING_VALUE_KRW = 5_000_000_000  # 24시간 최소 거래대금 50억원 이상
 STABLECOINS = {"KRW-USDT", "KRW-USDC"}  # 단타 제외 스테이블코인
 CHECK_INTERVAL_SEC = 30
@@ -189,6 +201,21 @@ TIME_EXIT_SEC = 3600        # 진입 후 60분 경과 시 부진 포지션 시�
 TIME_EXIT_MIN_PEAK_PCT = 1.0# 시간청산 예외 고점 기준 (+1.0% 이상 찍었으면 유지)
 TIME_EXIT_PNL_PCT = 0.5     # 시간청산 기본 조건의 '현재 수익률' 기준 (+0.5% 미만 & 고점 +1.0% 미만 → 청산)
 TIME_EXIT_MOMENTUM_LOSS_EXIT = False  # 고점 +1.0% 이상 후 동력소실도 청산할지(기본 False: 관찰 로그만, 기존 예외 원칙 보존)
+# 기회비용 회전(2026-12-01 프로 기법, 사용자 확정 #24511): Freqtrade minimal_roi식 '2단계 시간 감쇠' 청산.
+#  30분 넘게 1차 익절에 못 닿았는데 +1.5% 이상이면 30분 단계에서, 45분 넘었는데 +0.5% 이상이면 45분 단계에서
+#  전량 익절 회전해 슬롯을 비운다. 60분 시간청산(고점 < +1.0% & 현재 < +0.5% = 손실/미약 방어)과 역할이 다르다.
+ROTATION_STAGE1_SEC = 1800           # 1단계: 30분 경과
+ROTATION_STAGE1_MIN_PNL_PCT = 1.5    # 1단계 최소 수익률(이상이면 회전)
+TIME_ROTATION_SEC = 2700             # 2단계: 45분 경과
+ROTATION_MIN_PNL_PCT = 0.5           # 2단계 최소 수익률(이상이면 회전)
+# 호가 방어(2026-12-01)
+SELL_WALL_RATIO = 3.0                # 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × 3.0 → 거대 매도벽 회피(신규 진입 스킵)
+DEPTH_COVER_MULT = 3.0               # 매도 1~3호가 원화 잔량 합 >= 주문 예정 금액 × 3.0 (슬리피지 3배 방어)
+PROFIT_REENTRY_COOLDOWN_SEC = 1800   # 익절로 마감한 주도 코인 재눌림 공략 허용까지 30분 대기
+NIGHT_DEFENSE_WINDOW = (2, 7)        # KST 02:00~07:00 저유동성 야간
+NIGHT_DEFENSE_MULT = 0.5             # 야간 신규 진입 금액 50% 반비중
+VWAP_MIN_BARS = 8                    # 당일 VWAP 계산에 필요한 최소 확정 15분봉 수
+OHLCV_15M_COUNT = 96                 # 15분봉 96개 = 24시간 → VWAP을 '최근 24시간' 기준으로 계산(기존 60봉=15시간)
 MAX_DATA_DELAY_SEC = 5.0    # 시세 응답 지연 5초 초과 시 신규 주문 중단
 US_OPEN_BTC_PANIC_1H_PCT = -1.0          # 미장 개장 전후(23:00~00:30) BTC 1시간봉 방어 기준 (%)
 
@@ -257,6 +284,7 @@ bot_managed_qty = {}     # {ticker: float} 봇이 실제 체결로 보유한 수
 pending_orders = {}      # {ticker: {"side","qty","remaining_qty","filled_qty","ts","order_no","price_ref","avg_price","before_qty","reason"}}
 last_order_ts = {}       # {ticker: float} 중복 주문 쿨다운용
 stop_loss_cooldown = {}  # {ticker: float} 손절 코인 재매수 금지용
+profit_exit_ts = {}      # {ticker: float} 익절(1차/최종/트레일링) 마감 시각 — 30분 뒤 재눌림 공략 허용
 # 지시서 2-1: 손절 코인은 24시간 재진입 금지(원상 복구). 짧은 쿨다운으로 같은 코인을
 # 반복 손절하는 자금 사고를 막는다.
 STOP_LOSS_COOLDOWN_SEC = 86400
@@ -381,6 +409,7 @@ def save_state(last_day_str: str):
         "parked_buy_orders": parked_buy_orders,
         "last_order_ts": last_order_ts,
         "stop_loss_cooldown": stop_loss_cooldown,
+        "profit_exit_ts": profit_exit_ts,
         "recent_outcomes": recent_outcomes[-10:],
         "recent_outcomes_a": recent_outcomes_a[-10:],
         "recent_outcomes_b": recent_outcomes_b[-10:],
@@ -3281,6 +3310,7 @@ def monitor_positions(managed_positions: dict):
         if pnl >= FINAL_TAKE_PROFIT_PCT:
             print(f"🚀 {ticker} 최종 목표({FINAL_TAKE_PROFIT_PCT}%) 도달 -> 전량 매도")
             _sell(qty, f"목표익절 {pnl:+.2f}%")
+            note_profit_exit(ticker)   # 최종 익절 → 30분 뒤 재눌림 공략 허용
             continue
 
         if not st["half_sold"] and pnl >= _tp1_pct_of(st):
@@ -3296,6 +3326,7 @@ def monitor_positions(managed_positions: dict):
                 if res["filled_qty"] > 0:
                     st["half_sold"] = True
                     lock_breakeven_floor(st)
+                    note_profit_exit(ticker)   # 1차 익절도 '익절 마감' → 30분 뒤 재진입 허용
             else:
                 print(f"🎯 {ticker} 1차 익절 기준 {tp1_pct:.2f}% 도달 (총 {total_value:,.0f}원·잔여 {remain_value:,.0f}원 → "
                       f"최소 주문금액(총 {MIN_HALF_TP_TOTAL_KRW:,}원/잔여 {MIN_HALF_TP_REMAINDER_KRW:,}원) 보호로 "
@@ -3305,6 +3336,12 @@ def monitor_positions(managed_positions: dict):
             continue
 
         elapsed = time.time() - float(st["entered_at"])
+        # 2단계 시간 감쇠 회전(프로 기법): 30분 +1.5% / 45분 +0.5% 이상이면 전량 익절 회전
+        rot = evaluate_time_rotation(st, pnl, elapsed)
+        if rot["action"] == "exit":
+            print(f"{ticker} {rot['log']}")
+            _sell(qty, rot["reason"])
+            continue
         te = evaluate_time_exit(st, pnl, elapsed)
         if not st["half_sold"] and te["log"] and not st.get("time_exit_logged"):
             print(f"{ticker} {te['log']}")
@@ -3320,6 +3357,7 @@ def monitor_positions(managed_positions: dict):
             print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, "
                   f"기준 {stop_price:,.2f}원 · {trail_floor:+.2f}% · 현재 {cur:,.2f}원) -> 잔여 전량 매도")
             _sell(qty, f"트레일링 {pnl:+.2f}%")
+            note_profit_exit(ticker)   # 트레일링 익절 → 30분 뒤 재눌림 공략 허용
 
 
 def is_us_open_volatility_window(now_kst: datetime | None = None) -> bool:
@@ -3496,8 +3534,14 @@ def is_uptrend_pullback_ready(df_15m, rsi_now: float) -> tuple[bool, float]:
     return True, pullback_pct
 
 
-def get_orderbook_spread_pct(ticker: str) -> float | None:
-    """최우선 매도/매수 호가 스프레드(%) 반환. 조회 실패 시 None (fail-closed)."""
+def get_orderbook_metrics(ticker: str) -> dict | None:
+    """호가창 지표를 한 번의 조회로 모은다(스프레드·1~5호가 잔량·1~3호가 매도 원화잔량).
+
+    - spread_pct: 최우선 매도/매수 스프레드(%)
+    - ask_qty_5 / bid_qty_5: 매도·매수 1~5호가 잔량 합(코인 수량) → 거대 매도벽(불균형) 판단
+    - ask_krw_3: 매도 1~3호가 원화 잔량 합 → 주문 금액 대비 호가 깊이(3배 슬리피지 방어) 판단
+    조회 실패·비정상 응답은 None(fail-closed: 호가를 모르면 신규 진입하지 않는다).
+    """
     try:
         ob = pyupbit.get_orderbook(ticker)
         if isinstance(ob, list) and ob:
@@ -3511,9 +3555,153 @@ def get_orderbook_spread_pct(ticker: str) -> float | None:
         bid = float(units[0].get("bid_price", 0) or 0)
         if ask <= 0 or bid <= 0:
             return None
-        return ((ask - bid) / bid) * 100.0
+        ask_qty_5 = 0.0
+        bid_qty_5 = 0.0
+        ask_krw_3 = 0.0
+        for i, u in enumerate(units[:5]):
+            if not isinstance(u, dict):
+                return None
+            ap = float(u.get("ask_price", 0) or 0)
+            asz = float(u.get("ask_size", 0) or 0)
+            bsz = float(u.get("bid_size", 0) or 0)
+            if not (is_finite_number(ap) and is_finite_number(asz) and is_finite_number(bsz)):
+                return None
+            if ap <= 0 or asz < 0 or bsz < 0:
+                return None
+            ask_qty_5 += asz
+            bid_qty_5 += bsz
+            if i < 3:
+                ask_krw_3 += ap * asz
+        return {
+            "spread_pct": ((ask - bid) / bid) * 100.0,
+            "ask_qty_5": ask_qty_5,
+            "bid_qty_5": bid_qty_5,
+            "ask_krw_3": ask_krw_3,
+        }
     except Exception:
         return None
+
+
+def get_orderbook_spread_pct(ticker: str) -> float | None:
+    """최우선 매도/매수 호가 스프레드(%) 반환. 조회 실패 시 None (fail-closed)."""
+    m = get_orderbook_metrics(ticker)
+    return None if m is None else m["spread_pct"]
+
+
+def is_sell_wall(metrics: dict | None, ratio: float = SELL_WALL_RATIO) -> bool:
+    """매도 1~5호가 잔량이 매수 1~5호가 잔량의 ratio배를 넘는 '거대 매도벽' 여부.
+
+    호가를 모르면(metrics None) 벽 판단을 하지 않는다(False) — 스프레드 조회 실패는 호출부에서 이미 차단한다.
+    매수 잔량이 0이면 비교 자체가 불가능하므로 벽으로 본다.
+    """
+    if not isinstance(metrics, dict):
+        return False
+    ask = float(metrics.get("ask_qty_5") or 0.0)
+    bid = float(metrics.get("bid_qty_5") or 0.0)
+    if ask <= 0:
+        return False
+    if bid <= 0:
+        return True
+    return ask > bid * ratio
+
+
+def has_depth_for_order(metrics: dict | None, order_krw: float,
+                        mult: float = DEPTH_COVER_MULT) -> bool:
+    """매도 1~3호가 원화 잔량이 주문 금액의 mult배 이상인지(호가 깊이 3배 슬리피지 방어).
+
+    호가를 모를 때(metrics None)는 False(진입 보류) — 호출부는 조회 실패 후보를 이미 건너뛴다.
+    """
+    if not isinstance(metrics, dict) or not is_finite_number(order_krw) or order_krw <= 0:
+        return False
+    return float(metrics.get("ask_krw_3") or 0.0) >= float(order_krw) * mult
+
+
+def compute_vwap_15m(df) -> float | None:
+    """확정 15분봉 기준 VWAP(원) = sum(typical_price × volume) / sum(volume).
+
+    typical_price = (고가 + 저가 + 종가) / 3. 마지막 봉(형성 중)은 제외한다.
+    봉이 부족하거나 거래량 합이 0이면 None → 호출부는 '계산 불가 시 안전 패스'로 처리한다.
+    """
+    try:
+        highs = [float(v) for v in list(df["high"])]
+        lows = [float(v) for v in list(df["low"])]
+        closes = [float(v) for v in list(df["close"])]
+        vols = [float(v) for v in list(df["volume"])]
+    except Exception:
+        return None
+    n = min(len(highs), len(lows), len(closes), len(vols))
+    if n < VWAP_MIN_BARS + 1:
+        return None
+    pv = 0.0
+    vv = 0.0
+    for i in range(n - 1):   # 진행 중인 봉(-1) 제외, 확정봉만
+        h, l, c, v = highs[i], lows[i], closes[i], vols[i]
+        if not (is_finite_number(h) and is_finite_number(l) and is_finite_number(c)):
+            continue
+        if not is_finite_number(v) or v <= 0 or h <= 0 or l <= 0 or c <= 0:
+            continue
+        pv += ((h + l + c) / 3.0) * v
+        vv += v
+    if vv <= 0:
+        return None
+    vwap = pv / vv
+    return vwap if is_finite_price(vwap) else None
+
+
+def is_night_defense_window(now: datetime | None = None) -> bool:
+    """KST 02:00~07:00 저유동성 야간 구간인지(신규 진입 50% 반비중)."""
+    now = now or get_kst_now()
+    start, end = NIGHT_DEFENSE_WINDOW
+    return start <= now.hour < end
+
+
+def note_profit_exit(ticker: str) -> None:
+    """익절(1차/최종/트레일링)로 마감한 시각을 기록 → 30분 뒤 재눌림 공략을 허용한다."""
+    profit_exit_ts[ticker] = time.time()
+
+
+def profit_reentry_blocked(ticker: str, now_ts: float = None) -> bool:
+    """익절 직후 30분 이내인지(그 코인의 재진입을 잠시 막아 추격 재매수를 피한다)."""
+    ts = profit_exit_ts.get(ticker)
+    if ts is None:
+        return False
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    try:
+        return (now_ts - float(ts)) < PROFIT_REENTRY_COOLDOWN_SEC
+    except Exception:
+        return False
+
+
+def evaluate_time_rotation(st: dict, pnl: float, elapsed_sec: float,
+                           skip: bool = False) -> dict:
+    """2단계 시간 감쇠 기회비용 회전 판정(Freqtrade minimal_roi 방식, 2026-12-01 사용자 확정).
+
+    - 1단계: 30분(ROTATION_STAGE1_SEC=1,800초) 경과 + 1차 익절 전 + 현재 >= +1.5% → `🔄 [기회비용회전-30m]`
+    - 2단계: 45분(TIME_ROTATION_SEC=2,700초) 경과 + 1차 익절 전 + 현재 >= +0.5% → `🔄 [기회비용회전-45m]`
+    오래 보유할수록 요구 수익률을 낮추는 방식으로, 정체된 자금을 다음 주도주 슬롯으로 돌린다.
+    NH의 15:14~15:18 스윙 유지 대상은 skip=True로 제외한다.
+    반환: {"action": "hold"|"exit", "log": 로그문장, "reason": 사유, "stage": 0|30|45}
+    """
+    hold = {"action": "hold", "log": "", "reason": "", "stage": 0}
+    if skip or bool(st.get("half_sold")) or bool(st.get("trailing_active")):
+        return hold   # 이미 1차 익절·트레일링 추적 중이면 회전 대상 아님
+    if not is_finite_number(pnl) or not is_finite_number(elapsed_sec):
+        return hold
+    if elapsed_sec >= TIME_ROTATION_SEC and float(pnl) >= ROTATION_MIN_PNL_PCT:
+        return {
+            "action": "exit", "stage": 45,
+            "reason": f"기회비용회전-45m {pnl:+.2f}%",
+            "log": (f"🔄 [기회비용회전-45m] {TIME_ROTATION_SEC // 60}분 경과·1차익절 미달·현재 {pnl:+.2f}% "
+                    f"(>= +{ROTATION_MIN_PNL_PCT:.1f}%) → 전량 익절 회전"),
+        }
+    if elapsed_sec >= ROTATION_STAGE1_SEC and float(pnl) >= ROTATION_STAGE1_MIN_PNL_PCT:
+        return {
+            "action": "exit", "stage": 30,
+            "reason": f"기회비용회전-30m {pnl:+.2f}%",
+            "log": (f"🔄 [기회비용회전-30m] {ROTATION_STAGE1_SEC // 60}분 경과·1차익절 미달·현재 {pnl:+.2f}% "
+                    f"(>= +{ROTATION_STAGE1_MIN_PNL_PCT:.1f}%) → 전량 익절 회전"),
+        }
+    return hold
 
 
 def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, tickers=None) -> int:
@@ -3567,10 +3755,12 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             continue
         if time.time() < float(stop_loss_cooldown.get(ticker, 0)):
             continue
+        if profit_reentry_blocked(ticker):
+            continue   # 익절 직후 30분은 같은 코인 재눌림 공략을 잠시 쉰다(추격 재매수 방지)
         if krw_cash < risk_entry_floor_krw():
             break
         t0 = time.monotonic()
-        df = pyupbit.get_ohlcv(ticker, interval="minute15", count=60)
+        df = pyupbit.get_ohlcv(ticker, interval="minute15", count=OHLCV_15M_COUNT)
         if time.monotonic() - t0 > MAX_DATA_DELAY_SEC:
             if quote_failure_should_stop(ticker, "OHLCV 응답 지연"):
                 break
@@ -3595,9 +3785,14 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         note_quote_success()   # 보유 0개여도 스캔 루프에서 실패 카운터가 초기화/누적된다(부이 지적 4)
         if prev_open > 0 and ((prev_close - prev_open) / prev_open) * 100.0 > MAX_RECENT_15M_SURGE_PCT:
             continue
-        # 호가 스프레드 체크 (평시 0.20%, 새벽 저유동성 0.12% 초과 또는 조회 실패 시 제외)
-        spread = get_orderbook_spread_pct(ticker)
-        if spread is None or spread > spread_limit:
+        # 호가 체크: 스프레드(좁아야) + 거대 매도벽 회피(매도 1~5호가 > 매수 1~5호가 × 3.0)
+        #  한 번의 호가 조회로 스프레드·잔량 불균형·매도 1~3호가 깊이를 모두 판단한다(호출 절감).
+        obm = get_orderbook_metrics(ticker)
+        if obm is None or obm["spread_pct"] > spread_limit:
+            continue
+        if is_sell_wall(obm):
+            print(f"[매도벽회피] {ticker} 매도1~5호가 {obm['ask_qty_5']:,.4f} > 매수1~5호가 "
+                  f"{obm['bid_qty_5']:,.4f} × {SELL_WALL_RATIO:.1f} → 신규 진입 스킵")
             continue
         rsi = calc_wilder_rsi(df["close"].iloc[:-1], 14)   # 확정봉(-2)까지로 계산(진행봉 제외)
         if not (is_finite_number(rsi) and 0.0 <= float(rsi) <= 100.0):
@@ -3612,6 +3807,18 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             track = TRACK_A
             track_scale = 1.0
             reason_tag = f"주도눌림 {pullback_pct:.2f}%"
+            # 트랙 A는 '당일 평균 단가(VWAP)' 위에서만 진입한다(기관·세력 평단 위 매수 = 지지선 위 진입).
+            #  VWAP을 계산할 수 없으면(봉 부족·거래량 0) 안전 패스로 두고 로그만 남긴다.
+            vwap = compute_vwap_15m(df)
+            cur_now = float(df["close"].iloc[-1]) if len(df) else 0.0
+            if vwap is None:
+                print(f"[VWAP스킵] {ticker} VWAP 계산 불가(확정봉 부족·거래량 0) → 기존 필터로 진행")
+            elif is_finite_price(cur_now) and cur_now < vwap:
+                print(f"[VWAP아래] {ticker} 현재 {cur_now:,.4f} < VWAP {vwap:,.4f} "
+                      f"({((cur_now - vwap) / vwap) * 100.0:+.2f}%) → 트랙 A 진입 보류")
+                continue
+            else:
+                print(f"[VWAP위] {ticker} 현재 {cur_now:,.4f} ≥ VWAP {vwap:,.4f} → 트랙 A 진입 허용")
         elif is_downtrend_bounce_ready(df, rsi):
             track = TRACK_B
             track_scale = 0.5
@@ -3634,6 +3841,12 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             discount_note = (f" · 동시보유 {count_open_positions(managed_positions)}개 → "
                              f"50% 할인 {discounted:,}원")
             effective_budget = discounted
+        # 야간 반비중(프로 기법): KST 02:00~07:00 저유동성 시간대 신규 진입 금액은 50%만 싣는다.
+        if is_night_defense_window():
+            prev_budget = effective_budget
+            effective_budget = int(effective_budget * NIGHT_DEFENSE_MULT)
+            print(f"[야간반비중] {ticker} KST 02:00~07:00 저유동성 → 진입금액 "
+                  f"{prev_budget:,}원 × {NIGHT_DEFENSE_MULT:.1f} = {effective_budget:,}원")
         if effective_budget < MIN_ENTRY_BUDGET_KRW:
             print(f"[최소진입] {ticker} 예산 {effective_budget:,}원 < {MIN_ENTRY_BUDGET_KRW:,}원 "
                   f"(절반 익절 후 잔량 {MIN_HALF_TP_REMAINDER_KRW:,}원 보장 불가) → 스킵")
@@ -3647,6 +3860,11 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             continue
         order_budget = effective_budget
         if krw_cash < order_budget:
+            continue
+        # 호가 깊이 3배 슬리피지 방어: 매도 1~3호가 원화 잔량 합 >= 주문 금액 × 3.0 일 때만 진입
+        if not has_depth_for_order(obm, order_budget):
+            print(f"[호가깊이부족] {ticker} 매도1~3호가 원화잔량 {(obm or {}).get('ask_krw_3', 0):,.0f}원 "
+                  f"< 주문 {order_budget:,}원 × {DEPTH_COVER_MULT:.1f} = {order_budget * DEPTH_COVER_MULT:,.0f}원 → 스킵")
             continue
         print(f"⚡ [{now_kst().strftime('%H:%M:%S')}] [{track_label}{discount_note}] {ticker} "
               f"(1h 20EMA{'↑' if uptrend_1h else '↓'}, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
@@ -3808,6 +4026,14 @@ def _run_bot_inner():
             try:
                 if float(v) > time.time():
                     stop_loss_cooldown[k] = float(v)
+            except Exception:
+                continue
+        # 익절 30분 재진입 잠금도 재시작 후 유지한다(30분만 유효한 짧은 잠금).
+        profit_exit_ts.clear()
+        for k, v in dict(saved.get("profit_exit_ts", {}) or {}).items():
+            try:
+                if float(v) + PROFIT_REENTRY_COOLDOWN_SEC > time.time():
+                    profit_exit_ts[k] = float(v)
             except Exception:
                 continue
         restore_pending_orders(saved.get("pending_orders", {}))

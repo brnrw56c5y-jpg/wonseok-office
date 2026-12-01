@@ -289,6 +289,7 @@ def reset():
     up.consecutive_price_failures = 0
     up.ignored_tickers.clear()
     up.stop_loss_cooldown.clear()   # 앞선 테스트의 24시간 쿨다운이 다음 테스트 후보를 건너뛰지 않게
+    up.profit_exit_ts.clear()       # 익절 30분 재진입 잠금도 테스트 간 초기화
     up.dust_tickers.clear()
     # 부이 #310: 잔고 응답 방어·매수 추적 보존 상태도 테스트 간에 새로 시작한다
     up.parked_buy_orders.clear()
@@ -1279,12 +1280,16 @@ def test_skip_entry_below_half_exit_minimum():
     orig = {n: getattr(up, n) for n in ("analyze_1h_regime", "is_uptrend_pullback_ready",
                                         "get_orderbook_spread_pct", "is_btc_panic",
                                         "get_adaptive_scale", "is_us_open_volatility_window",
-                                        "upbit_entry_strategy_check", "check_btc_crash_cooldown")}
+                                        "upbit_entry_strategy_check", "check_btc_crash_cooldown",
+                                        "get_orderbook_metrics", "is_night_defense_window")}
     up.upbit_entry_strategy_check = lambda df, price: (True, 3.0, "테스트")   # 매정 전략 필터는 별도 검증
     up.is_btc_panic = lambda threshold_pct=None: (False, 0.0)
     up.check_btc_crash_cooldown = lambda now_ts=None: 0.0
     up.is_us_open_volatility_window = lambda now_kst=None: False
     up.get_orderbook_spread_pct = lambda ticker: 0.05
+    up.get_orderbook_metrics = lambda ticker: {
+        "spread_pct": 0.05, "ask_qty_5": 10_000.0, "bid_qty_5": 9_000.0, "ask_krw_3": 90_000_000.0}
+    up.is_night_defense_window = lambda now=None: False
     up.calc_wilder_rsi = lambda series, period=14: 45.0
     up.is_uptrend_pullback_ready = lambda df, rsi: (True, -1.5)
     up.get_adaptive_scale = lambda track=None: (1.0, "정상100%")
@@ -1994,7 +1999,8 @@ def _scan_stubs(ticker, series, price, width=2.0):
     orig = {n: getattr(up, n) for n in (
         "analyze_1h_regime", "is_uptrend_pullback_ready", "get_orderbook_spread_pct",
         "is_btc_panic", "get_adaptive_scale", "is_us_open_volatility_window",
-        "calc_wilder_rsi", "is_downtrend_bounce_ready", "check_btc_crash_cooldown")}
+        "calc_wilder_rsi", "is_downtrend_bounce_ready", "check_btc_crash_cooldown",
+        "get_orderbook_metrics", "is_night_defense_window")}
     orig_ohlcv = _pyupbit.get_ohlcv
     _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: BarsDF(series, width)
     _pyupbit.get_current_price = lambda t: price
@@ -2002,6 +2008,10 @@ def _scan_stubs(ticker, series, price, width=2.0):
     up.check_btc_crash_cooldown = lambda now_ts=None: 0.0
     up.is_us_open_volatility_window = lambda now_kst=None: False
     up.get_orderbook_spread_pct = lambda t: 0.05
+    # 호가 지표: 스프레드 0.05% · 매도/매수 잔량 균형 · 매도 1~3호가 원화잔량 충분(3배 커버)
+    up.get_orderbook_metrics = lambda t: {
+        "spread_pct": 0.05, "ask_qty_5": 10_000.0, "bid_qty_5": 9_000.0, "ask_krw_3": 90_000_000.0}
+    up.is_night_defense_window = lambda now=None: False
     up.calc_wilder_rsi = lambda series_, period=14: 45.0
     up.analyze_1h_regime = lambda t: (True, 1.0)
     up.is_uptrend_pullback_ready = lambda df, rsi: (True, -1.5)
@@ -2675,6 +2685,275 @@ def test_concurrent_risk_excess_continues_to_next_candidate_upbit():
     assert "KRW-K5" in out, out[-600:]
 
 
+# =====================================================================
+# 2026-12-01 수익성+안정성 최종 통합 패치(프로 기법·호가방어·기회비용회전)
+# =====================================================================
+def _rot_state(elapsed_min, half_sold=False):
+    return {"half_sold": half_sold, "peak_pnl": 1.0,
+            "entered_at": time.time() - elapsed_min * 60.0, "tp1_pct": 3.0}
+
+
+def test_time_rotation_exits_stagnant_position_upbit():
+    """2단계 시간 감쇠 회전: 45분 +0.5%↑ 전량 익절·경계 밖은 유지"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"R": [100.0, 1_000.0]}, price=1_012.0)   # +1.2%
+    up.upbit = fake
+    quotes({"KRW-R": 1_012.0})
+    up.bot_managed_qty["KRW-R"] = 100.0
+    up.trailing_state["KRW-R"] = _rot_state(46)
+    out = capture_stdout(lambda: up.monitor_positions({"KRW-R": {"qty": 100.0, "avg_price": 1_000.0}}))
+    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert sells, f"46분·+1.2%인데 회전 청산이 없음: {fake.account_calls}"
+    assert "[기회비용회전-45m]" in out, out[-400:]
+
+    # 29분이면 아직 회전 대상 아님 → 매도 없음
+    reset()
+    fake2 = FakeUpbit(cash=0.0, balances={"R2": [100.0, 1_000.0]}, price=1_012.0)
+    up.upbit = fake2
+    quotes({"KRW-R2": 1_012.0})
+    up.bot_managed_qty["KRW-R2"] = 100.0
+    up.trailing_state["KRW-R2"] = _rot_state(29)
+    up.monitor_positions({"KRW-R2": {"qty": 100.0, "avg_price": 1_000.0}})
+    assert not [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"29분인데 회전 청산함: {fake2.account_calls}"
+
+    # 50분·+0.3%면 2단계 기준(0.5%) 미달 → 유지(60분 시간청산 전)
+    reset()
+    fake3 = FakeUpbit(cash=0.0, balances={"R3": [100.0, 1_000.0]}, price=1_003.0)
+    up.upbit = fake3
+    quotes({"KRW-R3": 1_003.0})
+    up.bot_managed_qty["KRW-R3"] = 100.0
+    up.trailing_state["KRW-R3"] = _rot_state(50)
+    up.monitor_positions({"KRW-R3": {"qty": 100.0, "avg_price": 1_000.0}})
+    assert not [c for c in fake3.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"+0.3%(45분 기준 미달)를 회전 청산함: {fake3.account_calls}"
+
+
+def test_time_rotation_stage1_30min_takes_1_5pct_upbit():
+    """1단계: 30분 경과 + 현재 >= +1.5%면 [기회비용회전-30m]으로 전량 익절"""
+    reset()
+    st = {"half_sold": False, "peak_pnl": 1.6}
+    assert up.ROTATION_STAGE1_SEC == 1800 and up.ROTATION_STAGE1_MIN_PNL_PCT == 1.5
+    assert up.evaluate_time_rotation(st, 1.5, 1800)["stage"] == 30, "30분 +1.5% 경계가 회전되지 않음"
+    assert up.evaluate_time_rotation(st, 1.49, 1800)["action"] == "hold", "+1.49%를 30분 회전함"
+    assert up.evaluate_time_rotation(st, 2.0, 1799)["action"] == "hold", "30분 미만인데 회전함"
+    assert up.evaluate_time_rotation({"half_sold": True}, 2.0, 1801)["action"] == "hold", \
+        "1차 익절 후 잔여를 30분 회전함"
+    # 45분 경과 후에는 2단계(0.5%) 태그가 붙는다
+    assert up.evaluate_time_rotation(st, 1.6, 45 * 60)["stage"] == 45
+
+    fake = FakeUpbit(cash=0.0, balances={"S1": [100.0, 1_000.0]}, price=1_016.0)   # +1.6%
+    up.upbit = fake
+    quotes({"KRW-S1": 1_016.0})
+    up.bot_managed_qty["KRW-S1"] = 100.0
+    up.trailing_state["KRW-S1"] = _rot_state(31)
+    out = capture_stdout(lambda: up.monitor_positions({"KRW-S1": {"qty": 100.0, "avg_price": 1_000.0}}))
+    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert sells and abs(float(sells[0][2]) - 100.0) < 1e-9, f"30분 회전이 전량 매도가 아님: {fake.account_calls}"
+    assert "[기회비용회전-30m]" in out, out[-400:]
+
+
+def test_time_rotation_and_time_exit_coexist_upbit():
+    """60분 손실/미약 구간은 기존 시간청산이, 45분 +0.5~+2.0%는 회전이 담당"""
+    reset()
+    st = {"half_sold": False, "peak_pnl": 0.2}
+    rot_low = up.evaluate_time_rotation(st, 0.2, 46 * 60)
+    assert rot_low["action"] == "hold", f"+0.2%는 60분 시간청산 담당인데 회전이 잡음: {rot_low}"
+    te = up.evaluate_time_exit(st, 0.2, 61 * 60)
+    assert te["action"] == "exit" and te["kind"] == "peak_short", f"60분 시간청산이 사라짐: {te}"
+    rot_ok = up.evaluate_time_rotation({"half_sold": False, "peak_pnl": 1.2}, 1.2, 46 * 60)
+    assert rot_ok["action"] == "exit", rot_ok
+    # 이미 1차 익절/트레일링 추적 중이면 회전 대상 아님
+    half = up.evaluate_time_rotation({"half_sold": True, "peak_pnl": 4.0}, 1.5, 90 * 60)
+    assert half["action"] == "hold", f"1차 익절 후 잔여를 회전으로 판 뒤줌: {half}"
+
+
+def test_top_volume_candidates_limited_to_20_upbit():
+    """거래대금 상위 20위 정예화: 25 → 20"""
+    assert up.TOP_N_VOLUME == 20, up.TOP_N_VOLUME
+
+    class _R:
+        def __init__(self, payload):
+            self._p = payload
+
+        def json(self):
+            return self._p
+
+    markets = [{"market": f"KRW-C{i:02d}", "market_event": {}} for i in range(30)]
+    tickers = [{"market": f"KRW-C{i:02d}", "acc_trade_price_24h": 1e12 - i * 1e10,
+                "signed_change_rate": 0.02} for i in range(30)]
+
+    def _get(url, params=None, timeout=None):
+        return _R(markets if "market/all" in url else tickers)
+
+    orig_requests = up.requests
+    up.requests = types.SimpleNamespace(get=_get)
+    try:
+        picked = up.get_top_krw_tickers(up.TOP_N_VOLUME)
+    finally:
+        up.requests = orig_requests
+    assert len(picked) == 20, f"상위 20위로 좁히지 않음: {len(picked)}개"
+    assert picked[0] == "KRW-C00" and "KRW-C20" not in picked, picked
+
+
+def test_sell_wall_blocks_entry_and_metrics_parsed_upbit():
+    """매도 1~5호가 잔량 > 매수 1~5호가 × 3.0 → [매도벽회피] 진입 스킵"""
+    reset()
+    units = []
+    for i in range(5):
+        units.append({"ask_price": 1_000.0 + i, "ask_size": 10_000.0, "bid_price": 999.0 - i, "bid_size": 100.0})
+    orig_ob = getattr(_pyupbit, "get_orderbook", None)
+    _pyupbit.get_orderbook = lambda t, **k: [{"orderbook_units": units}]
+    try:
+        m = up.get_orderbook_metrics("KRW-W")
+    finally:
+        if orig_ob is None:
+            del _pyupbit.get_orderbook
+        else:
+            _pyupbit.get_orderbook = orig_ob
+    assert m and m["ask_qty_5"] == 50_000.0 and m["bid_qty_5"] == 500.0, m
+    assert up.is_sell_wall(m) is True, f"매도벽인데 통과: {m}"
+    balanced = {"ask_qty_5": 1_000.0, "bid_qty_5": 900.0, "ask_krw_3": 1e9}
+    assert up.is_sell_wall(balanced) is False, "균형 호가를 매도벽으로 오판"
+
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-W", series, price)
+    up.get_orderbook_metrics = lambda t: {"spread_pct": 0.05, "ask_qty_5": 50_000.0,
+                                          "bid_qty_5": 500.0, "ask_krw_3": 9e7}
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-W"]))
+    finally:
+        restore()
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
+        f"매도벽 종목을 매수함: {fake.account_calls}"
+    assert "[매도벽회피]" in out, out[-400:]
+
+
+def test_depth_three_times_blocks_entry_upbit():
+    """매도 1~3호가 원화 잔량 < 주문금액 × 3.0 → [호가깊이부족] 스킵"""
+    reset()
+    assert up.has_depth_for_order({"ask_krw_3": 300_000.0}, 100_000.0) is True
+    assert up.has_depth_for_order({"ask_krw_3": 299_999.0}, 100_000.0) is False
+    assert up.has_depth_for_order(None, 100_000.0) is False, "호가 미상인데 깊이 통과"
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-D", series, price)
+    up.get_orderbook_metrics = lambda t: {"spread_pct": 0.05, "ask_qty_5": 1_000.0,
+                                          "bid_qty_5": 900.0, "ask_krw_3": 1_000.0}
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-D"]))
+    finally:
+        restore()
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
+        f"호가 깊이 부족인데 매수함: {fake.account_calls}"
+    assert "[호가깊이부족]" in out, out[-400:]
+
+
+def test_vwap_above_filter_for_track_a_upbit():
+    """트랙 A는 현재가 >= VWAP일 때만 진입(아래면 보류), 계산 불가면 안전 패스"""
+    reset()
+    flat_vol = BarsDF([100.0] * 60)
+    vwap = up.compute_vwap_15m(flat_vol)
+    assert vwap is not None and abs(vwap - 100.0) < 1e-6, f"VWAP 계산 오류: {vwap}"
+    # 마지막(형성 중) 봉은 제외한다: 마지막 봉만 200이면 VWAP은 100 그대로
+    last_big = BarsDF([100.0] * 59 + [200.0])
+    assert abs(up.compute_vwap_15m(last_big) - 100.0) < 1e-6, "진행 중 봉을 VWAP에 넣음"
+    assert up.compute_vwap_15m(BarsDF([100.0] * 3)) is None, "봉 부족인데 VWAP 반환"
+
+    # 고점에서 밀려 현재가가 VWAP 아래인 종목 → 트랙 A 진입 보류
+    series = [200.0] * 40 + [150.0] * 20
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-V", series, price)
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-V"]))
+    finally:
+        restore()
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
+        f"VWAP 아래인데 트랙 A 매수함: {fake.account_calls}"
+    assert "[VWAP아래]" in out, out[-400:]
+
+
+def test_profit_exit_reentry_cooldown_30min_upbit():
+    """익절 코인은 30분 재진입 금지, 30분 뒤 재눌림 공략 허용(손절 24시간 금지는 유지)"""
+    reset()
+    assert up.PROFIT_REENTRY_COOLDOWN_SEC == 1800
+    up.note_profit_exit("KRW-P")
+    assert up.profit_reentry_blocked("KRW-P") is True, "익절 직후 재진입이 막히지 않음"
+    assert up.profit_reentry_blocked("KRW-P", now_ts=time.time() + 1799) is True
+    assert up.profit_reentry_blocked("KRW-P", now_ts=time.time() + 1801) is False, "30분 뒤에도 막힘"
+    assert up.profit_reentry_blocked("KRW-NONE") is False
+    # 손절 쿨다운(24시간)은 그대로
+    assert up.STOP_LOSS_COOLDOWN_SEC == 86400
+
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-P", series, price)
+    up.profit_exit_ts["KRW-P"] = time.time()          # 방금 익절 → 재진입 금지
+    try:
+        up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-P"])
+    finally:
+        restore()
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
+        "익절 30분 이내인데 재진입함"
+    up.profit_exit_ts["KRW-P"] = time.time() - 1801    # 30분 경과 → 재눌림 공략 허용
+    restore = _scan_stubs("KRW-P", series, price)
+    try:
+        up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-P"])
+    finally:
+        restore()
+    assert [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
+        "30분 지났는데 재진입을 막음"
+
+
+def test_night_defense_halves_entry_upbit():
+    """KST 02:00~07:00 야간 반비중: 진입 금액 50% (최소 진입금액 미달이면 스킵)"""
+    reset()
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-N", series, price)
+    up.is_night_defense_window = lambda now=None: True
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-N"]))
+    finally:
+        restore()
+    buys = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"]
+    assert buys, f"야간이라고 진입 자체를 막음(반비중이어야 함): {out[-400:]}"
+    assert abs(float(buys[0][2]) - 62_500.0) <= 1.0, f"야간 50% 반비중이 아님: {buys[0]}"
+    assert "[야간반비중]" in out, out[-400:]
+    # 반비중 결과가 최소 진입금액(12,000원) 미달이면 스킵 (예산 12,499원 → 6,249원)
+    reset()
+    fake2 = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake2
+    restore = _scan_stubs("KRW-N2", series, price)
+    up.is_night_defense_window = lambda now=None: True
+    orig_rbc = up.risk_budget_cap
+    up.risk_budget_cap = lambda seed=None, risk_pct=None: 19_999
+    try:
+        out2 = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-N2"]))
+    finally:
+        up.risk_budget_cap = orig_rbc
+        restore()
+    assert not [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
+        f"야간 반비중으로 12,000원 미달인데 진입함: {fake2.account_calls}"
+    assert "[최소진입]" in out2, out2[-400:]
+
+
+
 if __name__ == "__main__":
     tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
         ("⑬ cancel_wait을 잔량 0으로 보지 않음", test_cancel_wait_is_not_zero_remaining),
@@ -2785,6 +3064,15 @@ if __name__ == "__main__":
         ("⑳ #336/#337 bid 매수 미체결 슬롯·동시위험 포함", test_bid_pending_counts_slot_and_risk_upbit),
         ("⑳ #336 비-dict 잔고 행 → 완전 스냅샷 아님", test_non_dict_balance_rows_mark_snapshot_incomplete_upbit),
         ("⑳ #337 동시위험 초과는 continue(다른 후보 계속)", test_concurrent_risk_excess_continues_to_next_candidate_upbit),
+        ("㉑ 45분 기회비용 회전 청산(경계값 포함)", test_time_rotation_exits_stagnant_position_upbit),
+        ("㉑ 30분 +1.5% 1단계 회전(2단계 감쇠)", test_time_rotation_stage1_30min_takes_1_5pct_upbit),
+        ("㉑ 회전과 60분 시간청산 역할 분리", test_time_rotation_and_time_exit_coexist_upbit),
+        ("㉑ 거래대금 상위 20위 정예화", test_top_volume_candidates_limited_to_20_upbit),
+        ("㉑ 매도벽(3배 불군형) 회피", test_sell_wall_blocks_entry_and_metrics_parsed_upbit),
+        ("㉑ 호가 깊이 주문금액 3배 방어", test_depth_three_times_blocks_entry_upbit),
+        ("㉑ 트랙 A VWAP 위 진입 필터", test_vwap_above_filter_for_track_a_upbit),
+        ("㉑ 익절 30분 재진입 금지·이후 허용", test_profit_exit_reentry_cooldown_30min_upbit),
+        ("㉑ KST 02~07시 야간 반비중", test_night_defense_halves_entry_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

@@ -86,6 +86,19 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
   35) `trailing_state[code]["track"]`(A/B)·`entry_day`·`entered_at`·`name`을 기록하고, 전량 청산 시
      `[청산요약] {code} {name} [Track=A] 진입 … → 청산 … | 보유 …분 | 사유=… | 순손익 …원 (…%)` 1줄과
      logs/nh_exit_log.jsonl 1행을 남긴다.
+- 수익성+안정성 최종 통합 패치(2026-12-01 사용자 확정: 45분 회전·20위 정예화·VWAP·매도벽·09:05 이후 진입·상한 10%):
+  36) 2단계 시간 감쇠 기회비용 회전(Freqtrade minimal_roi): 30분(1,800초) 경과·1차 익절 전·현재 >= +1.5%면
+     `🔄 [기회비용회전-30m]`, 45분(2,700초) 경과·1차 익절 전·현재 >= +0.5%면 `🔄 [기회비용회전-45m]`으로 전량 익절 회전해
+     다음 주도주 슬롯을 비운다(15:14~15:18 스윙 유지 종목은 제외).
+  37) 거래대금 상위 20위 정예화: `scan_leading_stocks`가 거래대금 순 정렬 후 상위 20종목만 후보로 돌려준다.
+  38) 트랙 A VWAP 위 진입: 당일 1분봉 확정봉 VWAP을 구해 현재가 >= VWAP일 때만 트랙 A 진입을 허용한다.
+     분봉 조회 실패·봉 부족이면 `[VWAP미확인]` 경고 후 기존 필터를 유지한다(차단 아님).
+  39) 거대 매도벽 회피: 현재가 응답의 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × 3.0 이면 `[매도벽회피]`로 진입 스킵.
+     잔량을 모르면 1시간 1회 `[매도벽미확인]` 경고 후 기존 필터 유지(추가 API 호출 없음).
+  40) 09:00~09:05 시초가 흔들림 회피: `[장초반대기] 09:05 이후 신규 진입`으로 신규 단타 매수를 건너뛰고,
+     보유·오버나이트 종목의 갑 손절·감시는 그대로 수행한다.
+  41) 트랙 A 상한 축소: MAX_CHANGE_PCT 12% → **10%**(+10% 초과 과열주는 추격하지 않는다).
+  42) 트랙 A 거래량 패턴: 1분봉 반등 확인에 '눌림 구간 거래량 수축 → 반등 봉에서 직전 봉 대비 재증가'를 추가로 요구한다.
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
@@ -181,12 +194,22 @@ DAILY_BAR_CACHE_SEC = 240        # 일봉(ATR·Zero Lag MACD) 조회 캐시(초)
 # 스캐너 필터 (잡주/고점 추격 방지)
 MIN_PRICE = 5_000                # 최소 주가 (5천원 미만 저가주 제외)
 MIN_CHANGE_PCT = 2.0             # 당일 최소 상승률 (%)
-MAX_CHANGE_PCT = 12.0            # 당일 최대 상승률 (+12%까지 강세주 초입~중반 허용, 거래대금 300억 필터로 잡주 제외)
+MAX_CHANGE_PCT = 10.0            # 당일 최대 상승률 (+10%까지, 2026-12-01 상한 축소 12→10%: 과열 추격 회피)
 MIN_TRADING_VALUE_MILLION = 30_000  # 최소 거래대금 300억원 (백만원 단위: 30,000)
 PULLBACK_MIN_PCT = -3.5          # 당일 고점 대비 눌림 하한 (%)
 PULLBACK_MAX_PCT = -1.0          # 당일 고점 대비 눌림 상한 (%)
 MARKET_PANIC_PCT = -1.5          # 코스피/코스닥 중 하나라도 이 이하 급락 시 신규 매수 정지 (%)
 MAX_DATA_DELAY_SEC = 5.0         # 시세 응답 지연이 이 초를 넘으면 해당 후보 신규 매수 스킵
+# 수익성+안정성 최종 통합 패치(2026-12-01 사용자 확정)
+SCAN_CANDIDATE_LIMIT = 20        # 거래대금 상위 20위까지만 후보로 쓴다(기존 50 → 20 정예화)
+OPENING_QUIET_WINDOW = (900, 905)   # 09:00~09:05 시초가 흔들림 — 신규 단타 진입 금지(보유 감시는 정상)
+TIME_ROTATION_SEC = 2700         # 2단계: 45분 경과 시 회전 청산 검토
+ROTATION_MIN_PNL_PCT = 0.5       # 2단계 최소 수익률(>= 0.5%면 전량 익절 회전)
+ROTATION_STAGE1_SEC = 1800       # 1단계: 30분 경과
+ROTATION_STAGE1_MIN_PNL_PCT = 1.5  # 1단계 최소 수익률(>= 1.5%면 전량 익절 회전)
+SELL_WALL_RATIO = 3.0            # 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × 3.0 → 거대 매도벽 회피
+SELL_WALL_DEPTH_MAX_AGE_SEC = 60 # 현재가 응답의 호가 잔량을 쓴 유효 시간(초)
+VWAP_MIN_BARS = 5                # 당일 1분봉 VWAP 계산 최소 확정봉 수
 
 # 체결 확인 (주문 '접수'와 '체결'은 다르다) - 접수 직후 이만큼 기다렸다가 실제 체결을 조회
 ORDER_FILL_WAIT_SEC = 2.0            # 주문 접수 후 첫 체결조회까지 대기 (초)
@@ -2212,6 +2235,14 @@ def is_opening_early_window() -> bool:
     return _is_hhmm_between(OPENING_EARLY_WINDOW)
 
 
+def is_opening_quiet_window() -> bool:
+    """09:00~09:05 시초가 흔들림 구간(신규 단타 진입 금지·보유 감시만).
+
+    `is_buy_window()`(09:10~14:50)가 이미 이 구간을 막지만, 나중에 매수창을 넓히더라도
+    시초가 변동성에 휩쓸리지 않도록 별도 가드로 명시해 둔다."""
+    return _is_hhmm_between(OPENING_QUIET_WINDOW)
+
+
 def is_overnight_held(st) -> bool:
     """전일(또는 그 이전)부터 보유 중인 종목인지 — trailing_state[code]["entry_day"] 기준.
 
@@ -2302,6 +2333,10 @@ def scan_leading_stocks(limit: int = 50) -> list[dict]:
             continue
     # 거래대금이 많이 실린 주도주 순으로 1차 정렬
     candidates.sort(key=lambda x: x.get("tval", 0), reverse=True)
+    # 정예화(2026-12-01): 거래대금 상위 20위 밖은 보지 않는다(호가가 두껍고 수급이 몰리는 대장주 집중).
+    if len(candidates) > SCAN_CANDIDATE_LIMIT:
+        print(f"[후보정예화] 거래대금 상위 {SCAN_CANDIDATE_LIMIT}위만 감시(수집 {len(candidates)}종목 중 상위 {SCAN_CANDIDATE_LIMIT}선별)")
+        candidates = candidates[:SCAN_CANDIDATE_LIMIT]
     return candidates
 
 
@@ -2344,6 +2379,133 @@ def check_5d_trend_and_surge(code: str, cur_price: int, today_vol: int = 0) -> t
         return False, 0.0
 
 
+_LAST_QUOTE_DEPTH: dict[str, tuple[float, float, float]] = {}   # code -> (ts, 매도1~5 잔량, 매수1~5 잔량)
+_VWAP_CACHE: dict[str, tuple[float, float | None]] = {}          # code -> (ts, 당일 VWAP)
+_SELL_WALL_WARN_TS = {"ts": 0.0}                                # 호가 잔량 미확인 경고 쓰로틈(1시간 1회)
+_OPENING_QUIET_LOGGED = {"logged": False}                        # [장초반대기] 로그 중복 방지
+
+
+def _record_quote_depth(code: str, o0: dict) -> None:
+    """현재가 응답(Output_0)에 실려 오는 매도/매수 1~5호가 잔량 합을 저장한다.
+
+    NH 현재가 API는 askp_rsqn1~10·bidp_rsqn1~10·total_askp_rsqn·total_bidp_rsqn을 함께 돌려주므로
+    호가 전용 엔드포인트 없이도 매도벽(불군형)을 판단할 수 있다(2026-12-01 VM 실생 응답으로 확인).
+    조회 실패나 잔량 부재면 저장하지 않는다 → 호출부는 '모름'으로 보고 안전 폴백한다.
+    """
+    try:
+        ask = 0.0
+        bid = 0.0
+        for i in range(1, 6):
+            a = o0.get(f"askp_rsqn{i}")
+            b = o0.get(f"bidp_rsqn{i}")
+            if a is None or b is None:
+                return
+            av = float(str(a).replace(",", "") or 0)
+            bv = float(str(b).replace(",", "") or 0)
+            if not (is_finite_number(av) and is_finite_number(bv)) or av < 0 or bv < 0:
+                return
+            ask += av
+            bid += bv
+        _LAST_QUOTE_DEPTH[str(code)] = (time.time(), ask, bid)
+    except Exception:
+        return
+
+
+def get_nh_depth(code: str, max_age_sec: float = SELL_WALL_DEPTH_MAX_AGE_SEC):
+    """최근 현재가 응답으로 저장한 (매도1~5 잔량, 매수1~5 잔량). 없거나 오래되면 None."""
+    rec = _LAST_QUOTE_DEPTH.get(str(code))
+    if not rec:
+        return None
+    ts, ask, bid = rec
+    if (time.time() - float(ts)) > float(max_age_sec):
+        return None
+    return float(ask), float(bid)
+
+
+def is_sell_wall_nh(code: str, ratio: float = SELL_WALL_RATIO) -> bool | None:
+    """거대 매도벽 여부: 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × ratio.
+
+    True = 진입 스킵, False = 진입 허용, None = 호가 잔량을 몰라 판단 불가(호출부가 경고 후 기존 필터 유지).
+    매수 잔량이 0이면 비교가 불가능하므로 장벽으로 본다.
+    """
+    depth = get_nh_depth(code)
+    if depth is None:
+        return None
+    ask, bid = depth
+    if ask <= 0:
+        return False
+    if bid <= 0:
+        return True
+    return ask > bid * float(ratio)
+
+
+def get_intraday_vwap_nh(code: str, max_age_sec: float = 55.0):
+    """당일 1분봉(확정봉) 기준 VWAP = sum(typical_price × volume) / sum(volume).
+
+    typical_price = (고가 + 저가 + 종가) / 3. 실패·봉 부족이면 None → 호출부는 경고 후 기존 필터 유지.
+    """
+    now_ts = time.time()
+    cached = _VWAP_CACHE.get(str(code))
+    if cached and (now_ts - cached[0]) < float(max_age_sec):
+        return cached[1]
+    vwap = None
+    try:
+        bars, _source = get_minute_bars(code)
+        closed = list(bars or [])[:-1]   # 마지막 봉은 형성 중 → 확정봉만
+        if len(closed) >= VWAP_MIN_BARS:
+            pv = 0.0
+            vv = 0.0
+            for b in closed:
+                h = float(b.get("high") or 0)
+                l = float(b.get("low") or 0)
+                c = float(b.get("close") or 0)
+                v = float(b.get("vol") or 0)
+                if not (is_finite_number(h) and is_finite_number(l) and is_finite_number(c)
+                        and is_finite_number(v)):
+                    continue
+                if h <= 0 or l <= 0 or c <= 0 or v <= 0:
+                    continue
+                pv += ((h + l + c) / 3.0) * v
+                vv += v
+            if vv > 0:
+                val = pv / vv
+                vwap = val if is_finite_number(val) and val > 0 else None
+    except Exception as e:
+        print(f"[VWAP조회오류] {code} 당일 분봉 VWAP 계산 실패({type(e).__name__}: {e}) → 기존 필터 유지")
+        vwap = None
+    _VWAP_CACHE[str(code)] = (now_ts, vwap)
+    return vwap
+
+
+def evaluate_time_rotation(st: dict, pnl: float, elapsed_sec: float, skip: bool = False) -> dict:
+    """2단계 시간 감쇠 기회비용 회전 판정(Freqtrade minimal_roi 방식, 2026-12-01 사용자 확정).
+
+    - 1단계: 30분(ROTATION_STAGE1_SEC=1,800초) 경과 + 1차 익절 전 + 현재 >= +1.5% → `🔄 [기회비용회전-30m]`
+    - 2단계: 45분(TIME_ROTATION_SEC=2,700초) 경과 + 1차 익절 전 + 현재 >= +0.5% → `🔄 [기회비용회전-45m]`
+    15:14~15:18 스윙 유지 대상(keep_for_swing)은 skip=True로 제외한다.
+    """
+    hold = {"action": "hold", "log": "", "reason": "", "stage": 0}
+    if skip or bool(st.get("half_sold")) or bool(st.get("trailing_active")):
+        return hold
+    if not is_finite_number(pnl) or not is_finite_number(elapsed_sec):
+        return hold
+    if elapsed_sec >= TIME_ROTATION_SEC and float(pnl) >= ROTATION_MIN_PNL_PCT:
+        return {
+            "action": "exit", "stage": 45,
+            "reason": f"기회비용회전-45m {pnl:+.2f}%",
+            "log": (f"🔄 [기회비용회전-45m] {TIME_ROTATION_SEC // 60}분 경과·1차익절 미달·현재 {pnl:+.2f}% "
+                    f"(>= +{ROTATION_MIN_PNL_PCT:.1f}%) → 전량 익절 회전"),
+        }
+    if elapsed_sec >= ROTATION_STAGE1_SEC and float(pnl) >= ROTATION_STAGE1_MIN_PNL_PCT:
+        return {
+            "action": "exit", "stage": 30,
+            "reason": f"기회비용회전-30m {pnl:+.2f}%",
+            "log": (f"🔄 [기회비용회전-30m] {ROTATION_STAGE1_SEC // 60}분 경과·1차익절 미달·현재 {pnl:+.2f}% "
+                    f"(>= +{ROTATION_STAGE1_MIN_PNL_PCT:.1f}%) → 전량 익절 회전"),
+        }
+    return hold
+
+
 def get_nh_quote_full(code: str) -> tuple[int, int, int, int, int]:
     """NH API로 현재가, 고가, 저가, 시가, 누적거래량 조회."""
     if USE_MOCK:
@@ -2353,6 +2515,7 @@ def get_nh_quote_full(code: str) -> tuple[int, int, int, int, int]:
     o0 = res.get("Output_0") if isinstance(res, dict) else None
     if not isinstance(o0, dict):
         return 0, 0, 0, 0, 0
+    _record_quote_depth(code, o0)   # 같은 응답에 실린 1~5호가 잔량을 매도벽 판단용으로 남긴다(추가 호출 없음)
     cur = to_amount(o0.get("stck_prpr") or o0.get("main_cls_prpr") or o0.get("cur_prc") or 0)
     high = to_amount(o0.get("stck_hgpr") or o0.get("hgpr") or cur)
     low = to_amount(o0.get("stck_lwpr") or o0.get("lwpr") or 0)
@@ -2961,6 +3124,9 @@ def monitor_positions(managed_holdings: dict):
             note_quote_failure(code, "손익률 계산 불가")
             continue
         st = trailing_state.setdefault(code, {"half_sold": False, "trailing_active": False, "peak_pnl": pnl})
+        if "entered_at" not in st:
+            # 진입 시각을 모르는(과거 상태·수동 이관) 종목은 지금부터 시간을 센다 → 즉시 회전 청산 방지
+            st["entered_at"] = time.time()
         if not is_finite_number(st.get("peak_pnl")):
             st["peak_pnl"] = pnl
         if pnl > st["peak_pnl"]:
@@ -3045,6 +3211,15 @@ def monitor_positions(managed_holdings: dict):
             else:
                 print(f"🎯 {code} 1차 익절 기준 {tp1_pct:.2f}% 도달 (1주 보유라 절반매도 생략, 트레일링 추적 시작)")
                 st["trailing_active"] = True
+            continue
+
+        # 2단계 시간 감쇠 회전(2026-12-01): 30분 +1.5% / 45분 +0.5% 이상이면 전량 익절 회전.
+        #  15:14~15:18 스윙 유지 대상(keep_for_swing)은 제외 — 남길 종목을 회전으로 팔지 않는다.
+        elapsed = time.time() - float(st.get("entered_at") or time.time())
+        rot = evaluate_time_rotation(st, pnl, elapsed, skip=keep_for_swing)
+        if rot["action"] == "exit":
+            print(f"{code} {rot['log']}")
+            _sell(qty, rot["reason"])
             continue
 
         # 동적 트레일링 스탑 (+6% 이상 시 최소 +4.5% 수익 바닥 보장)
@@ -3200,16 +3375,53 @@ def get_minute_bars(code: str):
     return bars, _MINUTE_BAR_SOURCE[code]
 
 
-def _minute_bar_bounce_confirmed(code: str) -> bool:
+def _pullback_volume_pattern(closed: list) -> tuple[bool, str]:
+    """트랙 A 눌림 거래량 패턴(2026-12-01): 눌림 봉(들) 거래량이 고점 부근보다 줄었다가
+    반등 양봉에서 직전 봉 대비 거래량이 다시 늘어나는 흐름인지 확인한다.
+
+    - 고점 봉 인덱스는 최근 10봉 중 고가 최대
+    - 눌림 봉이 있으면: 눌림 봉 평균 거래량 < 고점 봉 거래량(수축), 그리고 반등봉 > 직전봉(재증가)
+    - 눌림 봉이 없으면(고점이 반등 직전): 직전봉 거래량 < 구간 최대 거래량(수축) + 반등봉 > 직전봉
+    반환: (통과 여부, 로그용 근거 문자열)
+    """
+    if not isinstance(closed, list) or len(closed) < 4:
+        return False, "분봉부족"
+    window = closed[-10:]
+    try:
+        highs = [float(b.get("high") or 0) for b in window]
+        vols = [float(b.get("vol") or 0) for b in window]
+    except Exception:
+        return False, "거래량파싱실패"
+    if any((not is_finite_number(v) or v < 0) for v in vols):
+        return False, "거래량비정상"
+    hi_idx = max(range(len(window)), key=lambda i: highs[i])
+    rebound_vol = vols[-1]
+    prev_vol = vols[-2]
+    pull = vols[hi_idx + 1:-1]
+    if len(pull) >= 1:
+        pull_avg = sum(pull) / len(pull)
+        contracted = pull_avg < vols[hi_idx]
+        note = (f"눌림{len(pull)}봉 평균 {pull_avg:.0f} < 고점봉 {vols[hi_idx]:.0f}")
+    else:
+        peak_before = max(vols[:-1]) if len(vols) > 1 else 0.0
+        contracted = prev_vol < peak_before
+        note = f"눌림봉없음(고점=직전) 직전 {prev_vol:.0f} < 구간최대 {peak_before:.0f}"
+    rebound_up = rebound_vol > prev_vol
+    return bool(contracted and rebound_up), f"{note}, 반등 {rebound_vol:.0f} > 직전 {prev_vol:.0f}={rebound_up}"
+
+
+def _minute_bar_bounce_confirmed(code: str, pullback_volume: bool = False) -> bool:
     """직전 1분봉 확인(지시서 3-1): 완성된 마지막 1분봉이
     ① 양봉(종가>시가) ② 직전 1분봉 고가 회복 ③ 직전 1분봉 대비 거래량 1.2배 이상을 모두 만족해야 True.
 
+    - pullback_volume=True(트랙 A 주도주 눌림)면 ④ 눌림 구간 거래량 수축 → 반등 거래량 재증가까지 요구한다.
     - 직전 3개 1분봉 평균 거래량 비교는 보조 지표로 로그만 남긴다.
     - 조회 실패·데이터 부족은 False(보수적). '가격 유지'만으로는 절대 진입하지 않는다.
     - 분봉 출처(NH 공식/네이버 폴백)를 로그에 명시한다.
     """
     now_ts = time.time()
-    cached = _MINUTE_BAR_CACHE.get(code)
+    cache_key = (code, bool(pullback_volume))
+    cached = _MINUTE_BAR_CACHE.get(cache_key)
     if cached and (now_ts - cached[0]) < MINUTE_BAR_CACHE_SEC:
         return cached[1]
     result = False
@@ -3226,24 +3438,30 @@ def _minute_bar_bounce_confirmed(code: str) -> bool:
             vol_ok = last["vol"] > 0 and (prev_vol <= 0 or last["vol"] >= prev_vol * MINUTE_VOLUME_RATIO)
             vols3 = [float(b["vol"] or 0) for b in closed[-4:-1] if float(b["vol"] or 0) > 0]
             avg3 = sum(vols3) / len(vols3) if vols3 else 0.0
-            result = bool(rise_1m and high_hold and vol_ok)
+            vol_pattern_ok, vol_pattern_note = True, ""
+            if pullback_volume:
+                vol_pattern_ok, vol_pattern_note = _pullback_volume_pattern(closed)
+            result = bool(rise_1m and high_hold and vol_ok and vol_pattern_ok)
             print(f"[반등확인-분봉] {code} 출처={source} | {'PASS' if result else '제외'} "
                   f"(양봉={rise_1m}, 직전고가회복={high_hold}, 거래량 {last['vol']:.0f}/직전 {prev_vol:.0f}"
-                  f"={MINUTE_VOLUME_RATIO}배 {'OK' if vol_ok else '부족'}, "
-                  f"직전3봉평균 {avg3:.0f} 대비 {(last['vol'] / avg3 if avg3 > 0 else 0):.2f}배)")
+                  f"={MINUTE_VOLUME_RATIO}배 {'OK' if vol_ok else '부족'}"
+                  + (f", 눌림거래량수축·반등재증가={vol_pattern_ok}({vol_pattern_note})" if pullback_volume else "")
+                  + f", 직전3봉평균 {avg3:.0f} 대비 {(last['vol'] / avg3 if avg3 > 0 else 0):.2f}배)")
     except Exception as e:
         print(f"[반등확인] {code} 1분봉 조회 실패({type(e).__name__}: {e}) → 가격 유지만으로는 진입 안 함")
         result = False
-    _MINUTE_BAR_CACHE[code] = (now_ts, result)
+    _MINUTE_BAR_CACHE[cache_key] = (now_ts, result)
     return result
 
-def is_bounce_confirmed(code: str, cur: int) -> bool:
+
+def is_bounce_confirmed(code: str, cur: int, pullback_volume: bool = False) -> bool:
     """직전 신선한 관측(180초 이내) 대비 '실제 가격 상승'이 확인됐는지 판단한다(지시서 3-1).
 
     - `cur > prev` (엄격한 상승) → 통과
-    - `cur == prev` (가격 유지) → 직전 1분봉 양봉 + 직전 봉 고가 회복 + 거래량 동반일 때만 통과
+    - `cur == prev` (가격 유지) → 직전 1분봉 양봉 + 직전 봉 고가 회복 + 거래량 동반(+눌림 거래량 패턴)일 때만 통과
     - `cur < prev` (하락) → 불통과
     - 관측이 180초보다 오래됐거나 첫 관측이면 불통과(신선도 유지)
+    - pullback_volume=True는 트랙 A(주도주 눌림)에서만 쓴다 — 가격이 그대로여도 거래량 수축→재증가까지 본다.
     """
     now_ts = time.time()
     prev = _prev_scan_prices.get(code)
@@ -3256,7 +3474,7 @@ def is_bounce_confirmed(code: str, cur: int) -> bool:
     if cur > prev_p:
         return True
     if cur == prev_p:
-        return _minute_bar_bounce_confirmed(code)
+        return _minute_bar_bounce_confirmed(code, pullback_volume=pullback_volume)
     return False
 
 
@@ -3268,6 +3486,15 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
     if consecutive_price_failures >= MAX_QUOTE_FAILURES:
         print(f"[매수중단] 시세 조회 연속 {consecutive_price_failures}회 실패 상태 → 신규 매수 스킵")
         return 0
+    # 09:00~09:05 시초가 흔들림 회피(2026-12-01): 신규 단타 진입은 09:05 이후부터.
+    #  보유·오버나이트 종목의 갑 손절·감시는 monitor_positions가 그대로 수행한다.
+    if is_opening_quiet_window():
+        if not _OPENING_QUIET_LOGGED.get("logged"):
+            print("[장초반대기] 09:00~09:05 KST 시초가 흔들림 구간 → 09:05 이후 신규 진입"
+                  "(보유·익일갭 손절 감시는 정상)")
+            _OPENING_QUIET_LOGGED["logged"] = True
+        return 0
+    _OPENING_QUIET_LOGGED["logged"] = False
     if not (
         is_buy_window()
         and daily_buys < MAX_DAILY_BUYS
@@ -3310,6 +3537,19 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
                 break
             continue
         note_quote_success()   # 보유 0개여도 스캔 루프에서 실패 카운터가 초기화/누적된다
+        # 거대 매도벽 회피(2026-12-01): 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × 3.0 이면 진입 스킵.
+        #  바로 위 get_nh_quote_full의 현재가 응답에 실린 잔량을 쓰므로 추가 호출 없음.
+        #  잔량을 모르면(응답에 필드 없음) 경고 1시간 1회 후 기존 필터로 진행(진입 차단 아님).
+        wall = is_sell_wall_nh(code)
+        if wall is None:
+            if (time.time() - float(_SELL_WALL_WARN_TS.get("ts", 0) or 0)) >= 3600:
+                print(f"[매도벽미확인] {code} 현재가 응답에 호가 잔량이 없어 매도벽 판단 불가 → 기존 필터 유지")
+                _SELL_WALL_WARN_TS["ts"] = time.time()
+        elif wall:
+            _ask, _bid = get_nh_depth(code) or (0.0, 0.0)
+            print(f"[매도벽회피] {code} 매도1~5호가 {_ask:,.0f}주 > 매수1~5호가 {_bid:,.0f}주 "
+                  f"× {SELL_WALL_RATIO:.1f} → 신규 진입 스킵")
+            continue
         track = c.get("track", "leader")
         track_id = TRACK_B if normalize_track(track) == TRACK_B else TRACK_A   # 3순위: A=주도눌림, B=하락반등
         if track == "rebound":
@@ -3336,7 +3576,16 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             if not (PULLBACK_MIN_PCT <= from_high_pct <= PULLBACK_MAX_PCT):
                 _prev_scan_prices[code] = (cur, time.time())
                 continue
-            if not is_bounce_confirmed(code, cur):
+            # 트랙 A는 당일 평균 단가(VWAP) 위에서만 진입(2026-12-01). 계산 불가 시 경고 후 기존 필터 유지.
+            vwap = get_intraday_vwap_nh(code)
+            if vwap is None:
+                print(f"[VWAP미확인] {code} 당일 분봉 VWAP 계산 불가 → 기존 필터로 진행(진입 차단 아님)")
+            elif cur < vwap:
+                print(f"[VWAP아래] {code} 현재 {cur:,} < VWAP {vwap:,.0f} ({((cur - vwap) / vwap) * 100:+.2f}%) → 트랙 A 진입 보류")
+                _prev_scan_prices[code] = (cur, time.time())
+                continue
+            # 트랙 A는 거래량 '눌림 수축 → 반등 재증가'까지 확인한다(2026-12-01).
+            if not is_bounce_confirmed(code, cur, pullback_volume=True):
                 continue
             # 예수금(DRY_RUN에서는 모의 예수금)을 넘지 않게 매수 금액 계산
             budget = min(MAX_BUDGET_PER_STOCK, max(0, available_cash - MIN_CASH_RESERVE_KRW))
