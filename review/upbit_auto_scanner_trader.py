@@ -4914,7 +4914,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         note_quote_success()   # 보유 0개여도 스캔 루프에서 실패 카운터가 초기화/누적된다(부이 지적 4)
         if prev_open > 0 and ((prev_close - prev_open) / prev_open) * 100.0 > MAX_RECENT_15M_SURGE_PCT:
             continue
-        # 호가 체크: 스프레드(좁아야) + 거대 매도벽 회피(매도 1~5호가 > 매수 1~5호가 × 3.0)
+        # 호가 체크: 스프레드(좁아야) + 거대 매도벽 회피(매도 1~5호가 > 매수 1~5호가 × 4.5, 2026-12-02 완화·종전 3.0)
         #  한 번의 호가 조회로 스프레드·잔량 불균형·매도 1~3호가 깊이를 모두 판단한다(호출 절감).
         obm = get_orderbook_metrics(ticker)
         if obm is None or obm["spread_pct"] > spread_limit:
