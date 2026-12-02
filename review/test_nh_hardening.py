@@ -3789,5 +3789,100 @@ class NhEtfExclusionTest(unittest.TestCase):
                          f"보유 ETF(TIGER 200) 1차 익절이 막힘: {self.orders} / {log!r}")
 
 
+class NhBuyLimitRelaxTest(unittest.TestCase):
+    """2026-12-02 원석님 요청: NH 일일 매수 한도 10 → 20 상향, 안전장치는 그대로."""
+
+    def setUp(self):
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
+            "get_nh_quote_full": nh.get_nh_quote_full, "place_order": nh.place_order,
+            "is_buy_window": nh.is_buy_window, "is_market_panic": nh.is_market_panic,
+            "check_5d_trend_and_surge": nh.check_5d_trend_and_surge,
+            "is_bounce_confirmed": nh.is_bounce_confirmed,
+            "entry_strategy_check_nh": nh.entry_strategy_check_nh,
+            "get_intraday_vwap_nh": nh.get_intraday_vwap_nh,
+            "get_adaptive_scale": nh.get_adaptive_scale,
+            "check_vi_halt_nh": nh.check_vi_halt_nh,
+        }
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_buylimit_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.DRY_RUN = True
+        for store in (nh.pending_orders, nh.parked_buy_orders, nh.unresolved_side_orders,
+                      nh.bot_managed_qty, nh.trailing_state, nh.last_order_ts):
+            store.clear()
+        nh.daily_trades.clear()
+        nh.daily_buys = 0
+        nh.daily_stop_losses = 0
+        nh.daily_stop_loss_codes.clear()
+        nh.ignored_codes.clear()
+        nh.daily_realized_pnl_krw = 0.0
+        nh.consecutive_price_failures = 0
+        nh._WARN_THROTTLE_TS.clear()
+        nh._LAST_QUOTE_DEPTH.clear()
+        nh._VWAP_CACHE.clear()
+        self.orders = []
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        nh.get_nh_quote_full = lambda code: (19_700, 20_000, 19_600, 19_650, 1_000_000)   # -1.5% 눌림
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 2.0)
+        nh.is_bounce_confirmed = lambda code, cur, pullback_volume=False: True
+        nh.get_intraday_vwap_nh = lambda code: None
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+        nh.get_adaptive_scale = lambda track=None: (1.0, "정상100%")
+        nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": False, "note": "정상(테스트 stub)"}
+        nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
+            self.orders.append((side, code, qty, reason))
+            or {"accepted": True, "filled_qty": qty, "fill_price": float(kw.get("ref_price") or 0),
+                "pending_qty": 0})
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+        for store in (nh.pending_orders, nh.parked_buy_orders, nh.unresolved_side_orders,
+                      nh.bot_managed_qty, nh.trailing_state, nh.last_order_ts):
+            store.clear()
+        nh._WARN_THROTTLE_TS.clear()
+        nh._LAST_QUOTE_DEPTH.clear()
+        nh._VWAP_CACHE.clear()
+        nh.daily_buys = 0
+
+    def _quiet(self, fn, *a, **k):
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            out = fn(*a, **k)
+        return out, buf.getvalue()
+
+    def test_daily_buys_limit_raised_to_20(self):
+        self.assertEqual(nh.MAX_DAILY_BUYS, 20, f"일일 매수 한도가 20이 아님: {nh.MAX_DAILY_BUYS}")
+        # 상향과 함께 손실 한도·손절 횟수·손절 폭 등 핵심 안전장치는 종전 값 유지
+        self.assertEqual(nh.MAX_DAILY_LOSS_KRW, -50_000, "일일 손실 한도가 바뀜")
+        self.assertEqual(nh.MAX_DAILY_STOP_LOSSES, 2, "하루 손절 중단 횟수가 바뀜")
+        self.assertAlmostEqual(nh.STOP_LOSS_PCT, -2.5, places=6, msg="손절 폭이 바뀜")
+
+    def test_buy_15th_allowed_and_20th_blocked(self):
+        """한도 경계: 종전 10회를 넘긴 15회째도 매수되고, 20회 도달 시 신규 매수가 중단된다."""
+        nh.daily_buys = 15
+        bought, log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                  [{"code": "010140", "name": "삼성중공업"}])
+        self.assertEqual(bought, 1, f"15회째 매수가 한도에 막힘: {self.orders} / {log!r}")
+        self.assertEqual([(s, c) for s, c, _, _ in self.orders], [("buy", "010140")])
+
+        nh.daily_buys = 20
+        bought, log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                  [{"code": "000660", "name": "SK하이닉스"}])
+        self.assertEqual(bought, 0, f"20회 도달 후에도 매수함: {self.orders}")
+        self.assertEqual(len(self.orders), 1, f"한도 초과 주문 발생: {self.orders}")
+
+    def test_daily_loss_limit_still_blocks_buys(self):
+        """매수 한도를 20으로 늘려도 일일 손실 -5만원 도달 시 신규 매수는 계속 중단된다."""
+        nh.daily_buys = 3
+        nh.daily_realized_pnl_krw = -50_000.0
+        bought, log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                  [{"code": "010140", "name": "삼성중공업"}])
+        self.assertEqual(bought, 0, f"손실 한도 초과인데 매수함: {self.orders}")
+        self.assertEqual(self.orders, [], f"손실 한도 초과 주문 발생: {self.orders} / {log!r}")
+
 if __name__ == "__main__":
     unittest.main()

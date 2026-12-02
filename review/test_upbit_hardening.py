@@ -2950,7 +2950,7 @@ def test_top_volume_candidates_limited_to_20_upbit():
 
 
 def test_sell_wall_blocks_entry_and_metrics_parsed_upbit():
-    """매도 1~5호가 잔량 > 매수 1~5호가 × 3.0 → [매도벽회피] 진입 스킵"""
+    """매도 1~5호가 잔량 > 매수 1~5호가 × SELL_WALL_RATIO(현행 4.5) → [매도벽회피] 진입 스킵"""
     reset()
     units = []
     for i in range(5):
@@ -2984,6 +2984,27 @@ def test_sell_wall_blocks_entry_and_metrics_parsed_upbit():
     assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
         f"매도벽 종목을 매수함: {fake.account_calls}"
     assert "[매도벽회피]" in out, out[-400:]
+
+
+def test_sell_wall_ratio_relaxed_to_4_5_upbit():
+    """2026-12-02 원석님 요청: 매도벽 회피 배수 3.0 → 4.5 (5배 이상 극단적 벽만 회피)"""
+    reset()
+    assert up.SELL_WALL_RATIO == 4.5, f"매도벽 배수가 4.5가 아님: {up.SELL_WALL_RATIO}"
+    # 4.0배 불균형은 통과(종전 3.0에서는 막혔을 물량)
+    assert up.is_sell_wall({"ask_qty_5": 4_000.0, "bid_qty_5": 1_000.0}) is False, \
+        "4.0배 매도 물량을 매도벽으로 오판"
+    # 정확히 4.5배는 경계값 — 초과만 벽으로 본다(기존 3.0 거동과 동일한 부등호)
+    assert up.is_sell_wall({"ask_qty_5": 4_500.0, "bid_qty_5": 1_000.0}) is False, \
+        "4.5배 경계값을 매도벽으로 오판"
+    assert up.is_sell_wall({"ask_qty_5": 4_600.0, "bid_qty_5": 1_000.0}) is True, \
+        "4.6배 매도벽을 통과시킴"
+    # 5배 이상 극단적 벽은 그대로 회피
+    assert up.is_sell_wall({"ask_qty_5": 5_000.0, "bid_qty_5": 1_000.0}) is True, \
+        "5배 매도벽을 통과시킴"
+    # 호가 미확인은 종전대로 벽 판단 안 함
+    assert up.is_sell_wall(None) is False
+    # 매수 잔량 0은 종전대로 벽
+    assert up.is_sell_wall({"ask_qty_5": 1_000.0, "bid_qty_5": 0.0}) is True
 
 
 def test_depth_three_times_blocks_entry_upbit():
@@ -4606,7 +4627,8 @@ if __name__ == "__main__":
         ("㉑ 30분 +1.5% 1단계 회전(2단계 감쇠)", test_time_rotation_stage1_30min_takes_1_5pct_upbit),
         ("㉑ 회전과 60분 시간청산 역할 분리", test_time_rotation_and_time_exit_coexist_upbit),
         ("㉑ 거래대금 상위 20위 정예화", test_top_volume_candidates_limited_to_20_upbit),
-        ("㉑ 매도벽(3배 불군형) 회피", test_sell_wall_blocks_entry_and_metrics_parsed_upbit),
+        ("㉑ 매도벽(극단 불균형) 회피", test_sell_wall_blocks_entry_and_metrics_parsed_upbit),
+        ("㉗ 매도벽 배수 4.5 완화·4.5배 초과만 회피", test_sell_wall_ratio_relaxed_to_4_5_upbit),
         ("㉑ 호가 깊이 주문금액 3배 방어", test_depth_three_times_blocks_entry_upbit),
         ("㉑ 트랙 A VWAP 위 진입 필터", test_vwap_above_filter_for_track_a_upbit),
         ("㉑ 익절 30분 재진입 금지·이후 허용", test_profit_exit_reentry_cooldown_30min_upbit),
