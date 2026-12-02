@@ -3617,6 +3617,55 @@ class NhEtfExclusionTest(unittest.TestCase):
             self.assertEqual(nh.new_buy_exclusion_reason(name, et), "",
                              f"개별 주도주 {name!r}를 ETF로 오판해 차단함")
 
+    # ---------------- 브랜드 fallback: 접두어 판정 ----------------
+    def test_brand_fallback_is_prefix_only_and_passes_individual_stocks(self):
+        """2026-12-02: 종목유형이 비어 있을 때 브랜드는 '접두어'만 보고, 한글 브랜드('파워')는 뒤에 한글이 붙으면 개별주로 본다."""
+        # 실제 ETF(교보악사 '파워' 포함)는 브랜드 뒤를 띄어 쓴다 → 유형 누락에도 차단돼야 한다
+        for name in ("파워 200", "파워 고배당저변동성", "파워 K-주주가치액티브",
+                     "KODEX AI전력핵심설비", "TIGER 반도체TOP10", "히어로즈 반도체TOP10",
+                     "마이다스 코리아", "KIWOOM 200", "RISE 2차전지"):
+            self.assertTrue(nh.new_buy_exclusion_reason(name, ""),
+                            f"유형 누락 시 ETF {name!r}를 브랜드로 못 걸렀음")
+        # 개별주: 브랜드 글자가 이름 앞에 와도 바로 한글이 이어지면 통과(파워로직스·파워넷)
+        for name in ("파워로직스", "파워넷", "솔브레인", "대한전선", "HPSP", "리노공업"):
+            self.assertEqual(nh.new_buy_exclusion_reason(name, ""), "",
+                             f"유형 누락 시 개별주 {name!r}를 ETF로 오판해 차단함")
+        # 접두어 판정: 이름 중간에 브랜드 글자가 들어간 종목은 브랜드로 보지 않는다(부분일치 오탐 방지)
+        for name in ("미래에셋TIGER200", "에스솔루션ACE테크", "동원BNK지주"):
+            self.assertEqual(nh.new_buy_exclusion_reason(name, ""), "",
+                             f"이름 중간의 브랜드 글자로 {name!r}를 차단함(접두어 판정 아님)")
+        # 대조: 같은 브랜드라도 접두어이고 뒤가 구분자면 ETF로 차단
+        self.assertTrue(nh.new_buy_exclusion_reason("TIGER 200", ""))
+        self.assertTrue(nh.new_buy_exclusion_reason("ACE 테크", ""))
+
+    def test_scan_carries_missing_end_type_and_buy_time_fallback_lets_individual_stock(self):
+        """네이버 응답에 stockEndType이 없으면 후보 end_type은 ''로 전달되고, 매수 직전 fallback에서도 개별주는 통과한다."""
+        base = {"closePrice": "20000", "fluctuationsRatio": 3.0, "accumulatedTradingValue": "90000"}
+        self._fake_naver([
+            dict(base, itemCode="005070", stockName="파워로직스"),          # 유형 필드 없음(개별주)
+            dict(base, itemCode="152870", stockName="파워 200"),            # 유형 필드 없음(ETF)
+            dict(base, itemCode="357780", stockName="솔브레인"),            # 유형 필드 없음(개별주)
+        ])
+        cands, log = self._quiet(nh.scan_leading_stocks, limit=50)
+        codes = sorted(c["code"] for c in cands)
+        self.assertEqual(codes, ["005070", "357780"],
+                         f"유형 누락 후보 판정이 틀림: {[(c['code'], c['name']) for c in cands]} / {log!r}")
+        self.assertTrue(all(c.get("end_type") == "" for c in cands),
+                        f"유형 누락이 후보에 ''로 전달되지 않음: {cands}")
+
+        # 매수 직전 경로(이중 방어)도 같은 판정: 파워로직스는 사고, '파워 200'은 막는다
+        #  (스캔 단계에서 같은 종목 [ETF제외] 로그가 이미 나가 30분 스로틀에 걸리므로 초기화 후 확인)
+        nh._WARN_THROTTLE_TS.clear()
+        nh.get_nh_quote_full = lambda code: (19_700, 20_000, 19_600, 19_650, 1_000_000)
+        bought, blog = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000, [
+            {"code": "005070", "name": "파워로직스"},
+            {"code": "152870", "name": "파워 200"},
+        ])
+        self.assertEqual([(s, c) for s, c, _, _ in self.orders], [("buy", "005070")],
+                         f"유형 누락 개별주 매수/ETF 차단이 틀림: {self.orders} / {blog!r}")
+        self.assertEqual(bought, 1)
+        self.assertIn("[ETF제외]", blog, f"'파워 200' 제외 로그가 없음: {blog!r}")
+
     # ---------------- 스캔 단계 제외 ----------------
     def _fake_naver(self, stocks):
         class _R:

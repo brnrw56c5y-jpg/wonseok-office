@@ -287,6 +287,10 @@ ETF_ETN_BRAND_KEYWORDS = (
     "KODEX", "TIGER", "RISE", "ACE", "SOL", "PLUS", "HANARO", "KOSEF", "KIWOOM", "TIMEFOLIO",
     "ARIRANG", "KBSTAR", "WOORI", "BNK", "FOCUS", "TREX", "마이다스", "히어로즈", "파워",
 )
+# 브랜드 글자가 한글 단어와 겹치는 토큰: '파워'는 교보악사자산운용의 실제 ETF 브랜드('파워 200'·
+#  '파워 고배당저변동성')이면서 '파워로직스'·'파워넷' 같은 개별주의 첫 글자이기도 하다.
+#  실제 ETF는 브랜드 뒤를 띄어 쓰므로, 브랜드 바로 뒤에 한글이 이어지면 개별주 이름으로 보고 통과시킨다.
+ETF_ETN_WORDLIKE_BRAND_KEYWORDS = ("파워",)
 ETF_SKIP_LOG_INTERVAL_SEC = 1800  # 같은 종목 ETF 제외 로그는 30분에 1회만(60초 순회 로그 스팸 방지)
 
 # 체결 확인 (주문 '접수'와 '체결'은 다르다) - 접수 직후 이만큼 기다렸다가 실제 체결을 조회
@@ -2583,14 +2587,21 @@ def is_market_panic() -> tuple[bool, str]:
     return False, ""
 
 
+def is_hangul_syllable(ch: str) -> bool:
+    """한글 음절(가~힣)인지. 브랜드 뒤에 한글이 바로 붙는지 판정할 때 쓴다('파워로직스' vs '파워 200')."""
+    return bool(ch) and "가" <= ch <= "힣"
+
+
 def new_buy_exclusion_reason(name, end_type=None) -> str:
     """ETF·ETN·스팩 등 '개별 주도주가 아닌 상품'이면 제외 사유 문자열, 개별주면 ''.
 
     판단 순서(2026-12-02):
       1) 네이버 `stockEndType` — 개별주는 'stock', ETF/ETN은 'etf'/'etn'. 가장 확실한 신호.
       2) 이름의 상품 유형 키워드(ETF·ETN·스팩·레버리지·인버스·합성·선물·채권) — 유형 필드가 없어도 차단.
-      3) 이름의 운용사 브랜드(KODEX·TIGER·RISE·ACE·SOL …) — 유형 필드가 없을 때만 적용.
+      3) 이름의 운용사 브랜드(KODEX·TIGER·RISE·ACE·SOL …) — 유형 필드가 없을 때만 적용하고,
+         **이름의 접두어**일 때만 브랜드로 본다(부분일치 금지: '…SOL…'·'…ACE…'가 들어간 개별주 오탐 방지).
          유형이 'stock'으로 확인된 실제 개별주는 브랜드 글자가 우연히 들어가도 통과시킨다(예: 'BNK금융지주').
+         한글 단어와 겹치는 브랜드('파워')는 뒤에 한글이 바로 이어지면 개별주로 본다('파워로직스' ↔ ETF '파워 200').
     오탐이 나면 신규 매수 후보를 놓칠 뿐이며, 보유 매도·청산은 이 함수를 타지 않는다.
     """
     et = str(end_type or "").strip().lower()
@@ -2605,8 +2616,13 @@ def new_buy_exclusion_reason(name, end_type=None) -> str:
     if et == "stock":
         return ""      # 유형이 개별주로 확인됨 → 브랜드 글자 우연 일치로 막지 않는다
     for kw in ETF_ETN_BRAND_KEYWORDS:
-        if kw.upper() in up:
-            return f"운용사 브랜드({kw})"
+        brand = kw.upper()
+        if not up.startswith(brand):
+            continue        # 접두어 판정: 이름 중간에 브랜드 글자가 우연히 들어간 개별주는 통과
+        rest = up[len(brand):]
+        if kw in ETF_ETN_WORDLIKE_BRAND_KEYWORDS and rest and is_hangul_syllable(rest[0]):
+            continue        # '파워로직스'·'파워넷' 같은 개별주(ETF는 '파워 200'처럼 띄어 쓴다)
+        return f"운용사 브랜드({kw})"
     return ""
 
 
