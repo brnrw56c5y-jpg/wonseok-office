@@ -199,12 +199,21 @@
      1차(절반) 익절·트레일링 스탑을 청산 경로에서 삭제했다. 같은 42일 50건 백테스트에서 45분 회전 청산은 -38,378원,
      이 구조는 +169,061원(승률 54.0%·PF 3.56·MDD 1.96%)이었다 — 손실의 주범은 진입이 아니라 '이익을 +0.5%에서 자르고
      손실을 -2.5%까지 열어 두는 역손익비 청산'이었다.
-     - 손절폭 `r_pct` = 1.0×ATR(14, 1시간봉), 상하한 0.5~10.0%(백테스트 50건의 0.26~14.94% 중 49건 그대로 보존).
+     - 손절폭 `r_pct` = 1.0×ATR(14, 1시간봉), 상하한 1.2~10.0%(백테스트 50건의 0.26~14.94% 중 49건 그대로 보존).
      - 손절폭은 진입 시 `trailing_state[ticker]["r_pct"]`에 고정 저장되고, ATR과 무관하게 재시작 후에도 바뀌지 않는다.
      - 기존 포지션·ATR 누락 시 자동 계산 마이그레이션(`ensure_exit_plan`): r_pct 없으면 1시간봉 ATR로 계산해 저장하고,
        이미 4시간을 넘겨 보유 중이던 이관 포지션은 이관 시점부터 4시간을 새로 준다(배포 직후 시장가 투매 방지).
        ATR을 끝내 못 구하면 기존 손절률 2.5%로 폴백한다.
      - 진입 로직(`is_uptrend_pullback_ready` 등)은 이번 작업에서 건드리지 않았다.
+- 제미나이 냉정 검증 급소 수정(2026-12-02 원석님 승인):
+ 81) 손절폭 하한 `R_PCT_MIN` 0.5% → 1.2%: 왕복 비용(수수료 0.10% + 슬리피지 0.20% = 0.30%)이
+     손절 1회 손실의 60%를 먹던 좁은 손절을 넓혀 실질 손익비 역전을 막는다(상한 10.0% 유지).
+ 82) 매수금액을 ATR 손절폭에 연동(`risk_budget_cap_for_r`): 진입 전 해당 코인의 1h ATR 손절폭 r_pct를 먼저 구해
+     `실질 손실률 = r_pct + 0.30%`로 1회 허용 손실(시드×0.35%)을 나눈 금액을 쓴다. 칸당 상한(BUDGET_PER_COIN)과
+     최소 진입금액은 그대로이고, ATR 실패는 2.5% 폴백 → 종전 risk_budget_cap(125,000원)과 동일하다.
+     동시위험 판정의 신규 포지션 예상손실도 같은 r_pct 기준(`position_risk_with_r`)으로 잰다.
+ 83) `시간청산-4h`가 순손실(가격 손익 − 왕복 수수료 < 0)로 끝나면 `stop_loss_cooldown`에 등록해 24시간
+     재진입을 막는다(일일 손절 횟수는 올리지 않음). 지연·부분 체결은 `note_time_exit_loss_fill_once()`가 첫 체결에서 1회 건다.
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
 
@@ -298,7 +307,10 @@ TARGET_R_MULT = 2.0         # 목표 = 손절폭 × 2.0 (E2)
 # ATR 손절폭(%) 상하한: ATR이 0에 가깝거나(호가·수수료에 묻힘) 폭발적으로 커지는 코인을 방어한다.
 #  백테스트 50건의 손절폭은 0.26~14.94%(평균 3.35·중앙 2.21)였고 0.5~10.0% 밖은 1건뿐이라,
 #  이 범위는 E2 결과를 사실상 그대로 보존하면서 단일 손실이 계좌를 흔드는 극단만 자른다.
-R_PCT_MIN = 0.5             # 손절폭 하한(%)
+#  2026-12-02 원석님 승인(제미나이 냉정 검증): 하한 0.5% → 1.2%.
+#   왕복 비용은 수수료 0.10% + 슬리피지 0.20% = 0.30%다. 손절폭이 0.5%면 손실 1회에 비용이 60%를 먹어
+#   실질 손익비(2R 기대)가 비용에 역전된다. 0.5% 이하 손절폭 코인은 1.2%로 넓혀 비용 비중을 25% 아래로 낮춘다.
+R_PCT_MIN = 1.2             # 손절폭 하한(%) — 왕복 비용 0.30% 대비 실질 손익비 역전 방지
 R_PCT_MAX = 10.0            # 손절폭 상한(%)
 R_PCT_FALLBACK = abs(float(STOP_LOSS_PCT))   # ATR을 못 구하면 기존 손절률(2.5%)로 폴백(1R 기준으로만 사용)
 MAX_HOLD_SEC = 4 * 3600     # 최대 보유 4시간 → 시간청산(E2)
@@ -348,6 +360,9 @@ MIN_ENTRY_BUDGET_KRW = 12_000   # 절반 익절 후 잔량 6,000원 이상을 �
 # 총 위험률(포지션 금액 대비 예상손실) = 손절 2.5% + 왕복 수수료 0.1% + 예상 슬리피지 0.2% = 2.8%
 SLIPPAGE_ASSUMED_PCT = 0.2
 TOTAL_RISK_PCT = abs(float(STOP_LOSS_PCT)) + UPBIT_ROUND_TRIP_FEE_RATE * 100.0 + SLIPPAGE_ASSUMED_PCT
+# 손절 외에 반드시 드는 비용(왕복 수수료 0.10% + 예상 슬리피지 0.20% = 0.30%).
+#  ATR 손절폭(r_pct)으로 매수금액을 정할 때 '실질 손실률 = r_pct + 이 값'으로 계산한다(2026-12-02).
+R_COST_PCT = UPBIT_ROUND_TRIP_FEE_RATE * 100.0 + SLIPPAGE_ASSUMED_PCT
 # 동시위험 B안: 3코인 최대(125,000+125,000+62,500=312,500원) × 2.8% = 8,750원 = 계좌의 0.875%
 CONCURRENT_RISK_PCT = 0.875
 CONCURRENT_POSITION_THRESHOLD = 2      # 보유+미체결 매수가 이 수 이상이면 다음 진입은 50% 할인
@@ -841,6 +856,54 @@ def seed_krw() -> float:
         return 1_000_000.0
 
 
+def risk_budget_cap_for_r(r_pct, seed: int = None, risk_pct: float = None) -> int:
+    """ATR 손절폭(r_pct)에 맞춘 리스크 기반 매수 금액 상한(2026-12-02).
+
+    고정 2.8%(손절 2.5% 가정)만 쓰면 ATR 손절폭이 넓은 코인은 실제 손실이 허용 한도를 넘고,
+    좁은 코인은 한도를 다 못 쓴다. 그래서 진입 전 코인의 1시간봉 ATR 손절폭을 먼저 구해
+    '실질 손실률 = r_pct + 왕복 비용 0.30%'로 1회 허용 손실(시드 × RISK_PER_TRADE_PCT%)을 나눈다.
+
+    예) 시드 100만원 · 거래당 0.35%(3,500원) 기준
+        r_pct 1.20% → 3,500 / 1.50% ≒ 233,333원 → 코인당 상한(BUDGET_PER_COIN 200,000원)이 적용
+        r_pct 2.50% → 3,500 / 2.80% = 125,000원(종전과 동일)
+        r_pct 5.00% → 3,500 / 5.30% ≒ 66,038원
+    ATR을 못 구해 폴백(r_pct=2.5%)이면 risk_budget_cap()과 같은 값이 되어 기존 동작이 유지된다.
+    """
+    try:
+        r = float(r_pct)
+    except (TypeError, ValueError):
+        return risk_budget_cap(seed, risk_pct)
+    if not is_finite_number(r) or r <= 0:
+        return risk_budget_cap(seed, risk_pct)
+    s_ = float(UPBIT_SEED_KRW if seed is None else seed)
+    allow = float(RISK_PER_TRADE_PCT if risk_pct is None else risk_pct)
+    loss_pct = r + float(R_COST_PCT)
+    if not is_finite_number(loss_pct) or loss_pct <= 0:
+        return risk_budget_cap(seed, risk_pct)
+    return int(round(s_ * (allow / 100.0) / (loss_pct / 100.0)))
+
+
+def position_risk_with_r(amount_krw, r_pct) -> float:
+    """포지션 금액의 예상 최대손실(원) = 금액 × (ATR 손절폭 r_pct + 왕복 비용 0.30%).
+
+    ATR 손절폭을 아는 신규 진입은 고정 TOTAL_RISK_PCT(2.8%) 대신 실제 손절폭으로 위험을 잰다.
+    r_pct를 모르면 position_risk_krw()로 폴백한다.
+    """
+    try:
+        amt = float(amount_krw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not is_finite_number(amt) or amt <= 0:
+        return 0.0
+    try:
+        r = float(r_pct)
+    except (TypeError, ValueError):
+        return position_risk_krw(amt)
+    if not is_finite_number(r) or r <= 0:
+        return position_risk_krw(amt)
+    return amt * (r + float(R_COST_PCT)) / 100.0
+
+
 def risk_entry_floor_krw() -> int:
     """신규 진입을 시도할 수 있는 최소 예수금 = min(코인당 한도, 리스크 상한)."""
     return int(min(float(BUDGET_PER_COIN), float(risk_budget_cap())))
@@ -1306,6 +1369,8 @@ def reconcile_closed_order_with_balance(ticker: str, info: dict) -> tuple:
         if side == "sell":
             # 주문조회가 안 돼 잔고 대사로 체결을 확정한 익절 청산도 30분 재진입 잠금 대상(부이 #361-2·#426)
             note_profit_exit_fill_once(ticker, info)
+            # 손실 시간청산이 지연 체결로 확정되면 24시간 재진입 금지(2026-12-02)
+            note_time_exit_loss_fill_once(ticker, info)
         print(f"[잔고대사] {ticker} {side} 주문조회 불가 → 잔고 변화로 체결 {applied:.8f} 확인·반영")
     return True, applied
 
@@ -2391,6 +2456,8 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
         if side == "sell":
             # 익절(목표익절·트레일링·1차익절·회전) 매도가 지연·부분 체결로 확정된 경우도 30분 재진입 잠금(부이 #361-2·#426)
             note_profit_exit_fill_once(ticker, info)
+            # 손실 시간청산이 지연·부분 체결로 확정된 경우 24시간 재진입 금지(2026-12-02)
+            note_time_exit_loss_fill_once(ticker, info)
     info["filled_qty"] = already + applied
     remain = q.get("remaining_qty")
     if remain is None:
@@ -4322,7 +4389,21 @@ def monitor_positions(managed_positions: dict):
         # ③ 시간청산: 최대 4시간 보유 후 청산(E2)
         if elapsed >= MAX_HOLD_SEC:
             print(f"⏱️ {ticker} 시간청산(4시간 경과 {elapsed / 60.0:.0f}분, {pnl:+.2f}%) -> 전량 매도")
-            _sell(qty, f"시간청산-4h {pnl:+.2f}%")
+            res = _sell(qty, f"시간청산-4h {pnl:+.2f}%")
+            # 2026-12-02(원석님 승인): 시간청산이 '순손실'로 끝난 코인은 24시간 재진입 금지에 등록한다.
+            #  손절(-1R)은 count_stop_loss_once가 쿨다운을 걸지만 시간청산은 그 경로를 지나지 않아
+            #  180초 뒤 같은 코인을 다시 사는 연속 손실이 열려 있었다. 즉시 체결이면 지금 걸고,
+            #  지연·부분 체결이면 pending에 표시해 첫 체결 확인 때 1회 걸린다.
+            if time_exit_is_loss(pnl):
+                if res.get("filled_qty", 0) > 0:
+                    note_time_exit_loss_cooldown(ticker, pnl)
+                elif res.get("accepted") or res.get("uncertain"):
+                    info = pending_orders.get(ticker)
+                    if isinstance(info, dict):
+                        info["time_exit_loss"] = True
+                        info["time_exit_loss_pct"] = float(pnl)
+                        print(f"[시간청산손실지연] {ticker} 손실 시간청산 주문 미체결 → 잔량 추적, 첫 체결 확인 시 "
+                              f"{int(STOP_LOSS_COOLDOWN_SEC // 3600)}시간 재진입 금지 적용")
             continue
 
         if not st.get("exit_wait_logged"):
@@ -4674,6 +4755,58 @@ def note_profit_exit(ticker: str) -> None:
     profit_exit_ts[ticker] = time.time()
 
 
+def time_exit_is_loss(pnl, fee_pct: float = None) -> bool:
+    """시간청산 손익률이 '순손실'인지 판단한다(2026-12-02).
+
+    가격 손익이 0보다 작으면 당연히 손실이고, 0%보다 조금 위여도 왕복 수수료(0.10%)를 빼면
+    실제로는 손실인 경우가 있다. 이 봇은 그 둘을 모두 '손실 시간청산'으로 본다(같은 코인을 곧바로
+    다시 사는 연속 손실을 막는 쪽으로 보수적으로 판단). 비정상 값은 False(쿨다운 안 검).
+    """
+    try:
+        p = float(pnl)
+    except (TypeError, ValueError):
+        return False
+    if not is_finite_number(p):
+        return False
+    fee = float(UPBIT_ROUND_TRIP_FEE_RATE * 100.0 if fee_pct is None else fee_pct)
+    return (p - fee) < 0
+
+
+def note_time_exit_loss_cooldown(ticker: str, pnl=None) -> None:
+    """시간청산이 손실로 끝난 코인을 24시간 재진입 금지(stop_loss_cooldown)에 등록한다(2026-12-02).
+
+    손절(-1R)과 달리 일일 손절 횟수(daily_stop_losses)는 올리지 않는다. 진입 자체를 막는
+    stop_loss_cooldown만 공유해, 시간청산 직후 180초 뒤 같은 코인을 다시 사는 연속 손실을 막는다.
+    """
+    stop_loss_cooldown[ticker] = time.time() + STOP_LOSS_COOLDOWN_SEC
+    try:
+        label = f" {float(pnl):+.2f}%" if pnl is not None and is_finite_number(float(pnl)) else ""
+    except (TypeError, ValueError):
+        label = ""
+    print(f"🔒 [시간청산손실쿨다운] {ticker} 시간청산{label} 순손실 청산 → "
+          f"{int(STOP_LOSS_COOLDOWN_SEC // 3600)}시간 재진입 금지(같은 코인 연속 손실 방지)")
+
+
+def note_time_exit_loss_fill_once(ticker: str, info: dict) -> bool:
+    """손실 시간청산 매도가 '지연·부분 체결'로 뒤늦게 확정되면 24시간 재진입 금지를 1회 건한다.
+
+    monitor_positions가 시간청산 주문을 냈는데 즉시 체결이 안 돼 pending으로 남은 경우,
+    info["time_exit_loss"] 표시를 보고 첫 체결 확인 시점에 쿨다운을 걸게 한다.
+    반환: 이번에 쿨다운을 걸었으면 True.
+    """
+    if not isinstance(info, dict):
+        return False
+    if str(info.get("side") or "") != "sell":
+        return False
+    if not info.get("time_exit_loss"):
+        return False
+    if info.get("time_exit_loss_counted"):
+        return False
+    info["time_exit_loss_counted"] = True
+    note_time_exit_loss_cooldown(ticker, info.get("time_exit_loss_pct"))
+    return True
+
+
 # 익절로 마감한 매도 사유(지연 체결에서 재진입 잠금을 걸 대상)
 PROFIT_EXIT_REASON_KEYS = ("목표익절", "트레일링", "1차익절", "기회비용회전")
 
@@ -4870,8 +5003,21 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         adaptive_scale, adaptive_label = adaptive_cache[track]
         track_label = f"{track}·{reason_tag} · {adaptive_label}"
         # 지시서 4-1: base/리스크 한도 중 작은 값에 (변동성·적응) 배수를 '한 번만' 적용해 이중 축소를 막는다.
+        # 2026-12-02(원석님 승인): 매수금액을 고정 2.8%가 아니라 이 코인의 1h ATR 손절폭 기준으로 정한다.
+        #  진입 전에 r_pct를 먼저 구해 'r_pct + 왕복비용 0.30%'로 1회 허용 손실(시드×0.35%)에 맞춘다.
+        #  ATR 실패(build_exit_plan None)면 R_PCT_FALLBACK(2.5%) → risk_budget_cap()과 같은 125,000원으로 안전 폴백.
+        est_price = float(df["close"].iloc[-1]) if len(df) else 0.0
+        entry_exit_plan = build_exit_plan(ticker, est_price if is_finite_price(est_price) else None)
+        plan_r_pct = float(entry_exit_plan["r_pct"]) if entry_exit_plan is not None else float(R_PCT_FALLBACK)
         base_budget = BUDGET_PER_COIN * track_scale
-        effective_budget = int(min(base_budget, risk_budget_cap()) * min(vol_scale, adaptive_scale))
+        risk_cap = risk_budget_cap_for_r(plan_r_pct)
+        effective_budget = int(min(base_budget, risk_cap) * min(vol_scale, adaptive_scale))
+        fixed_risk_cap = risk_budget_cap()
+        if abs(risk_cap - fixed_risk_cap) > max(1, int(fixed_risk_cap * 0.01)):
+            print(f"[사이징] {ticker} 1h ATR 손절 {plan_r_pct:.2f}% + 비용 {R_COST_PCT:.2f}% = 실질 "
+                  f"{plan_r_pct + R_COST_PCT:.2f}% → 1회 허용손실 "
+                  f"{seed_krw() * RISK_PER_TRADE_PCT / 100.0:,.0f}원 기준 상한 {risk_cap:,}원"
+                  f"(고정 2.8% 기준 {fixed_risk_cap:,}원)")
         # 2순위 동시위험 B안: 보유+미체결 매수가 2개 이상이면 이번 진입은 50% 할인(125,000 → 62,500원)
         risk_snap = open_risk_snapshot(managed_positions)
         discount_note = ""
@@ -4890,7 +5036,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             print(f"[최소진입] {ticker} 예산 {effective_budget:,}원 < {MIN_ENTRY_BUDGET_KRW:,}원 "
                   f"(절반 익절 후 잔량 {MIN_HALF_TP_REMAINDER_KRW:,}원 보장 불가) → 스킵")
             continue
-        risk_add = position_risk_krw(effective_budget)
+        risk_add = position_risk_with_r(effective_budget, plan_r_pct)
         if risk_snap["risk_krw"] + risk_add > risk_snap["cap_krw"] + 1e-6:
             print(f"[동시위험한도] 보유+미체결 예상손실 {risk_snap['risk_krw']:,.0f}원 + 신규 {risk_add:,.0f}원 > "
                   f"계좌 {CONCURRENT_RISK_PCT:.3f}% 상한 {risk_snap['cap_krw']:,.0f}원 → {ticker} 신규 매수 스킵"
@@ -4906,8 +5052,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
                   f"< 주문 {order_budget:,}원 × {DEPTH_COVER_MULT:.1f} = {order_budget * DEPTH_COVER_MULT:,.0f}원 → 스킵")
             continue
         print(f"⚡ [{now_kst().strftime('%H:%M:%S')}] [{track_label}{discount_note}] {ticker} "
-              f"(1h 20EMA{'↑' if uptrend_1h else '↓'}, 변동성x{vol_scale}) -> {order_budget:,}원 매수")
-        est_price = float(df["close"].iloc[-1])
+              f"(1h 20EMA{'↑' if uptrend_1h else '↓'}, 변동성x{vol_scale}, 손절 {plan_r_pct:.2f}%) -> {order_budget:,}원 매수")
         if not is_finite_price(est_price):
             if quote_failure_should_stop(ticker, "추정가 비정상"):
                 break
@@ -4928,9 +5073,8 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         for stale_key in ("time_exit_logged", "grace_used", "grace_logged", "exit_migrated",
                           "exit_plan_logged", "exit_fallback_logged", "exit_wait_logged"):
             st.pop(stale_key, None)
-        # 청산 계획(-1R/+2R): 진입 시점의 1시간봉 ATR(14)로 손절폭을 고정한다.
-        #  못 구하면 여기서는 비워 두고 monitor_positions가 폴백(2.5%)·재시도로 처리한다.
-        exit_plan = build_exit_plan(ticker, est_price)
+        # 청산 계획(-1R/+2R): 사이징 단계에서 이미 구한 계획을 그대로 쓴다(1시간봉 ATR 재조회 없음).
+        exit_plan = entry_exit_plan
         if exit_plan is not None:
             st["r_pct"] = float(exit_plan["r_pct"])
             st["atr_1h_pct"] = float(exit_plan["atr_1h_pct"])

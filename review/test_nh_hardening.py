@@ -2916,7 +2916,8 @@ class NhReferencePatchTest(unittest.TestCase):
         self.assertIn("[VI발동제외]", log, f"VI 제외 로그가 없음: {log[-300:]}")
 
     def test_scan_blocks_entry_when_vi_unknown(self):
-        """챗GPT 지적(2026-12-02): VI 상태 미확인은 '기존 필터 유지'가 아니라 신규 진입 차단(fail-closed)."""
+        """챗GPT 지적(2026-12-02): 실전(USE_MOCK=False)은 VI 미확인을 '기존 필터 유지'가 아니라 신규 진입 차단(fail-closed)."""
+        nh.USE_MOCK = False   # 2026-12-02: VI 미확인 차단은 실전 전용(모의는 통과 — test_scan_allows_entry_when_vi_unknown_in_mock)
         nh.get_nh_quote_full = lambda code: (9_850, 10_000, 9_800, 9_840, 1_000_000)
         nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
         nh.is_bounce_confirmed = lambda code, cur, pullback_volume=False: True
@@ -2932,8 +2933,49 @@ class NhReferencePatchTest(unittest.TestCase):
             self.assertEqual(self.sold, [], f"VI 미확인인데 주문을 넣음({note}): {self.sold}")
             self.assertIn("[VI미확인차단]", log, f"VI 미확인 차단 로그가 없음({note}): {log[-300:]}")
 
+    def test_scan_allows_entry_when_vi_unknown_in_mock(self):
+        """모의투자(USE_MOCK=True)는 VI 조회가 막혀 늘 unknown → 매수를 막지 않는다(2026-12-02 원석님 승인).
+
+        실전(USE_MOCK=False)은 종전대로 fail-closed, VI '발동(halted)'은 모의에서도 계속 제외한다.
+        """
+        nh.USE_MOCK = True
+        if hasattr(nh, "_VI_WARN_BY_CODE"):
+            nh._VI_WARN_BY_CODE.clear()
+        nh.get_nh_quote_full = lambda code: (9_850, 10_000, 9_800, 9_840, 1_000_000)
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
+        nh.is_bounce_confirmed = lambda code, cur, pullback_volume=False: True
+        nh.get_intraday_vwap_nh = lambda code: None
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+        nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": True, "note": "vi_type_code 필드 없음(모의)"}
+        bought, log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                  [{"code": "005930", "name": "삼성전자"}])
+        self.assertEqual(bought, 1, f"모의투자에서 VI 미확인으로 매수가 막힘: {log[-400:]}")
+        self.assertTrue([s for s in self.sold if s[0] == "buy" and s[1] == "005930"], self.sold)
+        self.assertIn("[VI미확인-모의통과]", log, f"모의 통과 로그가 없음: {log[-300:]}")
+        self.assertNotIn("[VI미확인차단]", log, "모의인데 fail-closed 차단 로그가 남음")
+
+        # VI '발동(halted)'은 모의에서도 신규 매수 제외
+        nh.check_vi_halt_nh = lambda code: {"halted": True, "unknown": False, "note": "VI발동(KRX, vi_type_code=1)"}
+        self.sold.clear()
+        bought2, log2 = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                    [{"code": "000660", "name": "SK하이닉스"}])
+        self.assertEqual(bought2, 0, f"VI 발동 종목을 모의에서 매수함: {log2[-300:]}")
+        self.assertIn("[VI발동제외]", log2, log2[-300:])
+
+        # 실전(USE_MOCK=False)은 여전히 fail-closed
+        nh.USE_MOCK = False
+        if hasattr(nh, "_VI_WARN_BY_CODE"):
+            nh._VI_WARN_BY_CODE.clear()
+        nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": True, "note": "vi_type_code 필드 없음"}
+        self.sold.clear()
+        bought3, log3 = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                    [{"code": "005930", "name": "삼성전자"}])
+        self.assertEqual(bought3, 0, f"실전에서 VI 미확인을 통과시킴: {log3[-400:]}")
+        self.assertIn("[VI미확인차단]", log3, log3[-300:])
+
     def test_vi_unknown_block_does_not_stop_sell_monitoring(self):
-        """신규 진입만 막고, 보유 종목 손절·트레일링 매도 감시는 계속 돈다."""
+        """신규 진입만 막고, 보유 종목 손절·트레일링 매도 감시는 계속 돈다(실전 USE_MOCK=False)."""
+        nh.USE_MOCK = False
         if hasattr(nh, "_VI_WARN_BY_CODE"):
             nh._VI_WARN_BY_CODE.clear()
         nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": True, "note": "vi_type_code 필드 없음"}

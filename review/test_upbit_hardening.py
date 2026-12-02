@@ -1184,10 +1184,11 @@ def test_trail_floor_saved_and_never_retreats():
 
 
 def test_atr_exit_plan_helpers_upbit():
-    """청산 계획 헬퍼: 1시간봉 ATR(14) → R%, 0.5~10% 클램프, ATR 실패는 None·폴백"""
+    """청산 계획 헬퍼: 1시간봉 ATR(14) → R%, 1.2~10% 클램프, ATR 실패는 None·폴백"""
     reset()
     assert (up.ATR_1H_PERIOD, up.ATR_STOP_MULT, up.TARGET_R_MULT) == (14, 1.0, 2.0)
-    assert (up.R_PCT_MIN, up.R_PCT_MAX, up.MAX_HOLD_SEC) == (0.5, 10.0, 14_400)
+    assert (up.R_PCT_MIN, up.R_PCT_MAX, up.MAX_HOLD_SEC) == (1.2, 10.0, 14_400)
+    assert abs(up.R_COST_PCT - 0.3) < 1e-9, up.R_COST_PCT
     # 고저폭 200원(가격 10,000) 1시간봉 20개 → TR=200 → ATR=200 → 2.00%
     bars = BarsDF([10_000.0] * 20, width=100.0)
     atr_pct = up.compute_atr_1h_pct("KRW-A", 10_000.0, df=bars)
@@ -1199,7 +1200,8 @@ def test_atr_exit_plan_helpers_upbit():
     high_px = up.compute_atr_1h_pct("KRW-A", 20_000.0, df=bars)
     assert high_px is not None and abs(high_px - 1.0) < 0.05, high_px
     # 상하한·비정상
-    assert up.clamp_r_pct(0.05) == 0.5, up.clamp_r_pct(0.05)
+    assert up.clamp_r_pct(0.05) == 1.2, up.clamp_r_pct(0.05)
+    assert up.clamp_r_pct(1.5) == 1.5, up.clamp_r_pct(1.5)
     assert up.clamp_r_pct(30.0) == 10.0, up.clamp_r_pct(30.0)
     assert up.clamp_r_pct(float("nan")) == 2.5, up.clamp_r_pct(float("nan"))
     assert up.clamp_r_pct(None) == 2.5, up.clamp_r_pct(None)
@@ -2209,13 +2211,25 @@ class BarsDF(dict):
         return self._n
 
 
-def _scan_stubs(ticker, series, price, width=2.0):
-    """scan_and_buy가 진입 판단까지 도달하도록 필요한 외부 함수를 모두 스텁한다."""
+def _scan_stubs(ticker, series, price, width=2.0, exit_r_pct=2.5, real_exit_plan=False):
+    """scan_and_buy가 진입 판단까지 도달하도록 필요한 외부 함수를 모두 스텁한다.
+
+    exit_r_pct: 사이징이 쓰는 1h ATR 손절폭(%)을 고정한다. 기본 2.5는 종전 고정 2.8%
+      (손절 2.5 + 비용 0.3)과 같은 값이라 금액 산식 검증 기대값이 그대로 유지된다.
+      None이면 build_exit_plan이 None(=ATR 실패) → 2.5% 폴백 경로를 탄다.
+    real_exit_plan: True면 실제 build_exit_plan(1h ATR 계산)을 쓴다.
+    """
     orig = {n: getattr(up, n) for n in (
         "analyze_1h_regime", "is_uptrend_pullback_ready", "get_orderbook_spread_pct",
         "is_btc_panic", "get_adaptive_scale", "is_us_open_volatility_window",
         "calc_wilder_rsi", "is_downtrend_bounce_ready", "check_btc_crash_cooldown",
         "get_orderbook_metrics", "is_night_defense_window")}
+    if not real_exit_plan:
+        orig["build_exit_plan"] = up.build_exit_plan
+        up.build_exit_plan = lambda t, ref_price=None, df=None: (
+            None if exit_r_pct is None else
+            {"r_pct": float(exit_r_pct), "atr_1h_pct": float(exit_r_pct),
+             "target_r": 2.0, "clamped": False})
     orig_ohlcv = _pyupbit.get_ohlcv
     _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: BarsDF(series, width)
     _pyupbit.get_current_price = lambda t: price
@@ -2262,7 +2276,7 @@ def test_scan_entry_filter_passes_and_stores_exit_plan():
     price = series[-1]
     fake = FakeUpbit(cash=1_000_000.0, price=price)
     up.upbit = fake
-    restore = _scan_stubs("KRW-MJ", series, price)
+    restore = _scan_stubs("KRW-MJ", series, price, real_exit_plan=True)
     try:
         bought = up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-MJ"])
     finally:
@@ -3251,12 +3265,13 @@ def test_night_defense_halves_entry_upbit():
     up.upbit = fake2
     restore = _scan_stubs("KRW-N2", series, price)
     up.is_night_defense_window = lambda now=None: True
-    orig_rbc = up.risk_budget_cap
-    up.risk_budget_cap = lambda seed=None, risk_pct=None: 19_999
+    # 사이징은 ATR 손절폭 기반 risk_budget_cap_for_r을 쓴다(2026-12-02) → 그 함수를 스텁
+    orig_rbc = up.risk_budget_cap_for_r
+    up.risk_budget_cap_for_r = lambda r_pct=None, seed=None, risk_pct=None: 19_999
     try:
         out2 = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-N2"]))
     finally:
-        up.risk_budget_cap = orig_rbc
+        up.risk_budget_cap_for_r = orig_rbc
         restore()
     assert not [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
         f"야간 반비중으로 12,000원 미달인데 진입함: {fake2.account_calls}"
@@ -4404,6 +4419,214 @@ def test_log_rotation_keeps_disk_bounded_upbit():
         up.LOG_MAX_BYTES, up.LOG_BACKUPS = old_max, old_backups
 
 
+# =====================================================================
+# 2026-12-02 제미나이 냉정 검증 급소 3종(ATR 사이징·시간청산 손실 쿨다운)
+# =====================================================================
+def test_risk_budget_cap_for_r_sizes_with_atr_stop_upbit():
+    """매수금액 상한을 'r_pct + 왕복비용 0.30%'로 계산한다(손실 한도 3,500원 고정)."""
+    reset()
+    assert abs(up.TOTAL_RISK_PCT - 2.8) < 1e-9, up.TOTAL_RISK_PCT
+    assert up.risk_budget_cap() == 125_000, up.risk_budget_cap()
+    # 고정 2.5% 손절 → 종전과 같은 125,000원(하위 호환)
+    assert up.risk_budget_cap_for_r(2.5) == 125_000, up.risk_budget_cap_for_r(2.5)
+    # 1.2% → 3,500 ÷ 1.50% = 233,333원(칸 상한 200,000원이 실제로 적용됨)
+    assert up.risk_budget_cap_for_r(1.2) == 233_333, up.risk_budget_cap_for_r(1.2)
+    # 5.0% → 3,500 ÷ 5.30% = 66,038원
+    assert up.risk_budget_cap_for_r(5.0) == 66_038, up.risk_budget_cap_for_r(5.0)
+    # 비정상·ATR 실패 → 고정 2.8% 기준(안전 폴백)
+    for bad in (None, "abc", float("nan"), float("inf"), 0, -1.0):
+        assert up.risk_budget_cap_for_r(bad) == 125_000, f"비정상 r_pct({bad!r}) 폴백 오류"
+    # 시드·허용손실 인자 반영
+    assert up.risk_budget_cap_for_r(2.5, seed=2_000_000) == 250_000
+    assert up.risk_budget_cap_for_r(2.5, risk_pct=0.7) == 250_000
+    # 예상손실 = 금액 × (r + 0.30%)
+    assert abs(up.position_risk_with_r(125_000, 2.5) - 3_500) < 1e-6
+    assert abs(up.position_risk_with_r(200_000, 1.2) - 3_000) < 1e-6
+    assert abs(up.position_risk_with_r(125_000, 5.0) - 6_625) < 1e-6
+    assert abs(up.position_risk_with_r(125_000, None) - 3_500) < 1e-6, "r 미상은 고정 2.8%로 폴백"
+
+
+def test_scan_sizes_entry_by_atr_stop_upbit():
+    """진입 금액이 1h ATR 손절폭에 따라 조절된다 — 좁으면 칸 상한까지, 넓으면 줄어든다."""
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    # ① 좁은 손절 1.2% → 계산상 233,333원이나 칸당 상한 200,000원
+    reset()
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-SZ1", series, price, exit_r_pct=1.2)
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-SZ1"]))
+    finally:
+        restore()
+    buys = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"]
+    assert buys, f"ATR 1.2%에서 진입 자체가 막힘: {out[-400:]}"
+    assert abs(float(buys[0][2]) - 200_000) <= 1, f"칸 상한 200,000원이 아님: {buys[0]}"
+    st = up.trailing_state.get("KRW-SZ1") or {}
+    assert abs(float(st.get("entry_krw") or 0) - 200_000) <= 1, st
+    assert abs(float(st.get("r_pct") or 0) - 1.2) < 1e-9, st
+    assert "[사이징]" in out, f"사이징 근거 로그가 없음: {out[-500:]}"
+    # ② 넓은 손절 5.0% → 66,038원(3,500 ÷ 5.30%)
+    reset()
+    fake2 = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake2
+    restore = _scan_stubs("KRW-SZ2", series, price, exit_r_pct=5.0)
+    try:
+        capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-SZ2"]))
+    finally:
+        restore()
+    buys2 = [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "buy"]
+    assert buys2, "ATR 5.0%에서 진입이 막힘"
+    assert abs(float(buys2[0][2]) - 66_038) <= 1, f"넓은 손절 사이징 오류: {buys2[0]}"
+    # ③ 손익비 확인: 1회 진입의 예상손실이 허용 한도(3,500원)를 넘지 않는다
+    for amount, r in ((200_000.0, 1.2), (66_038.0, 5.0)):
+        assert up.position_risk_with_r(amount, r) <= 3_500 + 1.0, (amount, r)
+
+
+def test_scan_sizes_with_fallback_when_atr_missing_upbit():
+    """ATR 조회 실패 → 2.5% 폴백으로 매수금액 125,000원(종전과 동일)·진입은 막지 않는다."""
+    reset()
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-SZ3", series, price, exit_r_pct=None)
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-SZ3"]))
+    finally:
+        restore()
+    buys = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"]
+    assert buys, f"ATR 실패라고 진입을 막음(안전 폴백이어야 함): {out[-400:]}"
+    assert abs(float(buys[0][2]) - 125_000) <= 1, f"ATR 실패 폴백 금액이 다름: {buys[0]}"
+    st = up.trailing_state.get("KRW-SZ3") or {}
+    assert "r_pct" not in st, f"ATR을 못 구했는데 r_pct를 고정 저장함: {st}"
+    assert "ATR 계산 불가" in out, out[-400:]
+
+
+def test_concurrent_risk_uses_atr_stop_pct_upbit():
+    """동시위험 판정도 신규 진입의 실제 손절폭(r+0.30%)으로 잰다(고정 2.8% 과대계상 방지)."""
+    reset()
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    up.bot_managed_qty["KRW-P1"] = 0.1
+    _trk_entry("KRW-P1", "A", 125_000)          # 기존 위험 125,000×2.8% = 3,500원
+    managed = {"KRW-P1": {"qty": 0.1, "avg_price": 1_250_000.0}}
+    restore = _scan_stubs("KRW-CR", series, price, exit_r_pct=1.2)
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy(managed, {}, 1_000_000, tickers=["KRW-CR"]))
+    finally:
+        restore()
+    # 200,000×1.5% = 3,000원 → 기존 3,500 + 3,000 = 6,500 ≤ 8,750원(통과).
+    # 고정 2.8%로 쟀다면 200,000×2.8% = 5,600 → 9,100원으로 잘못 막혔을 것이다.
+    buys = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "buy"]
+    assert buys, f"실제 위험이 한도 안인데 동시위험으로 막힘: {out[-600:]}"
+    assert "[동시위험한도]" not in out, out[-600:]
+
+
+def test_time_exit_is_loss_judges_net_of_fee_upbit():
+    """시간청산 손실 판정: 가격 손익 − 왕복 수수료 0.10% < 0 이면 순손실."""
+    reset()
+    assert up.time_exit_is_loss(-0.01) is True
+    assert up.time_exit_is_loss(0.0) is True          # 수수료 빼면 -0.10%
+    assert up.time_exit_is_loss(0.05) is True         # +0.05% − 0.10% = -0.05%
+    assert up.time_exit_is_loss(0.10) is False        # 본전
+    assert up.time_exit_is_loss(0.5) is False
+    for bad in (None, "abc", float("nan")):
+        assert up.time_exit_is_loss(bad) is False, bad
+
+
+def test_time_exit_loss_sets_24h_cooldown_upbit():
+    """시간청산이 순손실이면 24시간 재진입 금지 — 즉시 체결·익절 예외·일일 손절 횟수 불변."""
+    # ① -1.0% 시간청산 → 쿨다운 24시간
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"H": [100.0, 1000.0]}, price=990.0)
+    up.upbit = fake
+    quotes({"KRW-H": 990.0})
+    up.bot_managed_qty["KRW-H"] = 100.0
+    up.trailing_state["KRW-H"] = {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time(),
+                                  "hold_base_ts": time.time() - up.MAX_HOLD_SEC - 5, "r_pct": 1.2}
+    pos = {"KRW-H": {"qty": 100.0, "avg_price": 1000.0}}
+    out = capture_stdout(lambda: up.monitor_positions(pos))
+    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert sells, f"4시간 경과인데 시간청산 없음: {fake.account_calls}"
+    until = up.stop_loss_cooldown.get("KRW-H")
+    assert until, f"손실 시간청산인데 24시간 재진입 금지가 없음: {out[-400:]}"
+    assert until - time.time() > up.STOP_LOSS_COOLDOWN_SEC - 60, until - time.time()
+    assert "[시간청산손실쿨다운]" in out, out[-400:]
+    assert up.daily_stop_losses == 0, "시간청산은 일일 손절 횟수를 올리지 않는다"
+    # 재시작해도 유지되게 상태 파일에 저장된다(실제 루프는 monitor_positions 직후 save_state를 부른다)
+    up.save_state(up.today_str_now())
+    saved = read_state()
+    assert "KRW-H" in (saved.get("stop_loss_cooldown") or {}), "쿨다운이 상태 파일에 없음"
+    # 쿨다운 중에는 같은 코인을 다시 사지 않는다
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    fake2 = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake2
+    restore = _scan_stubs("KRW-H", series, price)
+    try:
+        bought = up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-H"])
+    finally:
+        restore()
+    assert bought == 0, "쿨다운 중인 코인을 다시 매수함"
+    assert not [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "buy"]
+
+    # ② 가격 손익 +0.05%도 수수료 빼면 순손실 → 쿨다운
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"H2": [100.0, 1000.0]}, price=1000.5)
+    up.upbit = fake
+    quotes({"KRW-H2": 1000.5})
+    up.bot_managed_qty["KRW-H2"] = 100.0
+    up.trailing_state["KRW-H2"] = {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time(),
+                                   "hold_base_ts": time.time() - up.MAX_HOLD_SEC - 5, "r_pct": 1.2}
+    capture_stdout(lambda: up.monitor_positions({"KRW-H2": {"qty": 100.0, "avg_price": 1000.0}}))
+    assert up.stop_loss_cooldown.get("KRW-H2"), "수수료 반영 순손실(+0.05%)인데 쿨다운이 없음"
+
+    # ③ +0.5% 시간청산은 수수료 빼도 이익 → 쿨다운 없음
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"H3": [100.0, 1000.0]}, price=1005.0)
+    up.upbit = fake
+    quotes({"KRW-H3": 1005.0})
+    up.bot_managed_qty["KRW-H3"] = 100.0
+    up.trailing_state["KRW-H3"] = {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time(),
+                                   "hold_base_ts": time.time() - up.MAX_HOLD_SEC - 5, "r_pct": 1.2}
+    out3 = capture_stdout(lambda: up.monitor_positions({"KRW-H3": {"qty": 100.0, "avg_price": 1000.0}}))
+    assert any("시간청산-4h" in str(t) for t in up.daily_trades), out3[-300:]
+    assert "KRW-H3" not in up.stop_loss_cooldown, "이익 시간청산인데 재진입 금지가 걸림"
+    assert up.profit_reentry_blocked("KRW-H3") is False, "시간청산은 익절 30분 잠금 대상이 아니다"
+
+
+def test_time_exit_loss_delayed_fill_sets_cooldown_upbit():
+    """손실 시간청산 주문이 미체결로 남았다가 체결 확정되면 그때 24시간 재진입 금지를 건다."""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"HD": [10.0, 1000.0]}, price=990.0)
+    fake.sell_behavior = "none"
+    up.upbit = fake
+    quotes({"KRW-HD": 990.0})
+    up.bot_managed_qty["KRW-HD"] = 10.0
+    up.trailing_state["KRW-HD"] = {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time(),
+                                   "hold_base_ts": time.time() - up.MAX_HOLD_SEC - 5, "r_pct": 1.2}
+    pos = {"KRW-HD": {"qty": 10.0, "avg_price": 1000.0}}
+    out = capture_stdout(lambda: up.monitor_positions(pos))
+    info = up.pending_orders.get("KRW-HD")
+    assert info is not None, f"시간청산 매도가 pending에 남지 않음: {out[-400:]}"
+    assert info.get("time_exit_loss") is True, info
+    assert "KRW-HD" not in up.stop_loss_cooldown, "아직 미체결인데 쿨다운이 걸림"
+    assert "[시간청산손실지연]" in out, out[-400:]
+    fake.fill_order(info["order_no"], 10.0)
+    out2 = capture_stdout(lambda: up.reconcile_pending_orders(pos))
+    until = up.stop_loss_cooldown.get("KRW-HD")
+    assert until and until - time.time() > up.STOP_LOSS_COOLDOWN_SEC - 60, \
+        f"지연 체결된 손실 시간청산에 쿨다운이 안 걸림: {out2[-400:]}"
+    assert "시간청산손실쿨다운" in out2, out2[-400:]
+
+
 if __name__ == "__main__":
     tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
         ("⑱ RSI 마지막 봉 NaN → None(fail-closed)", test_calc_wilder_rsi_nan_last_bar_is_none_upbit),
@@ -4567,6 +4790,17 @@ if __name__ == "__main__":
          test_delayed_target_or_trailing_fill_sets_profit_lock_upbit),
         ("㉙ 평단·체결가 미상 매도 → 손익미반영 경고·신규 매수 보류",
          test_sell_fill_without_avg_price_blocks_new_buys_upbit),
+        ("㉚ ATR 손절폭 연동 매수금액 상한(risk_budget_cap_for_r)",
+         test_risk_budget_cap_for_r_sizes_with_atr_stop_upbit),
+        ("㉚ 진입 금액이 1h ATR 손절폭에 따라 조절(좁으면 상한·넓으면 축소)",
+         test_scan_sizes_entry_by_atr_stop_upbit),
+        ("㉚ ATR 실패 → 2.5% 폴백 125,000원·진입 유지",
+         test_scan_sizes_with_fallback_when_atr_missing_upbit),
+        ("㉚ 동시위험도 실제 손절폭(r+0.30%)으로 계산",
+         test_concurrent_risk_uses_atr_stop_pct_upbit),
+        ("㉚ 시간청산 손실 판정(수수료 0.10% 차감)", test_time_exit_is_loss_judges_net_of_fee_upbit),
+        ("㉚ 손실 시간청산 → 24시간 재진입 금지", test_time_exit_loss_sets_24h_cooldown_upbit),
+        ("㉚ 손실 시간청산 지연 체결 → 그때 쿨다운", test_time_exit_loss_delayed_fill_sets_cooldown_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

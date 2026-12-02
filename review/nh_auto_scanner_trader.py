@@ -4285,11 +4285,20 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             continue
         # VI(변동성완화장치)·정리매매 종목은 신규 매수 제외(2026-12-01). 단일가매매 구간 진입은 미체결·중복주문 위험이 크다.
         #  실제 응답(UNT)의 vi_type_code·sltr_yn만 보고, 필드가 없거나 조회 실패면 신규 진입을 막는다([VI미확인차단], fail-closed).
+        #  2026-12-02 원석님 승인(제미나이 검증): 모의투자(USE_MOCK=True)는 VI 조회가 막혀 늘 unknown이 나므로
+        #   이 차단이 모든 매수를 막는다 → 모의는 통과(실전 USE_MOCK=False는 종전대로 fail-closed 차단).
         vi = check_vi_halt_nh(code)
         if vi["halted"]:
             print(f"[VI발동제외] {c.get('name', code)}({code}) {vi['note']} → 신규 매수 스킵(보유 감시·매도는 정상)")
             continue
-        if vi["unknown"]:
+        if USE_MOCK and vi["unknown"]:
+            # 모의투자에서만 보이는 경고(실전은 아래 fail-closed 차단). 로그 폭주를 막기 위해 종목별 간격을 둔다.
+            now_ts = time.time()
+            if now_ts - float(_VI_WARN_BY_CODE.get(code, 0) or 0) >= VI_UNKNOWN_LOG_INTERVAL_SEC:
+                print(f"[VI미확인-모의통과] {c.get('name', code)}({code}) {vi['note']} → "
+                      f"모의투자(USE_MOCK)이므로 신규 매수 진행(실전은 fail-closed 차단)")
+                _VI_WARN_BY_CODE[code] = now_ts
+        if (not USE_MOCK) and vi["unknown"]:
             # 2026-12-02 챗GPT 지적: VI 상태를 확인하지 못하면 신규 진입을 막는다(fail-closed).
             #  매도·손절·트레일링은 monitor_positions가 별도로 돌므로 이 차단과 무관하게 계속된다.
             now_ts = time.time()
