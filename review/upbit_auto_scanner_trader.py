@@ -566,6 +566,9 @@ def save_state(last_day_str: str):
     try:
         with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+            # 원자적 교체 전에 디스크에 확실히 내려보낸다: 전원·프로세스 중단 시 빈 파일/꼬리 잘림 방지
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_file, path)
     except Exception as e:
         # fail-closed: 저장 실패를 삼키고 계속 주문하면 재시작 시 주문 의도가 사라진다 → 상위로 전파해 정지

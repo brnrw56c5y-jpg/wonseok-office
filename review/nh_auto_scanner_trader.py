@@ -425,6 +425,9 @@ def save_state(last_day_str: str):
     try:
         with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+            # 원자적 교체 전에 디스크에 확실히 내려보낸다: 전원·프로세스 중단 시 빈 파일/꼬리 잘림 방지
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_file, STATE_FILE)
     except Exception as e:
         # fail-closed: 저장 실패를 삼키고 계속 주문하면 재시작 시 주문 의도가 사라진다 → 상위로 전파해 정지
@@ -2988,6 +2991,7 @@ def check_vi_halt_nh(code: str) -> dict:
 NH_HOLDING_CODE_RE = re.compile(r"^\d{6}$")          # 보유 종목코드: KRX 6자리 숫자
 NH_CASH_FIELDS = ("orr_pbl_amt2", "orr_pbl_amt1", "drn_pbl_amt", "ord_psbl_cash", "dca", "dnca_tot_amt")
 NH_QTY_FIELDS = ("rsdl_qty", "itg_bnc_qty", "hldg_qty", "bnc_qty")
+_ghost_zero_noted = set()   # D+2 결제 전 전량매도(유령 잔고) 정정 로그를 코드당 1회만 남긴다
 NH_AVG_PRICE_FIELDS = ("phs_pr", "pchs_avg_pric", "avg_pchs_pr")
 
 
@@ -3155,13 +3159,35 @@ def get_holdings_and_cash() -> tuple[dict, int]:
         if not qty_values:
             print(f"[잔고불완전] {code} 보유수량 필드({', '.join(NH_QTY_FIELDS)})가 없음 → 이번 순회 보류")
             raise RuntimeError(f"잔고 행 수량 필드 없음({code})")
-        # 종전과 동일한 선택 순서: 값이 있는 첫 수량(0인 필드는 건너뛰고 다음 필드)
+        # D+2 결제 전 '전량 매도 미결제' 행은 보유 0주다(2026-12-02 유령 잔고 버그 수정).
+        #  NH 잔고는 11-30 매수·12-01 전량 매도한 종목도 itg_bnc_qty=2, ny_stl_qty=-2, rsdl_qty=0으로
+        #  계속 내려준다(VM 실응답: 281820 케이씨텍 2주·214450 파마리서치 1주). 종전 폴백은 여기서
+        #  itg_bnc_qty(통합잔고수량)를 골라 실제 0주를 보유로 착각했고, 그 유령 종목이 시작 시
+        #  '수동 이관'으로 ignored_codes에 다시 등록돼 스캔에서 계속 빠졌다.
+        #  rsdl_qty(잔량)가 0인데 ny_stl_qty(미결제)가 음수면 '팔았고 결제만 남았다'는 뜻이므로 0주로 본다.
+        #  ny_stl_qty가 비정상 값이면 0주로 단정하지 않고(숨은 보유를 놓칠 수 있음) 이번 순회를 보류한다.
+        rsdl_val = qty_values.get("rsdl_qty")
+        ny_stl_raw = item.get("ny_stl_qty")
+        ny_stl_present = ny_stl_raw is not None and str(ny_stl_raw).strip() != ""
+        ny_stl_val = None
+        if ny_stl_present:
+            ny_stl_val = _parse_nh_number(ny_stl_raw)
+            if ny_stl_val is None:
+                print(f"[잔고불완전] {code} 미결제수량 ny_stl_qty={ny_stl_raw!r} → 유한한 수치가 아님 → 이번 순회 보류")
+                raise RuntimeError(f"잔고 행 미결제수량 비정상({code}: ny_stl_qty={ny_stl_raw!r})")
         qty_val = 0.0
-        for f in NH_QTY_FIELDS:
-            v = qty_values.get(f)
-            if v and v > 0:
-                qty_val = v
-                break
+        if rsdl_val == 0 and ny_stl_val is not None and ny_stl_val < 0:
+            if code not in _ghost_zero_noted:
+                _ghost_zero_noted.add(code)
+                print(f"[잔고정정] {code} 잔량 0·미결제 매도 {ny_stl_val:g}주(D+2 결제 전) → 보유 0주로 처리"
+                      f"(itg_bnc_qty={item.get('itg_bnc_qty')!r} 폴백 안 함)")
+        else:
+            # 종전과 동일한 선택 순서: 값이 있는 첫 수량(0인 필드는 건너뛰고 다음 필드)
+            for f in NH_QTY_FIELDS:
+                v = qty_values.get(f)
+                if v and v > 0:
+                    qty_val = v
+                    break
         avg_values_dbg = {f: item.get(f) for f in NH_AVG_PRICE_FIELDS if f in item}
         avg_val = 0.0
         for f in NH_AVG_PRICE_FIELDS:

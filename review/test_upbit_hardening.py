@@ -298,12 +298,29 @@ class FakeDF:
 
 TMP_STATE = os.path.join(tempfile.gettempdir(), f"bot_state_upbit_hardening_{os.getpid()}.json")
 TMP_LOCK_DIR = tempfile.mkdtemp(prefix="upbit_lock_")
+# 로그도 임시 경로로 격리한다(2026-12-02): 종전에는 reset()이 LOG_DIR을 그대로 두어 테스트가 만든
+#  청산·학습 로그가 실운영 logs/upbit_exit_log.jsonl·upbit_learning_log.jsonl에 직접 쌓였고,
+#  그 가짜 티커(KRW-Z·KRW-PF·KRW-OK2·KRW-NP 등)가 봇 집계(summarize_exit_log·최근 승패)를 부풀렸다.
+TMP_LOG_DIR = pathlib.Path(tempfile.mkdtemp(prefix="upbit_logs_hardening_"))
+
+
+def _clean_test_logs():
+    for name in ("upbit_exit_log.jsonl", "upbit_learning_log.jsonl"):
+        p = TMP_LOG_DIR / name
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
 
 
 def reset():
     for p in (TMP_STATE, f"{TMP_STATE}.tmp"):
         if os.path.exists(p):
             os.remove(p)
+    _clean_test_logs()
+    up.LOG_DIR = TMP_LOG_DIR   # 로그는 임시 경로로 격리 — 실운영 logs/를 건드리지 않는다
     up.STATE_FILE = TMP_STATE
     up.LOCK_FILE = os.path.join(TMP_LOCK_DIR, "upbit_bot.lock")   # 실제 봇 잠금과 간섭 없게 분리
     up.DRY_RUN = False
@@ -1418,7 +1435,7 @@ def test_log_dir_is_path_and_learning_log_written():
     finally:
         up.LOG_DIR = orig
     assert isinstance(up.LOG_DIR, pathlib.Path), f"LOG_DIR가 Path가 아님: {type(up.LOG_DIR)}"
-    assert up.LOG_DIR == pathlib.Path(up.BASE_DIR) / "logs", up.LOG_DIR
+    assert up.LOG_DIR == TMP_LOG_DIR, f"테스트 로그 경로가 임시 경로가 아님(실운영 logs/ 오염): {up.LOG_DIR}"
     assert 'BASE_DIR / "logs"' not in inspect.getsource(up.record_learning_outcome)
 
 

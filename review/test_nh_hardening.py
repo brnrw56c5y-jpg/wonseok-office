@@ -3884,5 +3884,139 @@ class NhBuyLimitRelaxTest(unittest.TestCase):
         self.assertEqual(bought, 0, f"손실 한도 초과인데 매수함: {self.orders}")
         self.assertEqual(self.orders, [], f"손실 한도 초과 주문 발생: {self.orders} / {log!r}")
 
+class NhGhostZeroBalanceTest(unittest.TestCase):
+    """D+2 결제 전 전량매도(유령 잔고) 행을 보유로 착각하지 않는다(2026-12-02 실계좌 버그).
+
+    VM 원본 응답(2026-12-02 16:1x)에서 11-30 매수·12-01 전량 매도한 281820 케이씨텍 2주와
+    214450 파마리서치 1주가 `itg_bnc_qty=2/1, ny_stl_qty=-2/-1, rsdl_qty=0`으로 계속 내려왔고,
+    종전 파서는 rsdl_qty가 0이면 itg_bnc_qty로 폴백해 실제 0주를 보유로 착각했다(재시작 때마다
+    '수동 이관'으로 ignored_codes에 재등록 → 해당 종목 영구 제외).
+    """
+
+    class _Meta:
+        def __init__(self, cts=None, cts_flag="N", has_next=False):
+            self.cts, self.cts_flag, self.has_next = cts, cts_flag, has_next
+
+    def setUp(self):
+        self.orig = {"DRY_RUN": nh.DRY_RUN, "call": nh.call, "status_of": nh.status_of,
+                     "LOG_DIR": nh.LOG_DIR}
+        nh.DRY_RUN = False
+        nh.status_of = lambda res: (res.get("rsp_cd"), res.get("rsp_msg"))
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_ghost_")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        getattr(nh, "_ghost_zero_noted", set()).clear()
+
+    def tearDown(self):
+        nh.DRY_RUN = self.orig["DRY_RUN"]
+        nh.call = self.orig["call"]
+        nh.status_of = self.orig["status_of"]
+        nh.LOG_DIR = self.orig["LOG_DIR"]
+        getattr(nh, "_ghost_zero_noted", set()).clear()
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _stub(self, rows, o0=None):
+        res = {"Output_0": o0 if o0 is not None else {"orr_pbl_amt2": 1_000_000},
+               "Output_1": rows, "rsp_cd": "00166", "rsp_msg": "조회가 완료되었습니다."}
+        nh.call = (lambda endpoint, params, *a, **k:
+                   (res, self._Meta(None, "N", False)) if k.get("want_meta") else res)
+
+    def _quiet(self, fn, *a, **k):
+        buf = io.StringIO()
+        err = None
+        from contextlib import redirect_stdout
+        with redirect_stdout(buf):
+            try:
+                out = fn(*a, **k)
+            except Exception as e:  # noqa: BLE001
+                out, err = None, e
+        return out, buf.getvalue(), err
+
+    def test_full_sell_unsettled_rows_are_not_holdings(self):
+        """rsdl_qty=0·ny_stl_qty<0 행은 itg_bnc_qty가 살아 있어도 보유 0주."""
+        self._stub([
+            {"iem_nm": "SK하이닉스", "iem_cd": "000660", "itg_bnc_qty": 1.0, "ny_stl_qty": 0.0,
+             "rsdl_qty": 1.0, "phs_pr": 2_919_000},
+            {"iem_nm": "파마리서치", "iem_cd": "214450", "itg_bnc_qty": 1.0, "ny_stl_qty": -1.0,
+             "rsdl_qty": 0.0, "phs_pr": 280_500},
+            {"iem_nm": "케이씨텍", "iem_cd": "281820", "itg_bnc_qty": 2.0, "ny_stl_qty": -2.0,
+             "rsdl_qty": 0.0, "phs_pr": 92_300},
+        ])
+        holdings, cash = nh.get_holdings_and_cash()
+        self.assertEqual(sorted(holdings), ["000660"], f"유령 잔고를 보유로 넣음: {holdings}")
+        self.assertEqual(holdings["000660"]["qty"], 1)
+        self.assertEqual(cash, 1_000_000)
+
+    def test_ghost_correction_log_printed_once(self):
+        """유령 정정 로그는 코드당 1회만 남긴다(순회마다 찍히는 로그 폭증 방지)."""
+        rows = [{"iem_cd": "281820", "itg_bnc_qty": 2.0, "ny_stl_qty": -2.0, "rsdl_qty": 0.0,
+                 "phs_pr": 92_300}]
+        self._stub(rows)
+        _, first, err1 = self._quiet(nh.get_holdings_and_cash)
+        self.assertIsNone(err1, first)
+        self.assertIn("[잔고정정] 281820", first)
+        _, second, err2 = self._quiet(nh.get_holdings_and_cash)
+        self.assertIsNone(err2, second)
+        self.assertNotIn("[잔고정정]", second, "같은 코드 정정 로그가 반복 출력됨")
+
+    def test_partial_sell_keeps_remaining_and_positive_settlement(self):
+        """일부만 팔아 잔량이 남는 행은 잔량 그대로, 미결제가 +면 종전과 동일하게 0주."""
+        self._stub([
+            # 어제 5주 보유 중 2주 매도(미결제) → 잔량 3주는 보유
+            {"iem_cd": "005930", "itg_bnc_qty": 5.0, "ny_stl_qty": -2.0, "rsdl_qty": 3.0,
+             "phs_pr": 70_000},
+            # 오늘 16주 매수·전량 매도(미결제 +16) → 종전대로 보유 아님
+            {"iem_cd": "001440", "itg_bnc_qty": 0.0, "ny_stl_qty": 16.0, "rsdl_qty": 0.0,
+             "phs_pr": 20_650},
+            # 실응답의 '종목코드 빈 매도측 행' → 건너뜀
+            {"iem_nm": "", "iem_cd": "", "itg_bnc_qty": 0.0, "ny_stl_qty": -16.0, "rsdl_qty": 0.0,
+             "phs_pr": 0},
+        ])
+        holdings, _ = nh.get_holdings_and_cash()
+        self.assertEqual(sorted(holdings), ["005930"], f"행 처리 오류: {holdings}")
+        self.assertEqual(holdings["005930"]["qty"], 3)
+
+    def test_rsdl_zero_without_ny_stl_keeps_old_fallback(self):
+        """ny_stl_qty가 아예 없는 행은 종전 규칙(다음 수량 필드) 그대로 둔다(회귀 방지)."""
+        self._stub([{"iem_cd": "005930", "rsdl_qty": "0", "itg_bnc_qty": "5", "phs_pr": "10,000"}])
+        holdings, _ = nh.get_holdings_and_cash()
+        self.assertEqual(holdings.get("005930", {}).get("qty"), 5, f"종전 폴백이 바뀜: {holdings}")
+
+    def test_bad_ny_stl_qty_halts_cycle(self):
+        """미결제수량이 비정상 값이면 0주로 단정하지 않고 이번 순회를 보류한다(fail-closed)."""
+        for bad in ("abc", "nan", "inf", True):
+            self._stub([{"iem_cd": "281820", "itg_bnc_qty": 2.0, "ny_stl_qty": bad, "rsdl_qty": 0.0,
+                         "phs_pr": 92_300}])
+            _, out, err = self._quiet(nh.get_holdings_and_cash)
+            self.assertIsInstance(err, RuntimeError, f"비정상 ny_stl_qty({bad!r})를 통과시킴: {out[-300:]}")
+
+    def test_vm_snapshot_20261202_page1_shapes(self):
+        """2026-12-02 VM 원본 응답 모양 그대로: 결제된 실보유 3종목만 남는다."""
+        self._stub([
+            {"iem_nm": "SK하이닉스", "iem_cd": "000660", "itg_bnc_qty": 1.0, "ny_stl_qty": 0.0,
+             "rsdl_qty": 1.0, "phs_pr": 2_919_000},
+            {"iem_nm": "대한전선", "iem_cd": "001440", "itg_bnc_qty": 0.0, "ny_stl_qty": 16.0,
+             "rsdl_qty": 0.0, "phs_pr": 20_650},
+            {"iem_nm": "", "iem_cd": "", "itg_bnc_qty": 0.0, "ny_stl_qty": -16.0, "rsdl_qty": 0.0,
+             "phs_pr": 0},
+            {"iem_nm": "삼성전자", "iem_cd": "005930", "itg_bnc_qty": 25.0, "ny_stl_qty": 0.0,
+             "rsdl_qty": 25.0, "phs_pr": 334_600},
+            {"iem_nm": "LS ELECTRIC", "iem_cd": "010120", "itg_bnc_qty": 0.0, "ny_stl_qty": 4.0,
+             "rsdl_qty": 0.0, "phs_pr": 152_700},
+            {"iem_nm": "", "iem_cd": "", "itg_bnc_qty": 0.0, "ny_stl_qty": -4.0, "rsdl_qty": 0.0,
+             "phs_pr": 0},
+            {"iem_nm": "파마리서치", "iem_cd": "214450", "itg_bnc_qty": 1.0, "ny_stl_qty": -1.0,
+             "rsdl_qty": 0.0, "phs_pr": 280_500},
+            {"iem_nm": "케이씨텍", "iem_cd": "281820", "itg_bnc_qty": 2.0, "ny_stl_qty": -2.0,
+             "rsdl_qty": 0.0, "phs_pr": 92_300},
+            {"iem_nm": "HD현대일렉트릭", "iem_cd": "402340", "itg_bnc_qty": 1.0, "ny_stl_qty": 0.0,
+             "rsdl_qty": 1.0, "phs_pr": 2_234_000},
+        ])
+        holdings, _ = nh.get_holdings_and_cash()
+        self.assertEqual(sorted(holdings), ["000660", "005930", "402340"], f"VM 응답 해석 오류: {holdings}")
+        self.assertEqual({c: h["qty"] for c, h in holdings.items()},
+                         {"000660": 1, "005930": 25, "402340": 1})
+
+
 if __name__ == "__main__":
     unittest.main()
