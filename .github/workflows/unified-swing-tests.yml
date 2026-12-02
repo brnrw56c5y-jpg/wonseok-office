@@ -18,6 +18,21 @@ jobs:
           python-version: "3.11"
       - name: Compile new modules
         run: python -m py_compile review/unified_swing_core.py review/backtest_unified_swing.py review/test_unified_swing_core.py
-      - name: Run isolated unit tests
+      - name: Run new isolated unit tests
         working-directory: review
         run: python -m unittest -v test_unified_swing_core.py
+      - name: Run existing NH safety regression suite
+        working-directory: review
+        run: python test_bot_safety.py
+      - name: Run existing NH hardening regression suite
+        working-directory: review
+        run: python test_nh_hardening.py
+      - name: Run existing Upbit hardening regression suite
+        working-directory: review
+        run: python test_upbit_hardening.py
+      - name: Run existing NXT isolated regression suite
+        working-directory: review
+        run: python -m unittest -v test_nh_nxt_afterhours.py
+      - name: Run existing Upbit lead-lag regression suite
+        working-directory: review
+        run: python -m unittest -v test_upbit_lead_lag_scalper.py
