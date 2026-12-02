@@ -6,7 +6,9 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from market_data_backtest import (\n    add_features, simulate_portfolio, run_swing_grid, run_intraday_grid\n)
+from market_data_backtest import (
+    add_features, simulate_portfolio, run_swing_grid, run_intraday_grid
+)
 
 
 class MarketBacktestTests(unittest.TestCase):
