@@ -11,7 +11,6 @@ import numpy as np
 import pandas as pd
 import requests
 import FinanceDataReader as fdr
-import yfinance as yf
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "market_data" / "cache"
@@ -31,10 +30,7 @@ def upbit_get(path, params=None):
 
 def latest_krx_date():
     today = datetime.now(KST).date()
-    frame = yf.Ticker("^KS11").history(
-        start=(today - timedelta(days=10)).isoformat(), end=(today + timedelta(days=1)).isoformat(),
-        auto_adjust=True, timeout=15
-    )
+    frame = fdr.DataReader("KS11", (today - timedelta(days=10)).isoformat(), today.isoformat())
     if frame is None or frame.empty:
         raise RuntimeError("Yahoo Finance KOSPI index data unavailable")
     return pd.Timestamp(frame.index[-1]).strftime("%Y%m%d")
@@ -64,11 +60,10 @@ def fetch_krx_daily(symbols, start, end):
     frames, errors = {}, []
     for ticker, market in symbols:
         try:
-            suffix = ".KS" if market == "KOSPI" else ".KQ"
-            f = yf.Ticker(f"{ticker}{suffix}").history(
-                start=f"{start[:4]}-{start[4:6]}-{start[6:]}",
-                end=f"{end[:4]}-{end[4:6]}-{end[6:]}",
-                auto_adjust=True, timeout=15
+            f = fdr.DataReader(
+                f"NAVER:{ticker}",
+                f"{start[:4]}-{start[4:6]}-{start[6:]}",
+                f"{end[:4]}-{end[4:6]}-{end[6:]}"
             )
             if f is None or f.empty:
                 errors.append(f"{ticker}:empty")
@@ -549,10 +544,7 @@ def run():
         krx_frames = {}
         for market in ("KOSPI", "KOSDAQ"):
             benchmark_symbol = "KS11" if market == "KOSPI" else "KQ11"
-            yahoo_index = "^KS11" if market == "KOSPI" else "^KQ11"
-            bench_frame = yf.Ticker(yahoo_index).history(
-                start=start_iso, end=end_iso, auto_adjust=True, timeout=15
-            )
+            bench_frame = fdr.DataReader(benchmark_symbol, start_iso, end_iso)
             if bench_frame is None or bench_frame.empty:
                 errors.append(f"{market}: benchmark unavailable")
                 continue
