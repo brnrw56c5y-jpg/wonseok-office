@@ -387,7 +387,11 @@ def run():
     DATA.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
     errors, results, coverage = [], [], {}
-    end = latest_krx_date()
+    try:
+        end = latest_krx_date()
+    except Exception as exc:
+        end = (datetime.now(KST).date() - timedelta(days=1)).strftime("%Y%m%d")
+        errors.append(f"KRX latest date:{type(exc).__name__}:{exc}")
     end_date = datetime.strptime(end, "%Y%m%d").date()
     start = (end_date - timedelta(days=1100)).strftime("%Y%m%d")
     start_iso = f"{start[:4]}-{start[4:6]}-{start[6:]}"
