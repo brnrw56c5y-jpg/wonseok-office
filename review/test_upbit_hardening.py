@@ -309,6 +309,7 @@ def reset():
     up.DRY_RUN = False
     up.DRY_RUN_ALLOW_ACCOUNT_READ = False
     up.API_CALL_TRANSPORT = None
+    up._CLIENT_OPEN_ORDER_WARNED = False   # 미체결조회 경고 1회 제한 플래그도 테스트 간 초기화
     up.API_THROTTLE = up.ApiThrottle(0.0)   # 테스트에서는 호출 간 최소 간격 대기 없이(실제 sleep 금지)
     up.ORDER_FILL_WAIT_SEC = 0.0
     up.ORDER_FILL_RETRY_INTERVAL_SEC = 0.0
@@ -4328,8 +4329,121 @@ def test_max_daily_buys_is_50_and_blocks_scan_upbit():
     assert up.scan_and_buy({}, {}, 10_000_000) == 0, "한도 도달인데 신규 매수 순회가 돌아감"
 
 
+class Pyupbit0233SigClient:
+    """pyupbit 0.2.33 `Upbit`의 get_order 시그니처를 그대로 흉내낸 클라이언트.
+
+    `get_order(state="wait")`처럼 ticker_or_uuid 없이 호출하면 실서버와 같은 TypeError가 난다.
+    전체 미체결 목록 메서드(get_orders)는 없다.
+    """
+
+    def __init__(self):
+        self.order_calls = []
+
+    def get_order(self, ticker_or_uuid, state="wait", page=1, limit=100, contain_req=False):
+        self.order_calls.append((ticker_or_uuid, state))
+        return {}
+
+
+def test_fetch_open_orders_no_client_typeerror_warning():
+    """회귀(2026-12-02 VM 로그): pyupbit 0.2.33에서 `get_order(state=...)` TypeError를 내던 호출을 없애고
+
+    서명 GET /v1/orders/open 한 번으로 미체결 목록을 받는다(실패 호출 0회·경고 0건)."""
+    reset()
+    client = Pyupbit0233SigClient()
+    up.upbit = client
+    calls = []
+    row = {"uuid": "u-open-1", "market": "KRW-OPEN", "side": "bid", "state": "wait",
+           "volume": "10", "executed_volume": "0", "remaining_volume": "10",
+           "identifier": "SUB-B-KRW-OPEN-1-abcd", "created_at": iso(time.time())}
+
+    def transport(method, path, params):
+        calls.append((method, path, dict(params)))
+        return [row]
+
+    up.API_CALL_TRANSPORT = transport
+    got = {}
+    out = _capture("fetch", lambda: got.update(rows=up.fetch_open_orders()))
+    rows = got.get("rows")
+    assert rows == [row], f"서명 조회로 미체결 목록을 받지 못함: {rows}"
+    assert calls == [("get", "/v1/orders/open", {"state": "wait"})], \
+        f"미체결 목록이 정확히 1회 호출이 아님(실패 호출 잔존?): {calls}"
+    assert client.order_calls == [], f"전체 목록 조회에 단건용 get_order를 씀: {client.order_calls}"
+    assert "클라이언트 조회 불가" not in out and "TypeError" not in out, f"TypeError 경고가 남음: {out}"
+
+
+def test_fetch_open_orders_client_list_failure_warns_once_then_signed():
+    """클라이언트 목록 조회가 실패해도 서명 조회로 넘어가고, 경고는 프로세스당 1회만 남긴다."""
+    reset()
+
+    class BrokenListClient(Pyupbit0233SigClient):
+        def get_orders(self, state=None, **kwargs):
+            raise RuntimeError("목록 조회 미지원")
+
+    up.upbit = BrokenListClient()
+    up.API_CALL_TRANSPORT = lambda method, path, params: []
+    first = _capture("1회차", lambda: up.fetch_open_orders())
+    second = _capture("2회차", lambda: up.fetch_open_orders())
+    assert first.count("[미체결조회] 클라이언트 목록 조회 실패") == 1, f"1회차 경고 누락/중복: {first}"
+    assert "클라이언트 목록 조회 실패" not in second, f"매 순회 같은 경고를 반복함: {second}"
+
+
+def test_fetch_open_orders_signed_failure_returns_none_without_crash():
+    """서명 조회도 실패하면 None을 돌려 저장된 기록으로 진행한다(기존 동작 유지·예외 전파 없음)."""
+    reset()
+    up.upbit = Pyupbit0233SigClient()
+
+    def transport(method, path, params):
+        raise RuntimeError("업비트 서버 오류 503")
+
+    up.API_CALL_TRANSPORT = transport
+    seen = {}
+    log = _capture("실패", lambda: seen.update(rows=up.fetch_open_orders()))
+    assert seen.get("rows") is None, f"조회 실패인데 목록을 돌려줌: {seen}"
+    assert "[미체결조회오류]" in log, f"조회 실패 안내가 없음: {log}"
+    assert up.sync_open_orders_from_account() == 0, "조회 실패인데 pending을 복원함"
+
+
+def test_sync_open_orders_from_signed_list_keeps_stop_loss_metadata():
+    """서명 목록 조회 경로로도 손절 표식(identifier -SL-) pending 복원이 그대로 동작한다."""
+    reset()
+    up.upbit = Pyupbit0233SigClient()
+    sl_id = "SUB-SL-KRW-SL-1796000000000-abcd"
+    up.API_CALL_TRANSPORT = lambda method, path, params: [
+        {"uuid": "u-sl-1", "market": "KRW-SL", "side": "ask", "state": "wait",
+         "volume": "3", "executed_volume": "0", "remaining_volume": "3",
+         "identifier": sl_id, "created_at": iso(time.time())},
+    ]
+    assert up.sync_open_orders_from_account() == 1, "미체결 복원 건수 불일치"
+    info = up.pending_orders.get("KRW-SL") or {}
+    assert info.get("side") == "sell" and info.get("is_stop_loss") is True, f"손절 표식 유실: {info}"
+    assert info.get("intent_id") == sl_id and float(info.get("remaining_qty")) == 3.0, f"복원 메타 불일치: {info}"
+
+
+def test_query_upbit_order_single_order_path_unchanged():
+    """단일 주문 조회는 pyupbit 시그니처에 맞춰 주문번호를 위치 인자로 넘긴다(변경 없음)."""
+    reset()
+
+    class SingleOrderClient(Pyupbit0233SigClient):
+        def get_order(self, ticker_or_uuid, state="wait", page=1, limit=100, contain_req=False):
+            self.order_calls.append((ticker_or_uuid, state))
+            return {"uuid": ticker_or_uuid, "state": "done", "executed_volume": "2",
+                    "remaining_volume": "0", "price": "2000",
+                    "trades": [{"price": "1000", "volume": "2"}]}
+
+    client = SingleOrderClient()
+    up.upbit = client
+    q = up.query_upbit_order("u-42", "buy", 2.0)
+    assert q is not None and q["filled_qty"] == 2.0 and q["fill_price"] == 1000.0, f"단건 조회 결과 오류: {q}"
+    assert client.order_calls and client.order_calls[0][0] == "u-42", f"주문번호를 위치 인자로 넘기지 않음: {client.order_calls}"
+
+
 if __name__ == "__main__":
     tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
+        ("⑰ 미체결조회: pyupbit TypeError 없이 서명 GET 1회", test_fetch_open_orders_no_client_typeerror_warning),
+        ("⑰ 미체결조회: 클라이언트 실패 → 서명 조회·경고 1회", test_fetch_open_orders_client_list_failure_warns_once_then_signed),
+        ("⑰ 미체결조회: 서명 조회 실패 → None·예외 없음", test_fetch_open_orders_signed_failure_returns_none_without_crash),
+        ("⑰ 미체결조회: 서명 목록으로 손절 메타 복원", test_sync_open_orders_from_signed_list_keeps_stop_loss_metadata),
+        ("⑰ 단일 주문 조회 경로 유지", test_query_upbit_order_single_order_path_unchanged),
         ("⑬ cancel_wait을 잔량 0으로 보지 않음", test_cancel_wait_is_not_zero_remaining),
         ("⑬ 취소 진행중(cancel_wait)이면 매도 보류", test_sell_blocked_while_buy_cancel_wait),
         ("⑬ 주문상세·목록 모두 미확인 → 추적 보존", test_buy_cancel_unconfirmed_keeps_pending),

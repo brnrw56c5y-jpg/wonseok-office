@@ -1075,25 +1075,49 @@ def _normalize_order_rows(res):
     return None
 
 
+_CLIENT_OPEN_ORDER_WARNED = False   # 클라이언트 목록 조회 실패 경고는 프로세스당 1회만(로그 스팸 방지)
+
+
+def _client_open_orders():
+    """클라이언트에서 계좌 전체 미체결 목록을 받아본다(지원하는 클라이언트만).
+
+    pyupbit 0.2.x의 `Upbit.get_order()`는 `ticker_or_uuid`(시장 또는 주문번호)가 필수라
+    `state`만 넘기면 매 순회 `TypeError: Upbit.get_order() missing 1 required positional
+    argument: 'ticker_or_uuid'`로 실패했다(2026-12-02 VM 로그). 전체 미체결 목록을 한 번에
+    돌려주는 메서드(`get_orders`)가 있을 때만 쓰고, 없으면 None을 돌려 서명 조회로 넘긴다.
+    """
+    global _CLIENT_OPEN_ORDER_WARNED
+    fn = getattr(upbit, "get_orders", None)
+    if not callable(fn):
+        return None
+    try:
+        return _normalize_order_rows(fn(state="wait"))
+    except Exception as e:
+        if not _CLIENT_OPEN_ORDER_WARNED:
+            _CLIENT_OPEN_ORDER_WARNED = True
+            print(f"[미체결조회] 클라이언트 목록 조회 실패({type(e).__name__}: {e}) → 서명 조회 사용(이후 경고 생략)")
+        return None
+
+
 def fetch_open_orders():
     """계좌의 미체결 주문 목록(가능하면). 조회 불가면 None
 
-    pyupbit.get_order는 시장/주문번호가 필수라 `state`만으로는 TypeError가 난다.
-    그럴 때는 GET /v1/orders/open을 직접 서명 호출해 미체결 목록을 가져온다(identifier 대사에 필요).
+    경로: ① 클라이언트가 전체 미체결 목록 조회를 지원하면 그 결과(모의·구버전 클라이언트)
+          ② 서명 GET `/v1/orders/open` — 운영 표준 경로(한 번의 호출로 전 시장 미체결).
+    단일 주문 조회(주문번호·identifier)는 `query_upbit_order`/`query_order_by_intent`가 맡는다.
     """
     if not account_access_allowed() or not upbit:
         print("[DRY_RUN] 계좌 미체결 주문 조회 생략")
         return None
-    rows = None
-    try:
-        rows = _normalize_order_rows(upbit.get_order(state="wait"))
-    except Exception as e:
-        print(f"[미체결조회] 클라이언트 조회 불가({type(e).__name__}: {e}) → 직접 서명 조회로 대체")
+    rows = _client_open_orders()
     if rows is None:
         try:
             rows = _normalize_order_rows(upbit_api_call("get", "/v1/orders/open", {"state": "wait"}))
         except Exception as e:
             print(f"[미체결조회오류] 업비트 미체결 주문 조회 실패(무시하고 저장된 기록으로 진행): {e}")
+            return None
+        if rows is None:
+            print("[미체결조회오류] 업비트 미체결 주문 응답을 해석할 수 없음(무시하고 저장된 기록으로 진행)")
             return None
     return rows
 
