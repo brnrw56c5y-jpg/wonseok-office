@@ -1,0 +1,23 @@
+name: Unified swing paper tests
+
+on:
+  push:
+    branches:
+      - feature/unified-swing-paper-20261202
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  paper-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile new modules
+        run: python -m py_compile review/unified_swing_core.py review/backtest_unified_swing.py review/test_unified_swing_core.py
+      - name: Run isolated unit tests
+        working-directory: review
+        run: python -m unittest -v test_unified_swing_core.py
