@@ -56,12 +56,12 @@ class MarketBacktestTests(unittest.TestCase):
     def test_costs_reduce_net_performance(self):
         f = self.make_frame()
         no_cost, no_trades, _ = simulate_portfolio(
-            {"TEST": f}, label="no_cost", cost_roundtrip=0,
-            slippage_roundtrip=0, min_turnover=0
+            {"TEST": f}, label="no_cost", fee_rt=0,
+            slip_rt=0, min_turnover=0
         )
         with_cost, with_trades, _ = simulate_portfolio(
-            {"TEST": f}, label="with_cost", cost_roundtrip=0.004,
-            slippage_roundtrip=0.002, min_turnover=0
+            {"TEST": f}, label="with_cost", fee_rt=0.004,
+            slip_rt=0.002, min_turnover=0
         )
         self.assertGreater(len(no_trades), 0)
         self.assertEqual(len(no_trades), len(with_trades))
@@ -70,8 +70,8 @@ class MarketBacktestTests(unittest.TestCase):
     def test_last_60_sessions_reported(self):
         f = self.make_frame()
         summary, _, _ = simulate_portfolio(
-            {"TEST": f}, label="test", cost_roundtrip=0.004,
-            slippage_roundtrip=0.001
+            {"TEST": f}, label="test", fee_rt=0.004,
+            slip_rt=0.001
         )
         self.assertEqual(summary["sessions"], 140)
         self.assertEqual(summary["recent_60_sessions_start"], str(f.index[-60].date()))
