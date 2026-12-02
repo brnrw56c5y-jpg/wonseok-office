@@ -1,5 +1,6 @@
 numpy>=1.26
 pandas>=2.1
 requests>=2.31
-finance-datareader>=0.9.96\nyfinance>=0.2.66
+finance-datareader>=0.9.96
+yfinance>=0.2.66
 PyJWT>=2.8
