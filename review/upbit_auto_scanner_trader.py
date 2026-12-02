@@ -313,6 +313,7 @@ TARGET_R_MULT = 2.0         # 목표 = 손절폭 × 2.0 (E2)
 R_PCT_MIN = 1.2             # 손절폭 하한(%) — 왕복 비용 0.30% 대비 실질 손익비 역전 방지
 R_PCT_MAX = 10.0            # 손절폭 상한(%)
 R_PCT_FALLBACK = abs(float(STOP_LOSS_PCT))   # ATR을 못 구하면 기존 손절률(2.5%)로 폴백(1R 기준으로만 사용)
+BREAK_EVEN_LOCK_PCT = 0.5   # +1R 도달 시 손절선을 본절(+0.5%, 왕복 비용 0.30% 커버)로 잠금
 MAX_HOLD_SEC = 4 * 3600     # 최대 보유 4시간 → 시간청산(E2)
 TIME_EXIT_SEC = MAX_HOLD_SEC   # 하위 호환 별칭(예전 '시간청산 기준' 자리) = 4시간
 # 호가 방어(2026-12-01)
@@ -464,6 +465,8 @@ daily_realized_pnl_krw = 0.0
 # 이 경우 오늘 손실이 한도를 넘었는지 알 수 없으므로 계산이 확정될 때까지 신규 매수를 보류한다(fail-closed).
 pnl_unresolved_block_buys = False
 pnl_unresolved_tickers = set()   # 손익 미반영이 발생한 코인(경고·수동확인 대상)
+pnl_unresolved_details = {}      # {ticker: {"qty": float, "avg_price": float, "fill_price": float, "ts": float}}
+_last_unresolved_reconcile_ts = 0.0
 summary_sent_date = None
 ignored_tickers = set()
 dust_tickers = set()      # 평가금액 DUST_MIN_KRW 미만 '먼지' 잔고 (보유 한도·보호목록 계산에서 제외)
@@ -955,6 +958,7 @@ def open_risk_snapshot(managed_positions: dict) -> dict:
             return 0.0
 
     amounts = {}
+    r_pcts = {}
     for t, q in dict(bot_managed_qty).items():
         if t in dust_tickers:
             continue
@@ -966,12 +970,18 @@ def open_risk_snapshot(managed_positions: dict) -> dict:
             continue
         amount = _amount_of(t, qty)
         amounts[t] = amount if amount > 0 else float(risk_entry_floor_krw())
+        st = trailing_state.get(t) if isinstance(trailing_state.get(t), dict) else {}
+        if st.get("r_pct") is not None:
+            r_pcts[t] = st.get("r_pct")
     for t, p in managed_positions.items():
         if t in amounts or t in dust_tickers or not isinstance(p, dict):
             continue
         amount = _amount_of(t)
         if amount > 0:
             amounts[t] = amount
+            st = trailing_state.get(t) if isinstance(trailing_state.get(t), dict) else {}
+            if st.get("r_pct") is not None:
+                r_pcts[t] = st.get("r_pct")
     for store in (pending_orders, parked_buy_orders):
         for t, o in dict(store).items():
             if t in amounts or not isinstance(o, dict):
@@ -998,7 +1008,9 @@ def open_risk_snapshot(managed_positions: dict) -> dict:
             if entry_krw <= 0:
                 entry_krw = float(risk_entry_floor_krw())
             amounts[t] = entry_krw
-    total_risk = sum(position_risk_krw(a) for a in amounts.values())
+            if o.get("r_pct") is not None:
+                r_pcts[t] = o.get("r_pct")
+    total_risk = sum(position_risk_with_r(a, r_pcts.get(t)) for t, a in amounts.items())
     return {"count": len(amounts), "amount_krw": float(sum(amounts.values())),
             "risk_krw": float(total_risk), "cap_krw": float(concurrent_risk_cap_krw())}
 
@@ -2252,6 +2264,13 @@ def mark_pnl_unresolved(ticker: str, side: str, filled_qty, fill_price, avg_pric
         return
     pnl_unresolved_block_buys = True
     pnl_unresolved_tickers.add(ticker)
+    try:
+        fq = float(filled_qty or 0)
+    except Exception:
+        fq = 0.0
+    pnl_unresolved_details[ticker] = {
+        "qty": fq, "avg_price": ap, "fill_price": fp, "ts": time.time(),
+    }
     print(f"⚠️ [손익미반영] {ticker} 매도 {float(filled_qty or 0):.8f}주: 평단 {ap:,.2f}원·체결가 {fp:,.2f}원 "
           f"→ 순손익(일일 손실 한도) 계산 불가 → 신규 매수 보류(fail-closed, 평단·체결가 확인 필요)")
     print(f"[손익미반영] 보류 코인: {', '.join(sorted(pnl_unresolved_tickers))} — 업비트 주문내역에서 "
@@ -2260,6 +2279,93 @@ def mark_pnl_unresolved(ticker: str, side: str, filled_qty, fill_price, avg_pric
     # 운영자가 로그만 보고 안전장치 발동 여부를 바로 알 수 있게 하고, 상태 파일에도 플래그가 저장된다.
     print(f"🛑 [안전장치발동] 신규 매수 전면 보류 — 순손익 미반영 코인 {len(pnl_unresolved_tickers)}건"
           f"(일일 손실 한도 판정 불가, fail-closed)")
+
+
+def reconcile_unresolved_pnl(force: bool = False) -> bool:
+    """일시적 체결가 누락으로 세워진 `pnl_unresolved_block_buys`를 당일 중 재조회로 해제한다(제미나이 P0).
+
+    - 업비트 완료 주문(`state="done"`)에서 해당 티커의 최근 매도 체결가를 다시 받아오고,
+      평단가(`avg_price`)와 체결가가 모두 확인된 경우에만 순손익을 보정 반영한 뒤 잠금을 푼다.
+    - 평단가를 모르거나 주문 체결가를 찾지 못하면 안전을 위해 잠금을 유지(fail-closed)한다.
+    """
+    global pnl_unresolved_block_buys, daily_realized_pnl_krw, _last_unresolved_reconcile_ts
+    if not pnl_unresolved_block_buys:
+        return True
+    if DRY_RUN or not pnl_unresolved_tickers:
+        return False
+    now_ts = time.time()
+    if (not force) and (now_ts - float(_last_unresolved_reconcile_ts) < 60.0):
+        return False
+    _last_unresolved_reconcile_ts = now_ts
+    client = get_upbit()
+    resolved = []
+    for t in sorted(list(pnl_unresolved_tickers)):
+        det = pnl_unresolved_details.get(t) or {}
+        ap = float(det.get("avg_price") or 0)
+        fq = float(det.get("qty") or 0)
+        if ap <= 0 or fq <= 0:
+            continue
+        try:
+            orders = client.get_order(t, state="done")
+        except Exception:
+            orders = None
+        if not isinstance(orders, list):
+            continue
+        for ord_item in orders:
+            if not isinstance(ord_item, dict):
+                continue
+            if normalize_order_side(ord_item.get("side")) != "sell":
+                continue
+            try:
+                executed_vol = float(ord_item.get("executed_volume") or 0)
+            except Exception:
+                executed_vol = 0.0
+            if executed_vol <= 0:
+                continue
+            fp = 0.0
+            trades = ord_item.get("trades")
+            if isinstance(trades, list):
+                v_sum, a_sum = 0.0, 0.0
+                for tr in trades:
+                    if not isinstance(tr, dict):
+                        continue
+                    try:
+                        tv = float(tr.get("volume") or 0)
+                        tp = float(tr.get("price") or 0)
+                    except Exception:
+                        continue
+                    if tv > 0 and tp > 0:
+                        v_sum += tv
+                        a_sum += tv * tp
+                if v_sum > 0 and a_sum > 0:
+                    fp = a_sum / v_sum
+            if fp <= 0:
+                try:
+                    fp = float(ord_item.get("avg_price") or 0)
+                except Exception:
+                    fp = 0.0
+            if fp <= 0:
+                try:
+                    fp = float(ord_item.get("price") or 0)
+                except Exception:
+                    fp = 0.0
+            if not is_finite_price(fp):
+                continue
+            gross = (fp - ap) * fq
+            fees = fq * (ap + fp) * UPBIT_FEE_RATE_PER_SIDE
+            daily_realized_pnl_krw += gross - fees
+            print(f"[손익미반영-자동해제] {t} 매도 {fq:.8f}주 재조회 성공(@{fp:,.1f}원, 평단 {ap:,.1f}원) "
+                  f"→ 순 {gross - fees:+,.0f}원 보정 반영")
+            resolved.append(t)
+            break
+    for t in resolved:
+        pnl_unresolved_tickers.discard(t)
+        pnl_unresolved_details.pop(t, None)
+    if pnl_unresolved_block_buys and not pnl_unresolved_tickers:
+        pnl_unresolved_block_buys = False
+        print("✅ [안전장치해제] 순손익 미반영 코인이 모두 재조회로 정산돼 신규 매수 잠금을 해제합니다")
+        return True
+    return False
 
 
 def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float = 0.0, source: str = "",
@@ -4357,8 +4463,15 @@ def monitor_positions(managed_positions: dict):
         target_pct = float(plan["target_pct"])
         elapsed = max(0.0, time.time() - float(plan["hold_base_ts"]))
 
+        # +1R 이상 도달 시 본절(+0.5%) 잠금 활성화 — +5% 이상 수익권에서 마이너스로 손절되는 억울한 역전 방지
+        if (not st.get("breakeven_locked")) and st["peak_pnl"] >= r_pct:
+            st["breakeven_locked"] = True
+            print(f"🔒 {ticker} +1R(+{r_pct:.2f}%) 도달(고점 {st['peak_pnl']:+.2f}%) → "
+                  f"본절잠금(+{BREAK_EVEN_LOCK_PCT:.2f}%) 활성화")
+
+        be_tag = f" [본절잠금+{BREAK_EVEN_LOCK_PCT:.1f}%]" if st.get("breakeven_locked") else ""
         print(f"[{now_str}] [보유] {ticker} | 평단 {avg:,.1f} | 현재 {cur:,.1f} "
-              f"({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%) | 손절 -{r_pct:.2f}%(1R) / "
+              f"({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%){be_tag} | 손절 -{r_pct:.2f}%(1R) / "
               f"목표 +{target_pct:.2f}%(2R) | {elapsed / 60.0:.0f}분/{MAX_HOLD_SEC // 60}분")
 
         def _sell(sell_qty: float, why: str, half_tp: bool = False) -> dict:
@@ -4372,6 +4485,12 @@ def monitor_positions(managed_positions: dict):
             # 손절 집계는 execute_sell/confirm_pending_order가 '첫 확인 체결'에서 1회만 한다
             if res["filled_qty"] <= 0 and res.get("accepted"):
                 print(f"[손절지연] {ticker} 손절 주문 미체결 → 잔량 추적하며 첫 체결 시 1회 집계")
+            continue
+
+        # ①-b 본절잠금(+0.5%): +1R 달성 후 되돌림 시 최소 본절(+0.5%)에서 전량 방어 매도
+        if st.get("breakeven_locked") and pnl <= BREAK_EVEN_LOCK_PCT:
+            print(f"🔒 {ticker} 본절잠금(+{BREAK_EVEN_LOCK_PCT:.2f}%) 이탈({pnl:+.2f}%) -> 전량 매도")
+            _sell(qty, f"본절잠금 +{BREAK_EVEN_LOCK_PCT:.2f}% ({pnl:+.2f}%)")
             continue
 
         # ② 목표(+2R): 진입가 + 2×손절폭 → 전량 매도
@@ -5343,6 +5462,7 @@ def _run_bot_inner():
             positions = get_all_positions()
             reconcile_pending_orders(positions)
             reconcile_parked_buy_orders()   # 부이 #310: 매도 때문에 보존한 매수 추적도 계속 대사
+            reconcile_unresolved_pnl()      # 제미나이 P0: 일시적 평단/체결 누락 잠금 당일 재조회 해제
             sync_manual_liquidations(positions)   # 지시서 2-2: 거래소 잔고 0 확인된 코인 내부 정리
 
             managed_positions = {}

@@ -2329,19 +2329,48 @@ def test_monitor_uses_stored_r_pct_upbit():
 
 
 def test_no_trailing_exit_on_legacy_half_sold_position_upbit():
-    """트레일링·본절잠금은 청산 경로에서 폐지 — 예전 half_sold 포지션도 -1R/+2R/4시간만 따른다"""
+    """+1R 미도달 시 예전 트레일링 바닥(+0.3%) 매도 없음 / +1R 도달 후 +0.5% 이탈 시 본절잠금 매도"""
     reset()
     fake = FakeUpbit(cash=0.0, balances={"B": [50.0, 1000.0]}, price=1002.0)
     up.upbit = fake
     quotes({"KRW-B": 1002.0})
     up.bot_managed_qty["KRW-B"] = 50.0
-    up.trailing_state["KRW-B"] = {"half_sold": True, "peak_pnl": 4.0, "entered_at": time.time(),
+    # +1R(2.5%) 미도달(peak_pnl=1.0) → 예전 trail_floor=0.3으로 팔지 않음
+    up.trailing_state["KRW-B"] = {"half_sold": True, "peak_pnl": 1.0, "entered_at": time.time(),
                                    "hold_base_ts": time.time(), "trail_floor": 0.3, "r_pct": 2.5}
     up.monitor_positions({"KRW-B": {"qty": 50.0, "avg_price": 1000.0}})
     assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
-        f"본절 바닥(+0.3%) 이탈인데 매도(트레일링 폐지): {fake.account_calls}"
+        f"+1R 미도달인데 매도됨: {fake.account_calls}"
     st = up.trailing_state.get("KRW-B") or {}
     assert float(st.get("trail_floor", -999)) == 0.3, "기존 트레일링 상태를 임의로 지우지 않는다"
+    # +1R(2.5%) 이상 도달(peak_pnl=4.0) → 본절잠금(+0.5%) 활성화 후 +0.2% 이탈 시 전량 매도
+    up.trailing_state["KRW-B"]["peak_pnl"] = 4.0
+    up.monitor_positions({"KRW-B": {"qty": 50.0, "avg_price": 1000.0}})
+    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert len(sells) == 1 and sells[0][1] == "KRW-B", f"+1R 본절잠금 매도 누락: {fake.account_calls}"
+
+
+def test_open_risk_snapshot_uses_dynamic_r_pct_and_reconcile_unresolved_pnl():
+    """동시위험 합산이 보유 코인의 동적 r_pct를 쓰고, 미반영 잠금은 재조회로 당일 해제된다"""
+    reset()
+    up.bot_managed_qty["KRW-R"] = 10.0
+    up.trailing_state["KRW-R"] = {"entry_krw": 100_000.0, "r_pct": 6.0}
+    snap = up.open_risk_snapshot({"KRW-R": {"qty": 10.0, "avg_price": 10_000.0}})
+    # 100,000 * (6.0 + 0.30)% = 6,300원 (고정 2.8%면 2,800원이었을 것)
+    assert abs(snap["risk_krw"] - 6300.0) < 1e-6, f"동적 r_pct 미반영: {snap}"
+
+    # pnl_unresolved_block_buys 당일 재조회 해제
+    fake = FakeUpbit(cash=0.0, balances={}, price=1000.0)
+    fake.get_order = lambda t, state="done": (
+        [{"side": "ask", "executed_volume": "10", "avg_price": "1100", "trades": []}]
+        if t == "KRW-U" and state == "done" else []
+    )
+    up.upbit = fake
+    up.mark_pnl_unresolved("KRW-U", "sell", 10.0, 0.0, 1000.0)
+    assert up.pnl_unresolved_block_buys is True
+    assert up.reconcile_unresolved_pnl(force=True) is True
+    assert up.pnl_unresolved_block_buys is False
+    assert abs(up.daily_realized_pnl_krw - 989.5) < 1e-6, f"보정 손익 오류: {up.daily_realized_pnl_krw}"
 
 
 def test_zero_balance_change_keeps_pending_in_confirm_upbit():
@@ -4725,7 +4754,8 @@ if __name__ == "__main__":
         ("⑮ 스캔: 모멘텀 통과 + 진입 시 1h ATR 손절폭 고정", test_scan_entry_filter_passes_and_stores_exit_plan),
         ("⑮ 스캔: 과열·모멘텀 꺾임 진입 차단", test_scan_entry_filter_blocks_overheated),
         ("⑮ 모니터: 저장된 r_pct로 -1R/+2R 적용", test_monitor_uses_stored_r_pct_upbit),
-        ("⑮ 예전 half_sold 포지션도 트레일링 청산 없음", test_no_trailing_exit_on_legacy_half_sold_position_upbit),
+        ("⑮ 예전 half_sold +1R 미도달 유지 & +1R 도달 본절잠금", test_no_trailing_exit_on_legacy_half_sold_position_upbit),
+        ("㉘ 동적 r_pct 동시위험 & 손익미반영 당일 재조회 해제", test_open_risk_snapshot_uses_dynamic_r_pct_and_reconcile_unresolved_pnl),
         ("⑮ 잔고 무변화 0 → 종료 확정 금지·pending 보존(confirm)", test_zero_balance_change_keeps_pending_in_confirm_upbit),
         ("⑮ 주문 수량 상한 미상 → fail-closed", test_cap_balance_fill_fail_closed_unknown_qty_upbit),
         ("⑮ 활성 pending 덮어쓰기 차단 가드", test_guard_pending_overwrite_blocks_active_order_upbit),
