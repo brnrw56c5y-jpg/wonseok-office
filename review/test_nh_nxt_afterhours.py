@@ -11,6 +11,12 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+# 장외 진입 판정 테스트는 '휴장일 달력 미연동 → 진입 차단(fail-closed)'에 걸리지 않도록
+# 모듈을 읽기 전에 명시적으로 허용한다(실운영 기본값은 차단).
+# fail-closed 자체는 CalendarFailClosedTest가 allow_unverified=False로 검증한다.
+os.environ.setdefault("NXT_ALLOW_UNVERIFIED_CALENDAR", "true")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -129,8 +135,18 @@ class HolidayHookTest(unittest.TestCase):
         r = nxt.is_holiday_or_early_close(dt(16, 0), holidays={"2026-12-25"})
         self.assertFalse(r["blocked"])
 
-    def test_empty_calendar_reports_not_loaded(self):
-        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays=set(), early_close={})
+    def test_empty_calendar_is_fail_closed(self):
+        # 달력이 비어 있으면 기본은 차단(fail-closed)
+        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays=set(), early_close={},
+                                          allow_unverified=False)
+        self.assertTrue(r["blocked"])
+        self.assertEqual(r["kind"], "calendar_missing")
+        self.assertFalse(r["calendar_loaded"])
+
+    def test_empty_calendar_explicit_allow(self):
+        # 드라이런/모의테스트에서만 명시적으로 우회
+        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays=set(), early_close={},
+                                          allow_unverified=True)
         self.assertFalse(r["blocked"])
         self.assertFalse(r["calendar_loaded"])
 
@@ -663,13 +679,23 @@ class OrderPayloadTest(unittest.TestCase):
         self.assertEqual(r["error"], "no_account_no")
 
     def test_missing_api_client(self):
-        r = nxt.submit_limit_order("sell", "005930", 2, 60_100, account_no="123", dry_run=False)
+        r = nxt.submit_limit_order("sell", "005930", 2, 60_100, account_no="123", dry_run=False,
+                                   live_enabled=True)
         self.assertEqual(r["error"], "no_api_client")
+
+    def test_live_switch_off_blocks_order(self):
+        # DRY_RUN을 껐어도 이중 잠금(LIVE_ORDERS_ENABLED)이 꺼져 있으면 실주문이 나가지 않는다.
+        rec = []
+        r = nxt.submit_limit_order("buy", "005930", 2, 60_100, account_no="123", dry_run=False,
+                                   live_enabled=False, api_call=stub_call(recorder=rec))
+        self.assertFalse(r["sent"])
+        self.assertEqual(r["error"], "live_orders_disabled")
+        self.assertEqual(rec, [])
 
     def test_submit_accepted(self):
         rec = []
         r = nxt.submit_limit_order("buy", "005930", 2, 60_100, account_no="123", dry_run=False,
-                                   api_call=stub_call(recorder=rec))
+                                   live_enabled=True, api_call=stub_call(recorder=rec))
         self.assertTrue(r["sent"])
         self.assertTrue(r["accepted"])
         self.assertEqual(r["order_no"], "ORD-1")
@@ -679,7 +705,7 @@ class OrderPayloadTest(unittest.TestCase):
         def boom(endpoint, payload):
             raise TimeoutError("timed out")
         r = nxt.submit_limit_order("buy", "005930", 2, 60_100, account_no="123",
-                                   dry_run=False, api_call=boom)
+                                   dry_run=False, live_enabled=True, api_call=boom)
         self.assertTrue(r["sent"])
         self.assertTrue(r["uncertain"])
         self.assertFalse(r["accepted"])
@@ -1140,6 +1166,158 @@ class IndependenceTest(unittest.TestCase):
         self.assertEqual(nxt.NH_MAX_CALLS_PER_SEC, 4)
         self.assertTrue(nxt.REQUIRE_PRODUCT_CLASSIFICATION)
         self.assertTrue(60 <= nxt.CANCEL_UNFILLED_SEC <= 120)
+
+
+class EnvFlagStrictTest(unittest.TestCase):
+    """부이#395 1번: 오타(`ture` 등)로 실거래가 열리지 않는 엄격 판정."""
+
+    def _flag(self, value, default=False):
+        with mock.patch.dict(os.environ, {"NXT_TEST_FLAG": value}):
+            return nxt._env_flag("NXT_TEST_FLAG", default)
+
+    def test_only_exact_true_opens_switch(self):
+        for value in ("1", "true", "TRUE", "yes", "on", " on "):
+            self.assertTrue(self._flag(value), value)
+        for value in ("", " ", "ture", "tru", "onn", "yess", "2", "0.0"):
+            self.assertFalse(self._flag(value), value)
+
+    def test_explicit_false_values(self):
+        for value in ("0", "false", "No", "OFF"):
+            self.assertFalse(self._flag(value, default=True), value)
+
+    def test_unset_uses_default(self):
+        self.assertFalse(nxt._env_flag("NXT_TEST_FLAG_NOT_SET_395", False))
+        self.assertTrue(nxt._env_flag("NXT_TEST_FLAG_NOT_SET_395", True))
+
+    def test_dry_run_typo_keeps_dry(self):
+        for value in ("flase", "fales", "nope", ""):
+            with mock.patch.dict(os.environ, {"NXT_TEST_DRY": value}):
+                self.assertTrue(nxt._env_dry_run("NXT_TEST_DRY", True), value)
+        for value in ("false", "0", "no", "off"):
+            with mock.patch.dict(os.environ, {"NXT_TEST_DRY": value}):
+                self.assertFalse(nxt._env_dry_run("NXT_TEST_DRY", True), value)
+
+    def test_live_switch_default_off(self):
+        self.assertFalse(nxt.LIVE_ORDERS_ENABLED, "기본 실주문 잠금이 꺼져 있으면 안 된다")
+
+
+class CalendarFailClosedTest(unittest.TestCase):
+    """부이#395 3번: 휴장일 달력 미연동 시 진입 차단(fail-closed)."""
+
+    def test_entry_blocked_when_calendar_missing(self):
+        d = nxt.evaluate_entry(make_quote(), NOW, holidays=set(), early_close={},
+                               allow_unverified_calendar=False)
+        self.assertFalse(d.ok)
+        self.assertEqual(d.reason, nxt.REJECT_CALENDAR)
+        self.assertIn("달력", d.detail)
+
+    def test_entry_allowed_with_loaded_calendar(self):
+        d = nxt.evaluate_entry(make_quote(), NOW, holidays={"2026-12-25"}, early_close={},
+                               allow_unverified_calendar=False)
+        self.assertTrue(d.ok, d.detail)
+
+    def test_explicit_allow_only_for_dry_run(self):
+        d = nxt.evaluate_entry(make_quote(), NOW, holidays=set(),
+                               allow_unverified_calendar=True)
+        self.assertTrue(d.ok, d.detail)
+
+    def test_module_default_is_fail_closed(self):
+        # 환경변수가 없는 순수 상태에서 모듈 기본값을 확인한다(테스트 파일이 허용으로 띄워 놓았으므로 별도 프로세스).
+        import subprocess
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("NXT_ALLOW_UNVERIFIED_CALENDAR", "NXT_DRY_RUN",
+                            "NXT_LIVE_ORDERS_ENABLED")}
+        code = ("import nh_nxt_afterhours as m; "
+                "print(m.ALLOW_UNVERIFIED_CALENDAR, m.DRY_RUN, m.LIVE_ORDERS_ENABLED)")
+        out = subprocess.run([sys.executable, "-c", code],
+                             cwd=os.path.dirname(os.path.abspath(nxt.__file__)),
+                             env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), ["False", "True", "False"])
+
+
+class LateFlattenTest(unittest.TestCase):
+    """부이#395 2번: 침산 창을 놓친 뒤에도 침묵하지 않는다."""
+
+    HOLDINGS = {
+        "005930": {"qty": 2, "avg_price": 60_000.0, "last": 61_000.0},
+        "000660": {"qty": 1, "avg_price": 60_000.0, "last": 59_000.0},
+    }
+
+    def test_after_close_plans_force_exit(self):
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(19, 51))
+        self.assertTrue(r["overdue"])
+        types = [(a["type"], a["code"]) for a in r["actions"]]
+        self.assertEqual(types, [("force_exit", "005930"), ("force_exit", "000660")])
+        self.assertTrue(r["escalate"])
+        self.assertEqual(r["remaining_qty"], 3)
+        self.assertIn("놓침", r["note"])
+        self.assertTrue(all(a["overdue"] for a in r["actions"]))
+
+    def test_after_premarket_close_plans_force_exit(self):
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(8, 55))
+        self.assertTrue(r["overdue"])
+        self.assertEqual({a["type"] for a in r["actions"]}, {"force_exit"})
+
+    def test_weekend_plans_force_exit(self):
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(12, 0, day=5))     # 2026-12-05 토
+        self.assertTrue(r["overdue"])
+        self.assertIn("주말", r["note"])
+
+    def test_unknown_price_still_reports_overdue(self):
+        r = nxt.plan_session_flatten({"005930": {"qty": 2, "avg_price": 60_000.0, "last": None}},
+                                     dt(19, 51))
+        self.assertEqual(r["actions"][0]["type"], "manual")
+        self.assertTrue(r["actions"][0]["overdue"])
+
+    def test_swing_policy_may_hold_after_window(self):
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(19, 51),
+                                     policy=nxt.OVERNIGHT_POLICY_SWING)
+        by_code = {a["code"]: a for a in r["actions"]}
+        self.assertEqual(by_code["005930"]["type"], "hold")
+        self.assertEqual(by_code["000660"]["type"], "force_exit")
+
+    def test_pending_buy_cancelled_even_when_overdue(self):
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(19, 51), pending_buy_codes={"005930"})
+        self.assertEqual(r["actions"][0]["type"], "cancel")
+        self.assertEqual(r["actions"][1]["type"], "force_exit")
+
+    def test_no_holdings_no_escalation(self):
+        r = nxt.plan_session_flatten({}, dt(19, 51))
+        self.assertEqual(r["actions"], [])
+        self.assertNotIn("escalate", r)
+
+    def test_no_entry_window_is_not_overdue(self):
+        # 19:40\~19:45는 아직 청산 전 — '놓침'으로 보지 않는다
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(19, 42))
+        self.assertFalse(r["overdue"])
+        self.assertIn("청산 구간 아님", r["note"])
+
+    def test_exit_unknown_pnl_still_flattens_after_close(self):
+        d = nxt.evaluate_exit(None, dt(19, 51))
+        self.assertEqual(d["action"], "exit")
+        self.assertEqual(d["reason"], "session_end")
+        self.assertTrue(d["pnl_unknown"])
+        self.assertTrue(d["overdue"])
+
+    def test_exit_unknown_pnl_still_flattens_in_window(self):
+        d = nxt.evaluate_exit(None, dt(19, 46))
+        self.assertEqual(d["action"], "exit")
+        self.assertEqual(d["reason"], "session_end")
+
+    def test_exit_unknown_pnl_holds_in_entry_window(self):
+        d = nxt.evaluate_exit(None, NOW)
+        self.assertEqual(d["action"], "hold")
+        self.assertEqual(d["reason"], "pnl_unknown")
+
+    def test_exit_profit_position_still_flattens_after_close(self):
+        d = nxt.evaluate_exit(0.3, dt(19, 51))
+        self.assertEqual(d["reason"], "session_end")
+        self.assertTrue(d["overdue"])
+
+    def test_stop_loss_wins_over_session_end(self):
+        d = nxt.evaluate_exit(-1.5, dt(19, 51))
+        self.assertEqual(d["reason"], "stop_loss")
 
 
 if __name__ == "__main__":

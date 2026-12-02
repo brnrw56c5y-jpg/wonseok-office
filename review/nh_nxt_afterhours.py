@@ -12,7 +12,8 @@
    - 장외 매매 시간(KST, 평일): 프리마켓 08:05~08:45 진입 / 08:45~08:50 청산 전용,
      애프터마켓 15:45~19:40 진입 / 19:40~19:45 진입 마감 / 19:45~19:50 청산 / 19:50 이후 차단.
      정규장(08:50~15:45)·주말은 진입 차단.
-   - 휴장일·조기폐장 훅 `is_holiday_or_early_close()` (달력 미연동 시 `calendar_loaded=False`로 표시).
+   - 휴장일·조기폐장 훅 `is_holiday_or_early_close()` — 달력 미연동이면 **기본 진입 차단(fail-closed)**,
+     드라이런/모의테스트에서만 `NXT_ALLOW_UNVERIFIED_CALENDAR=true`로 명시 허용.
    - 한쪽 호가만 존재(bid/ask 가격·잔량 ≤ 0)하면 즉시 거부.
    - 시세 지연(`MAX_QUOTE_AGE_SEC=5.0`), 최근 체결 공백(`MAX_TRADE_GAP_SEC=120`)이면 fail-closed.
 
@@ -26,6 +27,10 @@
 [5~6] 주문 상태 머신·비상정지
    - 상태: SUBMITTING / PENDING / PARTIAL / FILLED / CANCELING / CANCELED / REJECTED.
      미종결(취소 확인 전) 동일 종목·동일 의도 중복 주문 재전송 차단.
+   - 안전 스위치 이중 잠금: `DRY_RUN`(기본 True, 정확한 `false/0/no/off`만 해제) +
+     `LIVE_ORDERS_ENABLED`(기본 False, 정확한 `1/true/yes/on`만 켜짐 — 오타는 꺼짐).
+   - 청산 창을 놓쳐 마감 이후가 돼도 보유 포지션이 남아 있으면 `plan_session_flatten`·`evaluate_exit`이
+     침묵하지 않고 `force_exit`/`session_end`(수동 확인 포함)를 돌려준다.
    - `emergency_stop` 플래그, 미체결 일괄 취소 `cancel_all_open_orders()`.
    - 장외 손절은 시장가 대신 "매수1호가 또는 허용 슬리피지 하한" 공격적 지정가(`compute_stop_loss_limit_price`).
    - **[9번] 시세조종·시장질서 교란 방지**: 종목별 10분 내 주문·취소 5회 초과 시 30분 진입 쿨다운
@@ -39,7 +44,8 @@
      **주의**: NH 오픈API 취소 경로는 아직 확인되지 않았다(정규장 봇도 계좌 미체결 조회로 대사).
      엔드포인트가 설정되지 않으면 요청하지 않고 `cancel_endpoint_unknown`을 돌려준다.
    - 1회 125,000원 · 동시 2종목 · 1일 진입 2회 · 1일 손절 1회 또는 -30,000원에서 중단.
-   - 청산 구간(19:45~19:50) 미청산 정리(기본). 오버나잇은 정책을 명시적으로 켠 경우 +0.5% 이상만.
+   - 청산 구간(19:45~19:50) 미청산 정리(기본). 청산 창을 놓친 경우도 다음 장 시작 강제정리 계획을 낸다.
+     오버나잇은 정책을 명시적으로 켠 경우 +0.5% 이상만.
    - 신호·거부 사유·당시 호가/스프레드·주문/체결/취소 결과를 구조화 dict + JSONL(`EventLogger`).
 
 [9~10] NH 오픈API 연동 준비
@@ -74,15 +80,43 @@ KST = ZoneInfo("Asia/Seoul")
 # =========================================================================
 
 
-def _env_flag(name: str, default: bool) -> bool:
-    """환경변수를 bool로 읽는다. 'false/0/no/off'만 끔, 그 밖의 값·미설정은 기본값."""
+ENV_TRUE_VALUES = ("1", "true", "yes", "on")
+ENV_FALSE_VALUES = ("0", "false", "no", "off")
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """환경변수 on/off 스위치를 **엄격하게** 읽는다(오타로 실거래가 열리지 않게).
+
+    - 정확히 `1/true/yes/on`일 때만 True.
+    - 정확히 `0/false/no/off`면 False.
+    - 그 밖의 값(오타 `ture`·`onn` 등)과 미설정은 **default**.
+      안전 스위치는 default를 False로 두어 '알 수 없는 값'이 켜짐으로 해석되지 않게 한다.
+    """
     raw = os.getenv(name)
     if raw is None or str(raw).strip() == "":
         return bool(default)
-    return str(raw).strip().lower() not in ("false", "0", "no", "off")
+    value = str(raw).strip().lower()
+    if value in ENV_TRUE_VALUES:
+        return True
+    if value in ENV_FALSE_VALUES:
+        return False
+    return bool(default)
 
 
-DRY_RUN = _env_flag("NXT_DRY_RUN", True)          # 기본 안전모드(주문 미전송)
+def _env_dry_run(name: str, default: bool = True) -> bool:
+    """드라이런 스위치는 정확히 `0/false/no/off`일 때만 꺼진다(그 외는 드라이런 유지).
+
+    `NXT_DRY_RUN=flase` 같은 오타·알 수 없는 값이 실주문으로 이어지지 않게 한다.
+    """
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return bool(default)
+    return str(raw).strip().lower() not in ENV_FALSE_VALUES
+
+
+DRY_RUN = _env_dry_run("NXT_DRY_RUN", True)       # 기본 안전모드(주문 미전송)
+# 이중 잠금: DRY_RUN을 껐더라도 이 스위치가 켜지지 않으면 실주문을 보내지 않는다(오타는 꺼짐).
+LIVE_ORDERS_ENABLED = _env_flag("NXT_LIVE_ORDERS_ENABLED", False)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
 # =========================================================================
@@ -228,6 +262,8 @@ def classify_session(now: datetime | None = None) -> SessionInfo:
 MARKET_HOLIDAYS: frozenset[str] = frozenset(
     h.strip() for h in os.getenv("NXT_MARKET_HOLIDAYS", "").split(",") if h.strip()
 )
+# 달력 미연동 시 기본은 진입 차단(fail-closed). 드라이런·모의테스트에서만 명시적으로 허용한다.
+ALLOW_UNVERIFIED_CALENDAR = _env_flag("NXT_ALLOW_UNVERIFIED_CALENDAR", False)
 # 조기폐장일: {"2026-12-31": "15:30"} (정규장 조기 마감 시각)
 EARLY_CLOSE_DAYS: dict[str, str] = {}
 EARLY_CLOSE_ENTRY_BUFFER_MIN = 10      # 조기폐장 10분 전부터 신규 진입 금지
@@ -235,18 +271,30 @@ HOLIDAY_CALENDAR_SOURCE = ""           # 예: "KRX 2026 거래일력" — 채워
 
 
 def is_holiday_or_early_close(now: datetime | None = None, *,
-                              holidays=None, early_close=None) -> dict:
+                              holidays=None, early_close=None,
+                              allow_unverified: bool | None = None) -> dict:
     """휴장일·조기폐장 여부를 판정한다.
 
-    반환: {"blocked": bool, "kind": "holiday"/"early_close"/"", "reason": str,
+    반환: {"blocked": bool, "kind": "holiday"/"early_close"/"calendar_missing"/"", "reason": str,
            "calendar_loaded": bool}
-    달력이 비어 있으면 blocked=False로 진행하되 calendar_loaded=False로 '미연동'을 드러낸다.
+    달력이 비어 있으면(미연동) **진입을 차단(fail-closed)** 한다. 드라이런·모의테스트에서만
+    `allow_unverified=True`(또는 `NXT_ALLOW_UNVERIFIED_CALENDAR=true`)로 명시적으로 우회한다.
     """
     now = to_kst(now)
     date_str = now.date().isoformat()
     hol = MARKET_HOLIDAYS if holidays is None else frozenset(str(h) for h in holidays)
     early = EARLY_CLOSE_DAYS if early_close is None else dict(early_close)
     loaded = bool(hol or early or HOLIDAY_CALENDAR_SOURCE)
+    allow = ALLOW_UNVERIFIED_CALENDAR if allow_unverified is None else bool(allow_unverified)
+    if not loaded:
+        if not allow:
+            return {"blocked": True, "kind": "calendar_missing",
+                    "reason": ("휴장일 달력 미연동 → 진입 금지(fail-closed). "
+                               "NXT_MARKET_HOLIDAYS 설정 또는 드라이런 한정 "
+                               "NXT_ALLOW_UNVERIFIED_CALENDAR=true 필요"),
+                    "calendar_loaded": False}
+        return {"blocked": False, "kind": "", "reason": "휴장일 달력 미연동(명시 허용)",
+                "calendar_loaded": False}
     if date_str in hol:
         return {"blocked": True, "kind": "holiday", "reason": f"휴장일({date_str})",
                 "calendar_loaded": loaded}
@@ -612,6 +660,7 @@ OVERNIGHT_POLICY_SWING = "swing"
 REJECT_OK = "ok"
 REJECT_SESSION = "session"
 REJECT_HOLIDAY = "holiday"
+REJECT_CALENDAR = "calendar_unverified"
 REJECT_HALT = "daily_halt"
 REJECT_EMERGENCY = "emergency_stop"
 REJECT_MAX_POS = "max_positions"
@@ -638,6 +687,7 @@ REJECT_BUDGET = "budget_too_small"
 REJECT_LABEL = {
     REJECT_SESSION: "장외 진입 시간 아님",
     REJECT_HOLIDAY: "휴장일·조기폐장",
+    REJECT_CALENDAR: "휴장일 달력 미연동(진입 차단)",
     REJECT_HALT: "당일 장외 매매 중단",
     REJECT_EMERGENCY: "비상정지",
     REJECT_MAX_POS: "동시 보유 한도",
@@ -734,10 +784,11 @@ def evaluate_entry(quote: Quote | None, now: datetime | None = None, *,
                    session: SessionInfo | None = None,
                    churn_guard: "OrderChurnGuard | None" = None,
                    call_limiter: "CallLimiter | None" = None,
-                   holidays=None, early_close=None) -> EntryDecision:
+                   holidays=None, early_close=None,
+                   allow_unverified_calendar: bool | None = None) -> EntryDecision:
     """장외 진입 한 건을 판정한다(검사 순서 고정·첫 실패 사유 반환).
 
-    순서: 세션 → 휴장/조기폐장 → 당일 중단·비상정지 → 동시 보유 → 시세 유효
+    순서: 세션 → 휴장/조기폐장(달력 미연동이면 차단) → 당일 중단·비상정지 → 동시 보유 → 시세 유효
           → 시세 지연/체결 공백 → 한쪽 호가 → 최소가 → 과열 → 눌림
           → 정규장 종가 갭 → 세션 시작가 변동 → 누적 거래대금 → 장외 거래대금 → 체결 건수
           → 스프레드 → 매수잔량 → 매도벽 → 지정가/수량 → 주문 대비 잔량 → 예산
@@ -751,9 +802,11 @@ def evaluate_entry(quote: Quote | None, now: datetime | None = None, *,
     if not session.entry_allowed:
         return reject(REJECT_SESSION, f"{session.reason} → 신규 진입 금지")
 
-    hol = is_holiday_or_early_close(session.now, holidays=holidays, early_close=early_close)
+    hol = is_holiday_or_early_close(session.now, holidays=holidays, early_close=early_close,
+                                     allow_unverified=allow_unverified_calendar)
     if hol.get("blocked"):
-        return reject(REJECT_HOLIDAY, hol.get("reason") or "휴장일·조기폐장")
+        reason = REJECT_CALENDAR if hol.get("kind") == "calendar_missing" else REJECT_HOLIDAY
+        return reject(reason, hol.get("reason") or "휴장일·조기폐장")
 
     if state is not None:
         state.roll_day(session.now)
@@ -1006,19 +1059,61 @@ class SessionRiskState:
         return out
 
 
+def is_flatten_window(session: SessionInfo) -> bool:
+    """장외 세션의 청산 전용 구간(프리마켓 08:45~08:50·애프터마켓 19:45~19:50)인지."""
+    return (session.session in (SESSION_PREMARKET, SESSION_AFTERHOURS)
+            and session.phase == PHASE_FLATTEN)
+
+
+def flatten_overdue_reason(session: SessionInfo) -> str:
+    """청산 구간을 놓친 뒤인지 판정한다(빈 문자열 = 아직 놓친 것이 아님).
+
+    청산 창을 놓치고 마감 이후(19:50 이후·08:50 이후)나 주말·프리마켓 시작 전이 되었는데도
+    보유 포지션이 남아 있는 상황을 '침묵'시키지 않기 위한 판정이다.
+    """
+    if is_flatten_window(session):
+        return ""
+    now = session.now
+    if now.weekday() >= 5:
+        return (f"주말({_WEEKDAY_KR[now.weekday()]}요일) — 장외 청산 불가, "
+                f"다음 거래일 시작과 동시에 정리 필요")
+    t = now.time()
+    if t < PREMARKET_ENTRY_START:
+        return (f"프리마켓 시작 전({PREMARKET_ENTRY_START.strftime('%H:%M')} 이전) — "
+                f"미청산 포지션 보유 중, 프리마켓 시작과 동시에 정리 필요")
+    if PREMARKET_END <= t < AFTERHOURS_ENTRY_START:
+        return (f"프리마켓 종료({PREMARKET_END.strftime('%H:%M')}) 이후 — "
+                f"정규장·애프터마켓에서 정리해야 하는 미청산 포지션")
+    if t >= AFTERHOURS_END:
+        return (f"애프터마켓 종료({AFTERHOURS_END.strftime('%H:%M')}) 이후 — 청산 창을 놓침, "
+                f"다음 거래일 프리마켓({PREMARKET_ENTRY_START.strftime('%H:%M')}) 시작과 동시에 정리 필요")
+    return ""
+
+
 def evaluate_exit(pnl_pct: float, now: datetime | None = None,
                   session: SessionInfo | None = None) -> dict:
-    """보유 포지션 청산 판정. 손절 → 세션 종료 정리 → 익절 순서."""
+    """보유 포지션 청산 판정. 손절 → 세션 종료 정리 → 익절 순서.
+
+    손익을 계산할 수 없더라도(시세·평단 불명) 세션 마감/청산 구간이면
+    **마감 청산 판정을 건너뛰지 않는다**(hold로 침묵하지 않음).
+    """
     session = session or classify_session(now)
     p = _num(pnl_pct)
+    overdue = flatten_overdue_reason(session)
+    closing = is_flatten_window(session) or bool(overdue)
+    why = session.reason if is_flatten_window(session) else overdue
     if p is None:
+        if closing:
+            return {"action": "exit", "reason": "session_end", "pnl_unknown": True,
+                    "overdue": bool(overdue),
+                    "detail": f"{why} → 손익 계산 불가하지만 마감 청산(수동 확인 후 전량 정리)"}
         return {"action": "hold", "reason": "pnl_unknown", "detail": "손익 계산 불가 → 청산 판단 보류"}
     if p <= STOP_LOSS_PCT:
         return {"action": "exit", "reason": "stop_loss",
                 "detail": f"{p:+.2f}% ≤ 손절 {STOP_LOSS_PCT:.1f}% → 전량 손절"}
-    if session.session != SESSION_CLOSED and session.phase in (PHASE_FLATTEN,):
-        return {"action": "exit", "reason": "session_end",
-                "detail": f"{session.reason} → 미청산 포지션 전량 정리"}
+    if closing:
+        return {"action": "exit", "reason": "session_end", "overdue": bool(overdue),
+                "detail": f"{why} → 미청산 포지션 전량 정리"}
     if p >= TAKE_PROFIT_PCT:
         return {"action": "exit", "reason": "take_profit",
                 "detail": f"{p:+.2f}% ≥ 익절 {TAKE_PROFIT_PCT:.1f}% → 전량 익절"}
@@ -1256,36 +1351,60 @@ def plan_session_flatten(holdings: dict, now: datetime | None = None, *,
                          pending_buy_codes: set | None = None) -> dict:
     """청산 구간에서 보유·미체결을 정리하는 계획을 만든다.
 
+    청산 창(19:45~19:50 등)을 놓쳐 마감 이후가 되었더라도 **보유 포지션이 남아 있으면 침묵하지 않고**
+    `force_exit`(다음 장 시작과 동시에 강제정리) 계획을 내놓는다.
     holdings: {code: {"qty": int, "avg_price": float, "last": float}}
-    action type: cancel(매수 미체결 취소) / sell(전량 매도) / hold(오버나잇 유지) / manual(시세 미확인)
+    action type: cancel(매수 미체결 취소) / sell(전량 매도) / hold(오버나잇 유지) /
+                 force_exit(청산 창 경과 — 강제정리 필요) / manual(시세 미확인)
     """
     session = classify_session(now)
     actions: list[dict] = []
-    if session.phase != PHASE_FLATTEN:
-        return {"session": session.as_dict(), "actions": actions,
+    flatten = is_flatten_window(session)
+    overdue = flatten_overdue_reason(session)
+    if not flatten and not overdue:
+        return {"session": session.as_dict(), "actions": actions, "overdue": False,
                 "note": f"청산 구간 아님({session.reason})"}
     pending = set(pending_buy_codes or ())
+    remaining_qty = 0
     for code, info in (holdings or {}).items():
         info = info if isinstance(info, dict) else {}
         qty = int(info.get("qty") or 0)
         if qty <= 0:
             continue
+        base = {"code": code, "qty": qty}
+        if overdue:
+            base["overdue"] = True
         if code in pending:
-            actions.append({"type": "cancel", "code": code, "reason": "매수 미체결 취소 후 청산"})
+            actions.append({**base, "type": "cancel", "reason": "매수 미체결 취소 후 청산"})
         avg = _num(info.get("avg_price"))
         last = _num(info.get("last"))
         if avg is None or avg <= 0 or last is None or last <= 0:
-            actions.append({"type": "manual", "code": code, "qty": qty,
-                            "reason": "시세·평단 미확인 → 지정가 계산 불가, 수동 정리 필요"})
+            reason = "시세·평단 미확인 → 지정가 계산 불가, 수동 정리 필요"
+            if overdue:
+                reason += f" / {overdue}"
+            actions.append({**base, "type": "manual", "reason": reason})
+            remaining_qty += qty
             continue
         pnl_pct = (last - avg) / avg * 100.0
         if policy == OVERNIGHT_POLICY_SWING and pnl_pct >= OVERNIGHT_MIN_NET_PCT:
-            actions.append({"type": "hold", "code": code, "qty": qty,
-                            "reason": f"오버나잇 정책: {pnl_pct:+.2f}% ≥ +{OVERNIGHT_MIN_NET_PCT:.1f}%"})
+            reason = f"오버나잇 정책: {pnl_pct:+.2f}% ≥ +{OVERNIGHT_MIN_NET_PCT:.1f}%"
+            if overdue:
+                reason += " (청산 창은 경과했으나 정책상 유지)"
+            actions.append({**base, "type": "hold", "reason": reason})
             continue
-        actions.append({"type": "sell", "code": code, "qty": qty,
-                        "reason": f"당일 정리: {pnl_pct:+.2f}%"})
-    return {"session": session.as_dict(), "actions": actions, "note": ""}
+        if overdue:
+            actions.append({**base, "type": "force_exit",
+                            "reason": f"청산 창 경과 — {overdue} / 평가 {pnl_pct:+.2f}%"})
+        else:
+            actions.append({**base, "type": "sell", "reason": f"당일 정리: {pnl_pct:+.2f}%"})
+        remaining_qty += qty
+    out = {"session": session.as_dict(), "actions": actions, "overdue": bool(overdue),
+           "note": ""}
+    if overdue and actions:
+        out["note"] = f"{overdue} — 미청산 {remaining_qty}주, 다음 장 시작 즉시 정리 필요"
+        out["escalate"] = True
+        out["remaining_qty"] = remaining_qty
+    return out
 
 
 # =========================================================================
@@ -1502,8 +1621,9 @@ LIVE_CHECKLIST: tuple[tuple[str, str, str], ...] = (
      "정규장 종가와 장외 세션 시작가(첫 체결가)를 어느 필드에서 받을지",
      "프리마켓은 전일 종가, 애프터마켓은 당일 정규장 종가를 regular_close로, 세션 첫 체결가를 session_open으로 넣는다."),
     ("휴장일 달력",
-     "평일 공휴일·조기폐장일 구분 불가(NXT_MARKET_HOLIDAYS 기본값 비어 있음)",
-     "한국거래소 거래일력으로 MARKET_HOLIDAYS·EARLY_CLOSE_DAYS를 채우고 calendar_loaded=True 확인."),
+     "달력 미연동이면 진입이 차단된다(fail-closed). NXT_MARKET_HOLIDAYS 기본값은 비어 있음",
+     "한국거래소 거래일력으로 MARKET_HOLIDAYS·EARLY_CLOSE_DAYS를 채우고 is_holiday_or_early_close()의 "
+     "calendar_loaded=True 확인. 드라이런에서만 NXT_ALLOW_UNVERIFIED_CALENDAR=true로 우회."),
     ("NXT 단일가 여부",
      "NXT 프리/애프터마켓이 접속매매(연속)인지 단일가인지 — 단일가면 호가·스프레드 필터 전제가 달라진다",
      "거래소 공지/NXT 안내로 확인하고, 단일가면 이 모듈의 호가 필터를 재설계."),
@@ -1530,7 +1650,9 @@ def print_live_checklist() -> None:
     print("=== 장외(NXT) 실전 접목 전 확인 항목 ===")
     for i, (title, why, how) in enumerate(LIVE_CHECKLIST, 1):
         print(f"{i}. [{title}] {why}\n   → 확인: {how}")
-    print(f"현재 설정: DRY_RUN={DRY_RUN}, NXT_MARKET_CD={NXT_MARKET_CD!r}, "
+    print(f"현재 설정: DRY_RUN={DRY_RUN}, LIVE_ORDERS_ENABLED={LIVE_ORDERS_ENABLED}, "
+          f"휴장일달력={'연동' if (MARKET_HOLIDAYS or EARLY_CLOSE_DAYS or HOLIDAY_CALENDAR_SOURCE) else '미연동(진입 차단)'}, "
+          f"NXT_MARKET_CD={NXT_MARKET_CD!r}, "
           f"취소 엔드포인트={'설정됨' if NXT_CANCEL_ENDPOINT else '미확인(취소 불가)'}")
 
 
@@ -1599,21 +1721,26 @@ def parse_order_response(res) -> dict:
 
 
 def submit_limit_order(side, code, qty, price, *, api_call=None, dry_run: bool | None = None,
+                       live_enabled: bool | None = None,
                        account_no: str | None = None, market_cd: str | None = None,
                        endpoint: str | None = None) -> dict:
     """장외 지정가 주문 전송.
 
     - dry_run 기본값은 모듈 DRY_RUN(True) → 아무 요청도 보내지 않는다.
+    - live_enabled 기본값은 모듈 LIVE_ORDERS_ENABLED(False) → 실주문 이중 잠금.
     - api_call이 없으면 요청하지 않는다(nhplug를 import하지 않는 독립 모듈).
     - 계좌번호가 없으면 실전 요청을 거부한다(fail-closed).
     """
     dry = DRY_RUN if dry_run is None else bool(dry_run)
+    live_ok = LIVE_ORDERS_ENABLED if live_enabled is None else bool(live_enabled)
     payload = build_limit_order_payload(code, qty, price, side,
                                         account_no=account_no, market_cd=market_cd)
     if not payload.get("act_no"):
         return {"sent": False, "error": "no_account_no", "payload": payload}
     if dry:
         return {"sent": False, "dry_run": True, "result": "dry_run", "payload": payload}
+    if not live_ok:
+        return {"sent": False, "error": "live_orders_disabled", "payload": payload}
     if api_call is None:
         return {"sent": False, "error": "no_api_client", "payload": payload}
     ep = endpoint or (ORDER_BUY_ENDPOINT if str(side).lower() == "buy" else ORDER_SELL_ENDPOINT)

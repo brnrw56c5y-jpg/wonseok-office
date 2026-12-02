@@ -4,7 +4,8 @@
 오라클 VM(158.101.74.230) 서비스와 **완전히 분리된 신규 모듈**이다.
 - 기존 실전 파일을 import·수정·재시작하지 않는다.
 - 주문은 기본이 `DRY_RUN=True`이고, 모듈 안전 스위치(`NH_US_LIVE_ORDERS_ENABLED`, 기본 false)까지
-  켜지지 않으면 어떤 외부 요청도 보내지 않는다.
+  켜지지 않으면 어떤 외부 요청도 보내지 않는다. 두 스위치 모두 **엄격 판정**이라 오타(`ture`·`flase`)는
+  실주문도, 드라이런 해제도 일으키지 않는다.
 - 상태 파일·로그·계좌를 건드리지 않는다(모든 상태는 호출자가 들고 있는 객체).
 - 표준 라이브러리만 사용한다. NH 오픈API 호출은 호출자가 주입하는 `api_call`(예: `nhplug.call`)이
   담당하며, **토큰·세션 관리도 그 클라이언트 몫**이다. 이 모듈은 토큰을 저장하지 않는다.
@@ -41,6 +42,8 @@
 3) 미장 특화 안전장치 (상하한가 ±30% 없음 대비)
    - 달러 호가: $1 이상은 $0.01, $1 미만은 $0.0001 단위로 내림 정렬. 0·음수·NaN·Inf는 거부.
    - `limit_from_market`이 Decimal 기반으로 매수는 내림·매도는 올림 지정가를 계산한다(시장가 대체).
+     손절은 `stop_loss_limit_from_market`으로 따로 계산해 매수1호가 기준 하향(0.3%, 최대 1.0%)에 걸어
+     급락장에서도 체결이 늦어지지 않게 한다(`exit_limit_from_market`이 사유별로 고른다).
    - 비용: 해외주식 왕복 수수료 0.18~0.50%(기본 0.25%)와 SEC Fee(매도)를 반영해
      순기대수익이 `MIN_NET_TARGET_PCT`(0.3%) 미만이면 진입을 거부한다.
    - 호가 스프레드 `(매도1호가-매수1호가)/중간가` ≤ 0.25%만 허용. 한쪽 호가가 없거나 역전되면 거부.
@@ -78,17 +81,43 @@ from zoneinfo import ZoneInfo
 # =========================================================================
 
 
-def _env_flag(name: str, default: bool) -> bool:
-    """환경변수를 bool로 읽는다. 'false/0/no/off'만 끔, 그 밖의 값·미설정은 기본값."""
+ENV_TRUE_VALUES = ("1", "true", "yes", "on")
+ENV_FALSE_VALUES = ("0", "false", "no", "off")
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """환경변수 on/off 스위치를 **엄격하게** 읽는다(오타로 실주문이 열리지 않게).
+
+    - 정확히 `1/true/yes/on`일 때만 True.
+    - 정확히 `0/false/no/off`면 False.
+    - 그 밖의 값(오타 `ture`·`onn` 등)과 미설정은 **default**.
+      안전 스위치는 default를 False로 두어 '알 수 없는 값'이 켜짐으로 해석되지 않게 한다.
+    """
     raw = os.getenv(name)
     if raw is None or str(raw).strip() == "":
         return bool(default)
-    return str(raw).strip().lower() not in ("false", "0", "no", "off")
+    value = str(raw).strip().lower()
+    if value in ENV_TRUE_VALUES:
+        return True
+    if value in ENV_FALSE_VALUES:
+        return False
+    return bool(default)
 
 
-# 기본 안전모드: 이 값을 명시적으로 끄지 않으면 주문이 나가지 않는다.
-DRY_RUN = _env_flag("NH_US_DRY_RUN", True)
-# 이중 잠금: DRY_RUN을 껐더라도 이 스위치가 켜지지 않으면 실주문을 보내지 않는다.
+def _env_dry_run(name: str, default: bool = True) -> bool:
+    """드라이런 스위치는 정확히 `0/false/no/off`일 때만 꺼진다(그 외는 드라이런 유지).
+
+    `NH_US_DRY_RUN=flase` 같은 오타·알 수 없는 값이 실주문으로 이어지지 않게 한다.
+    """
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return bool(default)
+    return str(raw).strip().lower() not in ENV_FALSE_VALUES
+
+
+# 기본 안전모드: 이 값을 명시적으로(정확한 `false/0/no/off`) 끄지 않으면 주문이 나가지 않는다.
+DRY_RUN = _env_dry_run("NH_US_DRY_RUN", True)
+# 이중 잠금: DRY_RUN을 껐더라도 이 스위치가 켜지지 않으면 실주문을 보내지 않는다(오타는 꺼짐).
 LIVE_ORDERS_ENABLED = _env_flag("NH_US_LIVE_ORDERS_ENABLED", False)
 # 계좌번호는 호출자가 인자로 넘기는 것을 우선하고, 없으면 환경변수를 쓴다.
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
@@ -883,6 +912,9 @@ def compute_limit_price(bid1, ask1, chase_pct: float = MAX_ORDER_CHASE_PCT) -> D
 
 MAX_LIMIT_SLIPPAGE_PCT = 0.50      # limit_from_market 허용 슬리피지 상한(%)
 DEFAULT_LIMIT_SLIPPAGE_PCT = 0.10  # 기본 지정가 산정 여유(%)
+# --- 손절 전용(부이#395 4번): 급락 시 매도1호가에 걸어 체결을 기다리지 않도록 따로 둔다 ---
+STOP_LOSS_MAX_SLIPPAGE_PCT = 1.00      # 손절 전용 허용 하향 폭 상한(%)
+DEFAULT_STOP_LOSS_SLIPPAGE_PCT = 0.30  # 손절 전용 기본 하향 폭(%)
 
 
 def limit_from_market(side, bid1, ask1, slippage_pct: float = DEFAULT_LIMIT_SLIPPAGE_PCT
@@ -909,6 +941,47 @@ def limit_from_market(side, bid1, ask1, slippage_pct: float = DEFAULT_LIMIT_SLIP
     if side_n == "sell":
         return align_price_up(max(bd, ad * (Decimal(1) - sd / Decimal(100))))
     return None
+
+
+def stop_loss_limit_from_market(bid1, ask1, slippage_pct: float = DEFAULT_STOP_LOSS_SLIPPAGE_PCT
+                                ) -> Decimal | None:
+    """손절 전용 **공격적** 매도 지정가: 매수1호가에서 `slip%`만큼 더 낮춰 호가 단위 내림.
+
+    급락장에서 매도1호가(=`limit_from_market("sell")`의 가격)에 걸면 가격이 밀려 체결이 늦거나
+    아예 걸리지 않는다. 손절은 '지금 팔린다'가 목적이므로 매수1호가 기준으로 내려 잡는다.
+    매수1호가가 없거나 교차 호가(매도1호가 < 매수1호가)면 None(주문 금지 → 수동 청산 검토).
+    매도1호가만 없는 경우는 매수1호가 기준으로 계산한다(급락장에서 매도 호가가 비는 경우).
+    """
+    b = _num(bid1)
+    a = _num(ask1)
+    s = _num(slippage_pct)
+    if b is None or b <= 0:
+        return None
+    if a is not None and a > 0 and a < b:
+        return None
+    if s is None or s < 0 or s > STOP_LOSS_MAX_SLIPPAGE_PCT:
+        return None
+    bd = Decimal(str(b))
+    sd = Decimal(str(s))
+    price = align_price_down(bd * (Decimal(1) - sd / Decimal(100)))
+    if price is None or price <= 0:
+        return None
+    return price
+
+
+def exit_limit_from_market(reason, bid1, ask1, *, slippage_pct: float | None = None
+                           ) -> Decimal | None:
+    """청산 사유에 맞는 매도 지정가를 고른다.
+
+    - 손절(`stop_loss`) → `stop_loss_limit_from_market`(매수1호가 기준 하향, 공격적).
+    - 그 밖의 청산(익절·트레일링·마감정리) → `limit_from_market("sell", ...)`(매수1호가~매도1호가 사이).
+    """
+    r = str(reason or "").strip().lower()
+    if r in ("stop_loss", "stop", "loss"):
+        slip = DEFAULT_STOP_LOSS_SLIPPAGE_PCT if slippage_pct is None else slippage_pct
+        return stop_loss_limit_from_market(bid1, ask1, slip)
+    slip = DEFAULT_LIMIT_SLIPPAGE_PCT if slippage_pct is None else slippage_pct
+    return limit_from_market("sell", bid1, ask1, slip)
 
 
 def enforce_limit_only(spec: "USSessionSpec | None", order_type: str = "limit") -> bool:
@@ -1233,6 +1306,8 @@ def evaluate_position(pos: Position, last_price_usd) -> dict:
     반환된 절반 익절·트레일링 시작은 **체결 확인 후 호출자가** `half_sold`/`trailing_active`와
     수량을 반영해야 한다(주문 접수만으로 상태를 바꾸지 않는다).
     반환 action: exit_all / take_profit_half / start_trailing / hold / skip.
+    손절(exit_all/stop_loss)에는 `price_basis="stop_loss_bid_down"`가 붙는다 — 호출자는 이 경우
+    `stop_loss_limit_from_market`(또는 `exit_limit_from_market`)으로 매도가를 계산해야 한다.
     """
     last = _num(last_price_usd)
     avg = _num(pos.avg_price)
@@ -1248,6 +1323,7 @@ def evaluate_position(pos: Position, last_price_usd) -> dict:
 
     if pnl <= pos.stop_loss_pct:
         return {"action": "exit_all", "reason": "stop_loss", "pnl_pct": pnl,
+                "price_basis": "stop_loss_bid_down",
                 "detail": f"{pnl:+.2f}% ≤ 손절 {pos.stop_loss_pct:.1f}% → 전량 손절"}
     if pnl >= FINAL_TAKE_PROFIT_PCT:
         return {"action": "exit_all", "reason": "final_take_profit", "pnl_pct": pnl,

@@ -1299,6 +1299,82 @@ class TestLimitFromMarket(unittest.TestCase):
         self.assertIsNone(us.align_price_up(0))
 
 
+class TestStopLossLimit(unittest.TestCase):
+    """부이#395 4번: 손절 매도는 매도1호가가 아니라 매수1호가 기준 하향 지정가."""
+
+    def test_below_bid_not_ask(self):
+        # 매수 20.00 / 매도 20.02, 기본 하향 0.3% → 19.94 (기존 sell 지정가는 20.00)
+        self.assertEqual(us.stop_loss_limit_from_market(20.00, 20.02), Decimal("19.94"))
+        self.assertEqual(us.limit_from_market("sell", 20.00, 20.02), Decimal("20.00"))
+        self.assertLess(us.stop_loss_limit_from_market(20.00, 20.02),
+                        us.limit_from_market("sell", 20.00, 20.02))
+
+    def test_wider_slippage(self):
+        self.assertEqual(us.stop_loss_limit_from_market(100.00, 100.05, 0.5), Decimal("99.50"))
+        self.assertEqual(us.stop_loss_limit_from_market(100.00, 100.05, us.STOP_LOSS_MAX_SLIPPAGE_PCT),
+                         Decimal("99.00"))
+
+    def test_sub_dollar_tick(self):
+        self.assertEqual(us.stop_loss_limit_from_market(0.5000, 0.5002), Decimal("0.4985"))
+
+    def test_invalid_inputs(self):
+        self.assertIsNone(us.stop_loss_limit_from_market(21.0, 20.0))        # 교차 호가
+        self.assertIsNone(us.stop_loss_limit_from_market(0, 20.0))
+        self.assertIsNone(us.stop_loss_limit_from_market(None, 20.0))
+        self.assertIsNone(us.stop_loss_limit_from_market(20.0, 20.1, float("nan")))
+        self.assertIsNone(us.stop_loss_limit_from_market(20.0, 20.1, -1))
+        self.assertIsNone(us.stop_loss_limit_from_market(20.0, 20.1, 1.5))   # 상한 초과
+
+    def test_missing_ask_still_computes_from_bid(self):
+        # 급락장에서 매도 호가가 비어도 매수1호가 기준으로 손절 가격을 낸다
+        self.assertEqual(us.stop_loss_limit_from_market(20.0, None), Decimal("19.94"))
+        self.assertEqual(us.stop_loss_limit_from_market(20.0, 0), Decimal("19.94"))
+
+    def test_exit_limit_dispatch(self):
+        self.assertEqual(us.exit_limit_from_market("stop_loss", 20.00, 20.02),
+                         us.stop_loss_limit_from_market(20.00, 20.02))
+        self.assertEqual(us.exit_limit_from_market("take_profit", 20.00, 20.02),
+                         us.limit_from_market("sell", 20.00, 20.02))
+        self.assertEqual(us.exit_limit_from_market("trailing_stop", 20.00, 20.02),
+                         us.limit_from_market("sell", 20.00, 20.02))
+        self.assertEqual(us.exit_limit_from_market("stop_loss", 20.00, 20.02, slippage_pct=0.5),
+                         Decimal("19.90"))
+
+    def test_stop_loss_decision_carries_price_basis(self):
+        pos = us.Position("AAPL", 4, 100.0)
+        d = us.evaluate_position(pos, 97.8)
+        self.assertEqual(d["reason"], "stop_loss")
+        self.assertEqual(d["price_basis"], "stop_loss_bid_down")
+        pos2 = us.Position("AAPL", 4, 100.0, tp1_pct=3.0)
+        d2 = us.evaluate_position(pos2, 103.1)
+        self.assertNotIn("price_basis", d2)
+
+
+class TestEnvFlagStrict(unittest.TestCase):
+    """부이#395 1번: 오타(`ture`)로 실주문이 열리지 않는 엄격 판정."""
+
+    def _flag(self, value, default=False):
+        with mock.patch.dict(os.environ, {"US_TEST_FLAG": value}):
+            return us._env_flag("US_TEST_FLAG", default)
+
+    def test_only_exact_true_opens_switch(self):
+        for value in ("1", "true", "TRUE", "yes", "on", " on "):
+            self.assertTrue(self._flag(value), value)
+        for value in ("", " ", "ture", "trrue", "onn", "yess", "2"):
+            self.assertFalse(self._flag(value), value)
+
+    def test_unset_uses_default(self):
+        self.assertFalse(us._env_flag("US_TEST_FLAG_NOT_SET_395", False))
+
+    def test_dry_run_typo_keeps_dry(self):
+        for value in ("flase", "fales", "nope", ""):
+            with mock.patch.dict(os.environ, {"US_TEST_DRY": value}):
+                self.assertTrue(us._env_dry_run("US_TEST_DRY", True), value)
+        for value in ("false", "0", "no", "off"):
+            with mock.patch.dict(os.environ, {"US_TEST_DRY": value}):
+                self.assertFalse(us._env_dry_run("US_TEST_DRY", True), value)
+
+
 class TestFeesAndNetReturn(unittest.TestCase):
     def test_fee_normalization(self):
         self.assertEqual(us.normalize_round_trip_fee_pct(None), 0.25)
@@ -1606,6 +1682,34 @@ class TestModuleSafety(unittest.TestCase):
     def test_defaults_are_safe(self):
         self.assertTrue(us.DRY_RUN)
         self.assertFalse(us.LIVE_ORDERS_ENABLED)
+
+    def test_env_typos_do_not_open_live(self):
+        # 모듈을 따로 띄워 오타 환경변수로 실주문이 열리지 않는지 확인
+        import subprocess
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("NH_US_DRY_RUN", "NH_US_LIVE_ORDERS_ENABLED",
+                            "NH_US_EXTENDED_ENTRY")}
+        env.update({"NH_US_DRY_RUN": "flase", "NH_US_LIVE_ORDERS_ENABLED": "ture"})
+        code = ("import nh_us_auto_trader as m; "
+                "print(m.DRY_RUN, m.LIVE_ORDERS_ENABLED)")
+        out = subprocess.run([sys.executable, "-c", code],
+                             cwd=os.path.dirname(os.path.abspath(us.__file__)),
+                             env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), ["True", "False"])
+
+    def test_env_exact_values_work(self):
+        import subprocess
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("NH_US_DRY_RUN", "NH_US_LIVE_ORDERS_ENABLED")}
+        env.update({"NH_US_DRY_RUN": "false", "NH_US_LIVE_ORDERS_ENABLED": "TRUE"})
+        code = ("import nh_us_auto_trader as m; "
+                "print(m.DRY_RUN, m.LIVE_ORDERS_ENABLED)")
+        out = subprocess.run([sys.executable, "-c", code],
+                             cwd=os.path.dirname(os.path.abspath(us.__file__)),
+                             env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), ["False", "True"])
 
     def test_live_checklist_complete(self):
         self.assertGreaterEqual(len(us.LIVE_CHECKLIST), 6)
