@@ -511,18 +511,18 @@ class NhFinalDirectiveTest(unittest.TestCase):
 
     # ---------------- 3-4 / 4-1 리스크 기반 예산·최소 2주 ----------------
     def test_risk_based_budget_matches_seed(self):
-        """2026-12-01 1순위: 25만 원 × 최대 4종목 = 100만 원(시드 120만·예비현금 20만)."""
-        self.assertEqual(nh.NH_SEED_KRW, 1_200_000)
-        self.assertEqual(nh.MAX_BUDGET_PER_STOCK, 250_000)
+        """2026-12-02 사용자 선택: 35만 원 × 최대 4종목 ≈ 137만 원(시드 166만 = 실계좌 예수금 1,660,977원 기준)."""
+        self.assertEqual(nh.NH_SEED_KRW, 1_660_000)
+        self.assertEqual(nh.MAX_BUDGET_PER_STOCK, 350_000)
         self.assertEqual(nh.MAX_HOLDINGS, 4)
-        # 120만 × 0.6% = 7,200원 ÷ (손절 2.5% + 비용 0.22% + 예상슬리피지 0.18% = 2.90%) ≈ 248,275원
-        self.assertAlmostEqual(nh.risk_based_budget(50_000), 248_275, delta=10)
-        self.assertEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)), 248_275)
-        # 4종목 합계가 100만 원을 넘지 않고, 시드(120만) 안에 들어온다
-        self.assertLessEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)) * nh.MAX_HOLDINGS, 1_000_000)
+        # 166만 × 0.6% = 9,960원 ÷ (손절 2.5% + 비용 0.22% + 예상슬리피지 0.18% = 2.90%) ≈ 343,448원
+        self.assertAlmostEqual(nh.risk_based_budget(50_000), 343_448, delta=10)
+        self.assertEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)), 343_448)
+        # 4종목 합계가 시드(166만) 안에 들어오고, 종목당 상한 35만 원을 넘지 않는다
+        self.assertLessEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)), 350_000)
         self.assertLessEqual(min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000)) * nh.MAX_HOLDINGS, nh.NH_SEED_KRW)
-        # 동시위험: 7,200원 × 4 = 28,800원 ≤ 시드 2.5%(30,000원)
-        self.assertAlmostEqual(nh.total_risk_limit_krw(), 30_000, delta=1)
+        # 동시위험: 9,960원 × 4 = 39,840원 ≤ 시드 2.5%(41,500원)
+        self.assertAlmostEqual(nh.total_risk_limit_krw(), 41_500, delta=1)
         self.assertLessEqual(nh.risk_based_budget(50_000) * (nh.risk_per_position_pct() / 100.0) * nh.MAX_HOLDINGS,
                              nh.total_risk_limit_krw())
 
@@ -543,16 +543,16 @@ class NhFinalDirectiveTest(unittest.TestCase):
             placed.append((side, code, qty, price)) or {"accepted": True, "filled_qty": qty,
                                                       "fill_price": float(price), "pending_qty": 0})
         try:
-            # 고가주(300,000원): 한도 248,275 ÷ 300,000 = 0주 → 스킵(1주도 못 살 수 있음)
+            # 고가주(300,000원): 한도 343,448 ÷ 300,000 = 1주 → 스킵(2주 미만)
             nh.get_nh_quote_full = lambda code: (300_000, 310_000, 295_000, 290_000, 1_000_000)
             bought = nh.scan_and_buy({}, {}, 10_000_000, candidates=[{"code": "005930", "name": "삼성전자"}])
             self.assertEqual(bought, 0, f"1주만 살 수 있는 고가주를 매수함: {placed}")
             self.assertEqual(placed, [])
-            # 100,000원: 248,275 ÷ 100,000 = 2주 → 매수(25만 원 한도)
+            # 100,000원: 343,448 ÷ 100,000 = 3주 → 매수(35만 원 한도)
             nh.get_nh_quote_full = lambda code: (100_000, 103_500, 99_000, 97_000, 1_000_000)
             bought = nh.scan_and_buy({}, {}, 10_000_000, candidates=[{"code": "000660", "name": "SK하이닉스"}])
             self.assertEqual(bought, 1, f"2주 이상 가능한 종목이 막힘: {placed}")
-            self.assertEqual(placed[0][2], 2)
+            self.assertEqual(placed[0][2], 3)
         finally:
             nh.get_nh_quote_full = orig["quote"]
             nh.check_5d_trend_and_surge = orig["trend"]
@@ -2112,7 +2112,7 @@ class NhPriority123Test(unittest.TestCase):
             out = fn(*a, **k)
         return out, buf.getvalue()
 
-    # ---------------- 1순위: 25만 원 × 4종목 · 동시위험한도 ----------------
+    # ---------------- 1순위: 35만 원 × 4종목 · 동시위험한도 ----------------
     def test_holdings_limit_is_four(self):
         nh.is_buy_window = lambda: True
         nh.is_market_panic = lambda: (False, "")
@@ -2142,7 +2142,7 @@ class NhPriority123Test(unittest.TestCase):
         self.assertIn("[동시위험한도]", log, f"동시위험 한도 방어 로그가 없음: {log!r}")
 
     def test_four_positions_risk_within_limit(self):
-        """25만 원 × 4종목 = 총 위험 28,800원 ≤ 30,000원(시드 2.5%)."""
+        """35만 원 상한 × 4종목 = 총 위험 39,840원 ≤ 41,500원(시드 2.5%)."""
         budget = min(nh.MAX_BUDGET_PER_STOCK, nh.risk_based_budget(50_000))
         self.assertLessEqual(budget * (nh.risk_per_position_pct() / 100.0) * 4, nh.total_risk_limit_krw() + 1e-6)
         holdings = {c: {"qty": budget // 10_000, "avg_price": 10_000.0} for c in ("A", "B", "C")}
@@ -2294,8 +2294,8 @@ class NhPriority123Test(unittest.TestCase):
         self.assertEqual(st.get("track"), "B", "반등 트랙이 B로 기록되지 않음")
         self.assertEqual(st.get("entry_day"), nh.today_str_now())
         self.assertEqual(st.get("name"), "SK하이닉스")
-        # 트랙 B는 50% 예산(125,000원) → 50,000원 × 2주
-        self.assertEqual(rec[0][2], 2, f"하락반등 50% 예산이 적용되지 않음: {rec}")
+        # 트랙 B는 50% 예산(175,000원) → 50,000원 × 3주
+        self.assertEqual(rec[0][2], 3, f"하락반등 50% 예산이 적용되지 않음: {rec}")
 
     def test_exit_summary_line_and_jsonl_on_full_liquidation(self):
         nh.bot_managed_qty["005930"] = 3

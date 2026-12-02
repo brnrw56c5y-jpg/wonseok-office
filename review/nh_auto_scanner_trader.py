@@ -68,11 +68,11 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
   27) 잔고 대사 수량 상한(주문 qty)을 알 수 없으면 잔고 변화를 반영하지 않는다(fail-closed).
   28) 같은 종목에 활성 pending_orders가 있으면 신규 주문을 차단하고 기존 추적을 덮어쓰지 않는다.
   29) 추세·거래량·잔고·시세 조회 오류는 매수 보류/경고·실패 집계로 처리한다(fail-closed).
-- 25만 원 × 최대 4종목 자금관리(2026-12-01 1순위·사용자 선택):
-  30) 종목당 한도 `MAX_BUDGET_PER_STOCK=250,000` · 동시 보유 `MAX_HOLDINGS=4` · 거래당 허용손실 0.6%.
-     리스크 산식은 (손절 2.5% + 비용 0.22% + 예상슬리피지 0.18%) = 2.90% → 120만×0.6%÷2.9% ≈ 248,275원.
-     즉 25만 원 × 4종목 = 100만 원으로 시드 120만 원(예비현금 20만 원)과 정렬된다.
-  31) 동시위험 한도: 보유 + 미체결 매수 예약의 총예상손실이 시드의 2.5%(30,000원)를 넘으면 신규 매수를 막는다(`[동시위험한도]`).
+- 35만 원 × 최대 4종목 자금관리(2026-12-02 사용자 선택: 25만×4 → 35만×4 상향):
+  30) 종목당 한도 `MAX_BUDGET_PER_STOCK=350,000` · 동시 보유 `MAX_HOLDINGS=4` · 거래당 허용손실 0.6%.
+     리스크 산식은 (손절 2.5% + 비용 0.22% + 예상슬리피지 0.18%) = 2.90% → 166만×0.6%÷2.9% ≈ 343,448원.
+     즉 35만 원 상한 × 4종목 ≈ 최대 137만 원으로, 실계좌 예수금 166만 원(2026-12-02 09:2x 확인 1,660,977원)과 정렬된다.
+  31) 동시위험 한도: 보유 + 미체결 매수 예약의 총예상손실이 시드의 2.5%(41,500원)를 넘으면 신규 매수를 막는다(`[동시위험한도]`).
 - 오버나이트 3중 선별·익일 갭 손절(2026-12-01 2순위):
   32) `select_swing_overnight_codes`는 세후 손실 종목을 무조건 정리하고(기존 규칙 유지), 수익 종목은
      4조건 중 3개 이상 충족해야 유지한다. ①세후 +0.5% 이상 ②당일 고점 대비 -1.0% 이내
@@ -159,11 +159,11 @@ USE_MOCK = os.getenv("USE_MOCK", "true").strip().lower() not in ("false", "0", "
 DRY_RUN_ALLOW_ACCOUNT_READ = False  # DRY_RUN 중에도 계좌 조회를 허용할지 (기본 False = 계좌 접근 차단)
 ACCOUNT_NO = os.getenv("NH_ACCOUNT_NO", "").strip()
 
-MAX_BUDGET_PER_STOCK = 250_000   # 종목당 매수 금액 (원) — '25만 원 × 최대 4종목 = 총 100만 원'(1순위 확정)
+MAX_BUDGET_PER_STOCK = 350_000   # 종목당 매수 금액 (원) — '35만 원 × 최대 4종목 ≈ 총 137만 원'(2026-12-02 사용자 선택으로 25만→35만 상향)
 # 리스크 기반 매수금액(최종본 지시서 3-4/4-1 → 2026-12-01 1순위 개정): 계좌 시드의 0.6%를 거래당 허용 손실로 두고,
 # (손절폭 2.5% + 비용 0.22% + 예상슬리피지 0.18% = 2.90%)로 나눈 금액을 상한으로 쓴다.
-# 120만 × 0.6% = 7,200원 → 7,200 ÷ 2.90% ≈ 248,275원 → 25만 원 × 4종목 = 100만 원(시드 120만 중 예비현금 20만)과 정렬.
-NH_SEED_KRW = int(os.getenv("NH_SEED_KRW", "1200000") or 1_200_000)   # 실계좌 운용 시드(원)
+# 166만 × 0.6% = 9,960원 → 9,960 ÷ 2.90% ≈ 343,448원 → 35만 원 상한과 4종목 ≈ 137만 원(예수금 166만)으로 정렬.
+NH_SEED_KRW = int(os.getenv("NH_SEED_KRW", "1660000") or 1_660_000)   # 실계좌 운용 시드(원) — 2026-12-02 예수금 1,660,977원 기준
 def env_risk_per_trade_pct(default: float, specific_key: str = "NH_RISK_PER_TRADE_PCT") -> float:
     """거래당 허용 손실(%)을 환경변수에서 읽는다 — 봇별 네임스페이스 우선(2026-12-01).
 
@@ -182,7 +182,7 @@ def env_risk_per_trade_pct(default: float, specific_key: str = "NH_RISK_PER_TRAD
 # 거래당 허용 손실(% of 시드): NH_RISK_PER_TRADE_PCT 우선, 없으면 RISK_PER_TRADE_PCT(공용), 기본 0.6
 RISK_PER_TRADE_PCT = env_risk_per_trade_pct(0.6)
 EXPECTED_SLIPPAGE_PCT = 0.18      # 리스크 산식에 넣는 예상 슬리피지(%p) — 시장가 손절 체결 여유
-MAX_TOTAL_RISK_PCT = 2.5          # 동시 포지션(보유+미체결 매수) 총예상손실 한도(% of 시드) = 30,000원
+MAX_TOTAL_RISK_PCT = 2.5          # 동시 포지션(보유+미체결 매수) 총예상손실 한도(% of 시드) = 41,500원(시드 166만)
 MIN_SHARES_PER_TRADE = 2          # 산출 예산으로 2주 미만이면 절반 익절이 불가해 스킵
 MAX_HOLDINGS = 4                 # 동시 최대 보유 종목 수 — '수동 장기 보유주(ignored_codes) 제외 순수 봇 단타 관리 종목' 기준(1순위: 5→4)
 MAX_SWING_OVERNIGHT = 2          # 장 마감(15:14~15:18)에 오버나잇 스윙으로 유지하는 최대 종목 수(나머지는 정리)
@@ -773,7 +773,7 @@ def risk_based_budget(price: float) -> int:
     """리스크 기반 매수금액(지시서 3-4/4-1 → 2026-12-01 1순위 개정).
 
     시드×허용손실%(0.6%) ÷ (손절 2.5% + 비용 0.22% + 예상슬리피지 0.18% = 2.90%).
-    120만×0.6%=7,200원 ÷ 2.9% ≈ 248,275원으로, 종목당 한도 25만 원 × 4종목 = 100만 원과 정렬된다.
+    166만×0.6%=9,960원 ÷ 2.9% ≈ 343,448원으로, 종목당 한도 35만 원 × 4종목 ≈ 137만 원과 정렬된다.
     기존 종목당 한도와 비교해 작은 쪽을 쓴다(이중 축소 방지: 둘 중 하나만 적용).
     """
     loss_pct = abs(float(STOP_LOSS_PCT)) + NH_COST_PCT + float(EXPECTED_SLIPPAGE_PCT)   # 2.5 + 0.22 + 0.18 = 2.90%
@@ -789,7 +789,7 @@ def risk_per_position_pct() -> float:
 
 
 def total_risk_limit_krw() -> float:
-    """동시 포지션 총예상손실 한도(원) = 시드 × 2.5% = 30,000원(1순위)."""
+    """동시 포지션 총예상손실 한도(원) = 시드 × 2.5% = 41,500원(시드 166만)."""
     return float(NH_SEED_KRW) * (float(MAX_TOTAL_RISK_PCT) / 100.0)
 
 
@@ -3905,7 +3905,7 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
         effective_cap = int(min(base_cap, int(risk_based_budget(cur))) * adaptive_scale)
         budget = effective_cap
         tag_desc = f"{tag_desc} · Track={track_id} {adaptive_label} (한도 {effective_cap:,}원)"
-        # 1순위 동시위험 한도: 보유+미체결 매수 총예상손실이 시드의 2.5%(30,000원)를 넘으면 신규 매수 차단
+        # 1순위 동시위험 한도: 보유+미체결 매수 총예상손실이 시드의 2.5%(41,500원)를 넘으면 신규 매수 차단
         existing_risk = concurrent_risk_krw(managed_holdings)
         new_risk = effective_cap * (risk_per_position_pct() / 100.0)
         risk_cap = total_risk_limit_krw()
