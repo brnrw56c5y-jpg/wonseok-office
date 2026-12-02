@@ -2630,7 +2630,7 @@ def get_krw_cash() -> float:
     """
     if not account_access_allowed() or not upbit:
         return float(dry_run_cash)
-    raw = upbit.get_balance("KRW")
+    raw = pyupbit_account_call("예수금조회", upbit.get_balance, "KRW")
     if raw is None or str(raw).strip() == "":
         return 0.0
     cash = _parse_balance_qty(raw)
