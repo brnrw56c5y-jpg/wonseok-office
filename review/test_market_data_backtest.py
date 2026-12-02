@@ -68,6 +68,7 @@ class MarketBacktestTests(unittest.TestCase):
         self.assertGreater(len(no_trades), 0)
         self.assertEqual(len(no_trades), len(with_trades))
         self.assertLess(with_cost["net_return_pct"], no_cost["net_return_pct"])
+        self.assertLess(no_cost["trades"], len(no_trades))  # partial exit legs are grouped into positions
 
     def test_last_60_sessions_reported(self):
         f = self.make_frame()
