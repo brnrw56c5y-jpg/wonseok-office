@@ -3509,15 +3509,202 @@ def test_upbit_api_call_retries_transient_and_never_resends_timeout_order_upbit(
         restore()
     assert len(http.calls) == 1, f"타임아웃 주문을 재전송함: {len(http.calls)}회"
 
-    # ⑤ POST 응답 파싱 실패는 재시도 없이 {} (호출부 uncertain 잠금 경로)
+    # ⑤ POST 응답 파싱 실패는 재시도 없이 예외 — {}로 삼키면 호출부가 '주문 거부'로 오인해
+    #    uncertain 잠금을 건너뛴다(부이 #414). 접수 여부 불명으로 올려 fail-closed 경로를 타야 한다.
     http = _FakeHttp([_HttpResp(200, None, json_error=ValueError("bad json"))])
     restore, _ = _api_test_env(http)
     try:
-        body = up.upbit_api_call("post", "/v1/orders", {"market": "KRW-BTC"})
+        raised = None
+        try:
+            body = up.upbit_api_call("post", "/v1/orders", {"market": "KRW-BTC"})
+        except RuntimeError as e:
+            raised = e
+        assert raised is not None, "POST 응답 파싱 실패를 {}로 삼킴(불명 주문이 잠금 없이 통과)"
+        assert "접수 여부 불명" in str(raised), raised
     finally:
         restore()
-    assert body == {}, body
+    assert len(http.calls) == 1, f"파싱 실패한 주문을 재전송함: {http.calls}"
+    # DELETE(취소)도 같은 규칙 — 재전송하지 않고 예외
+    http = _FakeHttp([_HttpResp(200, None, json_error=ValueError("bad json"))])
+    restore, _ = _api_test_env(http)
+    try:
+        try:
+            up.upbit_api_call("delete", "/v1/order", {"uuid": "u-9"})
+            assert False, "DELETE 파싱 실패를 삼킴"
+        except RuntimeError:
+            pass
+    finally:
+        restore()
     assert len(http.calls) == 1, http.calls
+
+
+class _TestDF:
+    """pyupbit OHLCV DataFrame 스텁(오래된 순, 마지막 행 = 형성 중 봉)."""
+
+    def __init__(self, cols):
+        self._cols = cols
+        self.columns = list(cols.keys())
+
+    def __len__(self):
+        return len(next(iter(self._cols.values())))
+
+    @property
+    def iloc(self):
+        return self
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return _TestDF({k: v[key] for k, v in self._cols.items()})
+        if isinstance(key, str):
+            return self._cols[key]
+        raise TypeError(key)
+
+
+def _trend_df(n, close, value=None):
+    vals = [float(value) if value is not None else 1_000.0] * n
+    return _TestDF({"close": [float(close)] * n, "value": vals})
+
+
+def test_time_exit_weak_cleanup_and_grace_two_branches_upbit():
+    """60분 시간청산 2갈래: 45분 무탄력 정리 / 60분 추세 생존 유예(1회·최대 120분) / 데이터 없으면 기존 규칙"""
+    reset()
+    dead = {"ema_alive": False, "volume_ok": False, "alive": False, "dead": True, "vol_ratio": 0.4}
+    alive = {"ema_alive": True, "volume_ok": False, "alive": True, "dead": False, "vol_ratio": 0.4}
+    st = {"half_sold": False, "peak_pnl": 0.3}
+
+    # ① 45분·고점 +0.3%·현재 -0.5% + 추세·거래량 모두 죽음 → 60분 전 조기 정리
+    te = up.evaluate_time_exit(st, -0.5, 46 * 60, trend=dead)
+    assert te["action"] == "exit" and te["kind"] == "weak", te
+    assert "무탄력정리" in te["reason"], te
+    # 같은 손실이라도 추세가 살아 있으면 45분에 자르지 않는다(② 쪽으로 넘긴다)
+    assert up.evaluate_time_exit(st, -0.5, 46 * 60, trend=alive)["action"] == "hold"
+    # 추세 데이터 없음(None) → 기존 60분 규칙만(fail-safe)
+    assert up.evaluate_time_exit(st, -0.5, 46 * 60)["action"] == "hold"
+    # 고점 +1.0% 이상은 ① 대상 아님 / 45분 이전도 대상 아님
+    assert up.evaluate_time_exit({"peak_pnl": 1.2}, -0.5, 46 * 60, trend=dead)["action"] == "hold"
+    assert up.evaluate_time_exit(st, -0.5, 44 * 60, trend=dead)["action"] == "hold"
+    # 경계값: -0.3%는 정리, -0.29%는 유지
+    assert up.evaluate_time_exit(st, -0.3, 46 * 60, trend=dead)["action"] == "exit"
+    assert up.evaluate_time_exit(st, -0.29, 46 * 60, trend=dead)["action"] == "hold"
+
+    # ② 60분·고점 +0.4%·현재 -0.1%(본절 부근) + 추세 생존 → 1회 유예
+    st2 = {"half_sold": False, "peak_pnl": 0.4}
+    te2 = up.evaluate_time_exit(st2, -0.1, 61 * 60, trend=alive)
+    assert te2["action"] == "grace" and te2["kind"] == "grace", te2
+    assert "유예" in te2["log"], te2
+    # 유예 기록 후 120분 전에는 유지
+    st2["grace_used"] = True
+    assert up.evaluate_time_exit(st2, -0.1, 119 * 60, trend=alive)["action"] == "hold"
+    # 유예 중 -0.3% 이하로 무너지고 추세도 죽으면 ①이 먼저 정리(손실 확대 차단)
+    assert up.evaluate_time_exit(st2, -0.6, 70 * 60, trend=dead)["kind"] == "weak"
+    # 120분 상한 → 유예만료 청산
+    te3 = up.evaluate_time_exit(st2, -0.1, 120 * 60, trend=alive)
+    assert te3["action"] == "exit" and te3["kind"] == "grace_end", te3
+    assert "유예만료" in te3["reason"], te3
+    # 유예 조건 미달(-0.4%)이면 기존 고점미달 청산 / 데이터 없으면 60분 청산 유지
+    te4 = up.evaluate_time_exit({"half_sold": False, "peak_pnl": 0.4}, -0.4, 61 * 60, trend=alive)
+    assert te4["action"] == "exit" and te4["kind"] == "peak_short", te4
+    te5 = up.evaluate_time_exit({"half_sold": False, "peak_pnl": 0.4}, -0.1, 61 * 60)
+    assert te5["action"] == "exit" and te5["kind"] == "peak_short", te5
+    # 유예 중 +0.5% 이상은 시간청산 대상 아님(기회비용회전이 담당)
+    assert up.evaluate_time_exit(st2, 0.6, 70 * 60, trend=alive)["action"] == "hold"
+
+
+def test_time_exit_trend_snapshot_confirmed_bars_and_cache_upbit():
+    """추세 스냅샷: 확정봉 EMA·15분 거래대금 판정, TTL 캐시, 조회 실패·비실계좌는 None(fail-safe)"""
+    reset()
+    up.reset_time_exit_trend_cache()
+    # 비실계좌(테스트 모의)에서는 API를 부르지 않고 None
+    up.upbit = FakeUpbit()
+    assert up.fetch_time_exit_trend("KRW-A", 1_000.0) is None
+
+    orig_real = up._is_real_upbit_client
+    orig_ohlcv = _pyupbit.get_ohlcv
+    calls = []
+    state = {"vol_mul": 1.5, "raise": False}
+
+    def fake_get_ohlcv(ticker, interval="minute15", count=60):
+        calls.append((ticker, interval))
+        if state["raise"]:
+            raise RuntimeError("network down")
+        if interval == "minute5":
+            # 확정 29봉(모두 1,000) + 형성봉 2,000 → 형성봉을 빼면 EMA20 = 1,000
+            return _trend_df(30, 1_000.0)
+        df = _trend_df(25, 1_000.0)
+        # 오래된 순: …·직전 확정 1,000·마지막 확정 1,000×배수·형성봉 0
+        df._cols["value"] = [1_000.0] * 23 + [1_000.0, 1_000.0 * state["vol_mul"], 0.0]
+        return df
+
+    up._is_real_upbit_client = lambda: True
+    _pyupbit.get_ohlcv = fake_get_ohlcv
+    try:
+        # ① 현재가가 EMA 위 + 거래대금 1.5배 → 추세 살아 있음
+        snap = up.fetch_time_exit_trend("KRW-A", 1_005.0)
+        assert snap and snap["ema_alive"] is True and snap["volume_ok"] is True, snap
+        assert snap["alive"] is True and snap["dead"] is False, snap
+        assert abs(snap["vol_ratio"] - 1.5) < 1e-9, snap
+        # ② TTL 캐시: 30초 안 재호출은 OHLCV를 다시 부르지 않고 현재가만 갱신
+        n_calls = len(calls)
+        snap2 = up.fetch_time_exit_trend("KRW-A", 995.0, now_ts=time.time() + 30)
+        assert len(calls) == n_calls, f"TTL 안인데 봉을 다시 조회함: {calls[n_calls:]}"
+        assert snap2["ema_alive"] is False and snap2["alive"] is True, snap2   # 거래량이 살아 있으면 alive
+        # ③ TTL 만료 후 거래대금 0.5배 → 거래량 미달
+        up.reset_time_exit_trend_cache()
+        state["vol_mul"] = 0.5
+        snap3 = up.fetch_time_exit_trend("KRW-A", 995.0, now_ts=time.time() + 120)
+        assert snap3["volume_ok"] is False and snap3["dead"] is True, snap3
+        # ④ 조회 예외 → None(기존 60분 규칙으로 폴백) + 실패도 TTL 캐시
+        up.reset_time_exit_trend_cache()
+        state["raise"] = True
+        before = len(calls)
+        assert up.fetch_time_exit_trend("KRW-B", 1_000.0) is None
+        assert up.fetch_time_exit_trend("KRW-B", 1_000.0) is None
+        assert len(calls) == before + 1, f"실패 캐시가 없어 매번 조회함: {calls[before:]}"
+    finally:
+        up._is_real_upbit_client = orig_real
+        _pyupbit.get_ohlcv = orig_ohlcv
+        up.reset_time_exit_trend_cache()
+
+
+def test_monitor_time_exit_two_branches_upbit():
+    """monitor_positions: 45분 무탄력이면 매도, 60분 본절+추세 생존이면 유예(매도 없음)"""
+    reset()
+    up.TIME_EXIT_TREND_FN = lambda tk, px=None: {
+        "ema_alive": False, "volume_ok": False, "alive": False, "dead": True, "vol_ratio": 0.3}
+    try:
+        # ① 47분·-0.6%·고점 +0.2% + 추세·거래량 죽음 → 무탄력 정리 매도
+        fake = FakeUpbit(cash=0.0, balances={"W": [100.0, 1_000.0]}, price=994.0)
+        up.upbit = fake
+        quotes({"KRW-W": 994.0})
+        up.bot_managed_qty["KRW-W"] = 100.0
+        up.trailing_state["KRW-W"] = {"half_sold": False, "peak_pnl": 0.2,
+                                      "entered_at": time.time() - 47 * 60}
+        out = capture_stdout(lambda: up.monitor_positions({"KRW-W": {"qty": 100.0, "avg_price": 1_000.0}}))
+        sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+        assert sells, f"무탄력(47분·-0.6%·추세죽음)인데 정리 매도가 없음: {fake.account_calls}"
+        assert "무탄력정리" in out or any("무탄력정리" in str(t) for t in up.daily_trades), out[-400:]
+    finally:
+        up.TIME_EXIT_TREND_FN = None
+
+    # ② 61분·-0.1%·고점 +0.3% + 추세 생존 → 매도 없이 1회 유예
+    reset()
+    up.TIME_EXIT_TREND_FN = lambda tk, px=None: {
+        "ema_alive": True, "volume_ok": False, "alive": True, "dead": False, "vol_ratio": 0.8}
+    try:
+        fake2 = FakeUpbit(cash=0.0, balances={"G": [100.0, 1_000.0]}, price=999.0)
+        up.upbit = fake2
+        quotes({"KRW-G": 999.0})
+        up.bot_managed_qty["KRW-G"] = 100.0
+        up.trailing_state["KRW-G"] = {"half_sold": False, "peak_pnl": 0.3,
+                                      "entered_at": time.time() - 61 * 60}
+        out2 = capture_stdout(lambda: up.monitor_positions({"KRW-G": {"qty": 100.0, "avg_price": 1_000.0}}))
+        sells2 = [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+        assert not sells2, f"추세 생존 유예 대상인데 60분에 매도함: {fake2.account_calls}"
+        assert up.trailing_state["KRW-G"].get("grace_used") is True, up.trailing_state["KRW-G"]
+        assert "유예" in out2, out2[-400:]
+    finally:
+        up.TIME_EXIT_TREND_FN = None
+    up.reset_time_exit_trend_cache()
 
 
 def test_query_order_by_intent_retries_transient_parse_error_upbit():
@@ -3840,6 +4027,10 @@ if __name__ == "__main__":
         ("㉔ 일일정산 4장 청산 사유별 성과", test_daily_summary_includes_exit_reason_section_upbit),
         ("㉔ pyupbit 계정 호출 스로틀·재시도", test_pyupbit_account_call_retries_and_throttles_upbit),
         ("㉔ 주문조회 예외 → 서명 GET uuid 폴백", test_query_upbit_order_falls_back_to_signed_get_upbit),
+        ("㉕ 60분 시간청산 2갈래(무탄력 정리·추세 유예 120분)",
+         test_time_exit_weak_cleanup_and_grace_two_branches_upbit),
+        ("㉕ 추세 스냅샷 확정봉·TTL 캐시·실패 폴백", test_time_exit_trend_snapshot_confirmed_bars_and_cache_upbit),
+        ("㉕ monitor 무탄력 정리·유예 반영", test_monitor_time_exit_two_branches_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

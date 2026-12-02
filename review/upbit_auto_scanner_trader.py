@@ -155,6 +155,19 @@
      `query_order_by_intent()`·`query_upbit_order()`는 백오프 재시도 후 identifier/uuid 단건 서명 조회로 넘어간다.
  67) `summarize_exit_log()`: `logs/upbit_exit_log.jsonl`을 종료 사유별(하드손절·트레일링·60분 시간청산·목표익절·1차익절·
      기회비용회전)로 건수·승률·총순손익·평균순손익을 집계한다(테스트 가짜 티커 제외). 일일정산 4장에도 같은 요약을 남긴다.
+- 60분 시간청산 2갈래 개선(2026-12-02 원석님 확정 — 실거래 14건 근거):
+ 68) 60분 시간청산이 유일한 손실원(14건·승률 21.4%·-3,049원)이어서 두 갈래로 나눈다.
+     ① 무탄력/약세 정리: 45분 경과 & 고점 < +1.0% & 현재 <= -0.3% & 5분·15분 EMA 아래이면서
+        15분 거래대금이 직전 15분의 70% 미만(추세·거래량 모두 죽음)이면 60분을 기다리지 않고 정리한다
+        (`시간청산-무탄력정리`). 질질 끌려 내려오는 소폭 손실 누적을 끊는 쪽이다.
+     ② 추세 생존 유예: 60분이 지나도 고점 < +1.0%·현재 >= -0.3%(본절 부근)이고 5분/15분 EMA 위이거나
+        거래량이 유지(직전 15분의 70% 이상)되면 청산을 1회만 유예해 최대 120분까지 슈팅을 기다린다
+        (`시간청산-유예` → 120분 상한에서 `시간청산-유예만료`). 어제 TRUMP·ENSO처럼 1시간 횡보 뒤
+        급등하는 경우를 버리지 않기 위한 장치다.
+     추세·거래량 데이터를 못 읽으면 두 갈래를 모두 적용하지 않고 기존 60분 규칙 그대로 동작한다(fail-safe).
+     유예 중에도 하드 손절 -2.5%·45분 회전(+0.5%)·① 정리 규칙은 그대로 먼저 적용된다.
+ 69) 주문 POST 응답 JSON 파싱 실패는 `{}`로 삼키지 않고 예외로 올린다(부이 #414): `{}`는 호출부에서
+     '빈 응답=주문 거부'로 오인돼 uncertain 잠금 없이 지나갈 수 있었다. 이제 접수 여부 불명으로 처리한다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -239,6 +252,20 @@ TIME_EXIT_SEC = 3600        # 진입 후 60분 경과 시 부진 포지션 시�
 TIME_EXIT_MIN_PEAK_PCT = 1.0# 시간청산 예외 고점 기준 (+1.0% 이상 찍었으면 유지)
 TIME_EXIT_PNL_PCT = 0.5     # 시간청산 기본 조건의 '현재 수익률' 기준 (+0.5% 미만 & 고점 +1.0% 미만 → 청산)
 TIME_EXIT_MOMENTUM_LOSS_EXIT = False  # 고점 +1.0% 이상 후 동력소실도 청산할지(기본 False: 관찰 로그만, 기존 예외 원칙 보존)
+# 60분 시간청산 2갈래(2026-12-02 원석님 확정, 실거래 14건 근거) — 위 노트 68
+#  ① 무탄력/약세 조기 정리: 45분이 지나도 고점 < +1.0%·현재 <= -0.3%이고 5분/15분 EMA 아래 + 거래대금 감소면
+#     '질질 끌려 내려오기' 전에 정리한다.
+#  ② 추세 생존 유예: 60분 도달 시 현재 >= -0.3%(본절 부근)이고 5분/15분 EMA 위 또는 거래량 유지면
+#     1회만 유예해 최대 120분까지 슈팅을 기다린다.
+TIME_EXIT_WEAK_START_SEC = 2700          # ① 점검 시작: 45분(기회비용회전 2단계와 같은 시점)
+TIME_EXIT_WEAK_PNL_PCT = -0.3            # ① 현재 수익률 조건(이 이하 = 손실)
+TIME_EXIT_WEAK_VOL_RATIO = 0.7           # ① 거래대금 감소: 최근 확정 15분 < 직전 확정 15분 × 0.7
+TIME_EXIT_GRACE_PNL_PCT = -0.3           # ② 유예 조건: 현재 수익률 >= -0.3%(본절 부근)
+TIME_EXIT_GRACE_MAX_SEC = 7200           # ② 유예 상한: 진입 후 최대 120분
+TIME_EXIT_TREND_VOL_RATIO = 0.7          # ② 거래량 유지 기준(직전 확정 15분 대비 70% 이상)
+TIME_EXIT_TREND_EMA_LEN = 20             # 5분/15분 단기 추세 EMA 기간
+TIME_EXIT_TREND_TTL_SEC = 60             # 추세 스냅샷 캐시 TTL(30초 감시에서 1분 1회만 조회)
+TIME_EXIT_TREND_FN = None                # 테스트 주입용 추세 조회 함수(ticker, cur_price) -> dict|None
 # 기회비용 회전(2026-12-01 프로 기법, 사용자 확정 #24511): Freqtrade minimal_roi식 '2단계 시간 감쇠' 청산.
 #  30분 넘게 1차 익절에 못 닿았는데 +1.5% 이상이면 30분 단계에서, 45분 넘었는데 +0.5% 이상이면 45분 단계에서
 #  전량 익절 회전해 슬롯을 비운다. 60분 시간청산(고점 < +1.0% & 현재 < +0.5% = 손실/미약 방어)과 역할이 다르다.
@@ -317,6 +344,8 @@ FAKE_EXIT_TICKERS = frozenset({
 # 청산 사유 대분류(위에서부터 먼저 맞는 라벨을 쓴다 — '1차익절'이 '손절'보다 먼저, '트레일링'이 일반 익절보다 먼저).
 EXIT_REASON_GROUPS = (
     ("트레일링", ("트레일링",)),
+    ("무탄력 조기정리", ("무탄력정리",)),
+    ("시간청산 유예만료", ("유예만료",)),
     ("60분 시간청산", ("시간청산",)),
     ("기회비용회전", ("기회비용회전",)),
     ("1차익절(절반)", ("1차익절",)),
@@ -2826,7 +2855,8 @@ def upbit_api_call(method: str, path: str, params: dict = None):
     - 호출 전 API_THROTTLE로 최소 간격을 지켜 429를 예방한다.
     - 조회(GET)는 429·5xx·네트워크 오류·본문 파싱 실패를 짧은 백오프로 재시도한다(멱등).
     - 주문(POST)·취소(DELETE)는 429(거래소가 요청을 거절한 응답)일 때만 재시도한다.
-      타임아웃·연결 끊김은 '접수 여부 불명'이므로 재전송하지 않고 예외로 올려 uncertain 잠금을 타게 한다.
+      타임아웃·연결 끊김·2xx인데 본문을 해석할 수 없는 응답은 '접수 여부 불명'이므로 재전송하지 않고
+      예외로 올려 uncertain 잠금을 타게 한다({}로 삼키면 호출부가 '주문 거부'로 오인한다 — 부이 #414).
     - pyupbit은 identifier를 주문에 실을 수 없고 내부에서 예외를 삼키므로 주문·식별자 조회는 이 경로를 쓴다.
     """
     params = {k: v for k, v in (params or {}).items() if v is not None}
@@ -2881,7 +2911,12 @@ def upbit_api_call(method: str, path: str, params: dict = None):
                       f"재시도 {attempt + 1}/{API_MAX_RETRIES}")
                 continue
             print(f"[API파싱오류] {method.upper()} {path} 응답을 JSON으로 해석할 수 없음({type(e).__name__}: {e})")
-            return {}
+            if idempotent:
+                return {}
+            # 주문(POST)·취소(DELETE)는 2xx여도 본문을 못 읽으면 접수 여부 불명이다.
+            # {}를 돌려주면 호출부가 '빈 응답=주문 거부'로 오인해 uncertain 잠금 없이 지나간다 → 예외로 올린다(부이 #414).
+            raise RuntimeError(f"업비트 {method.upper()} {path} 응답을 JSON으로 해석할 수 없음"
+                               f"({type(e).__name__}) — 접수 여부 불명")
         if isinstance(body, dict) and body.get("error"):
             err = body.get("error")
             name = str(err.get("name") or "") if isinstance(err, dict) else str(err)
@@ -3799,24 +3834,144 @@ def _resolve_trailing_stop_price(st: dict, avg_price: float) -> float:
     return st["trailing_stop_price"]
 
 
-def evaluate_time_exit(st: dict, pnl: float, elapsed_sec: float) -> dict:
-    """시간청산 판정을 구조화해 돌려준다(지시서 2-4).
+# ---------------------------------------------------------------------------
+# 60분 시간청산 2갈래 판정용 단기 추세 스냅샷 (2026-12-02)
+# ---------------------------------------------------------------------------
+_TIME_EXIT_TREND_CACHE = {}
 
-    기본 조건: 60분 경과 & 고점 < +1.0% & 현재 < +0.5% → 청산
+
+def reset_time_exit_trend_cache() -> None:
+    """추세 스냅샷 캐시 초기화(테스트·수동 점검용)."""
+    _TIME_EXIT_TREND_CACHE.clear()
+
+
+def _confirmed_values(df, column: str) -> list:
+    """pyupbit OHLCV DataFrame(최신순)에서 형성 중인 마지막 봉을 뺀 확정봉 값을 오래된 순으로."""
+    try:
+        if df is None or len(df) < 2 or column not in df.columns:
+            return []
+        return [float(v) for v in list(df.iloc[:-1][column])]
+    except Exception:
+        return []
+
+
+def fetch_time_exit_trend(ticker: str, cur_price: float = None, now_ts: float = None) -> dict:
+    """시간청산 2갈래(무탄력 정리·추세 생존 유예) 판정용 5분/15분 추세·거래량 스냅샷.
+
+    - ema_alive: 현재가가 5분봉 EMA20 또는 15분봉 EMA20 위 (단기 추세 살아 있음)
+    - volume_ok: 최근 확정 15분 거래대금 >= 직전 확정 15분 거래대금 × TIME_EXIT_TREND_VOL_RATIO
+    - dead: EMA 아래이면서 거래량도 감소 → 무탄력 정리 근거
+    - alive: ema_alive 또는 volume_ok (원석님 지시 "5분/15분 EMA 위 또는 거래량 유지")
+    확정봉만 쓰고, TTL(TIME_EXIT_TREND_TTL_SEC) 캐시로 30초 감시에서 API 호출을 1분 1회로 줄인다.
+    실계좌 클라이언트가 없거나(테스트·DRY_RUN) 조회·계산에 실패하면 None → 호출부는 기존 60분 규칙만 쓴다.
+    """
+    if not _is_real_upbit_client():
+        return None
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    cached = _TIME_EXIT_TREND_CACHE.get(ticker)
+    if cached and now_ts - float(cached.get("ts", 0.0)) < TIME_EXIT_TREND_TTL_SEC:
+        snap = cached.get("snap")
+        if not snap:
+            return None
+        snap = dict(snap)
+        if cur_price is not None and is_finite_price(cur_price):
+            px = float(cur_price)
+            snap["price"] = px
+            snap["ema_alive"] = bool((snap.get("ema5") and px >= snap["ema5"]) or
+                                     (snap.get("ema15") and px >= snap["ema15"]))
+            snap["alive"] = bool(snap["ema_alive"] or snap.get("volume_ok"))
+            snap["dead"] = bool((not snap["ema_alive"]) and (not snap.get("volume_ok")))
+        return snap
+    try:
+        df5 = pyupbit.get_ohlcv(ticker, interval="minute5", count=TIME_EXIT_TREND_EMA_LEN + 10)
+        df15 = pyupbit.get_ohlcv(ticker, interval="minute15", count=TIME_EXIT_TREND_EMA_LEN + 5)
+    except Exception as e:
+        print(f"[추세스냅샷] {ticker} 5분/15분봉 조회 실패({type(e).__name__}: {e}) → 시간청산은 기존 60분 규칙만 적용")
+        _TIME_EXIT_TREND_CACHE[ticker] = {"ts": now_ts, "snap": None}
+        return None
+    closes5 = _confirmed_values(df5, "close")
+    closes15 = _confirmed_values(df15, "close")
+    values15 = _confirmed_values(df15, "value")
+    ema5_series = ema_series(closes5, TIME_EXIT_TREND_EMA_LEN)
+    ema15_series = ema_series(closes15, TIME_EXIT_TREND_EMA_LEN)
+    if not ema5_series or not ema15_series:
+        _TIME_EXIT_TREND_CACHE[ticker] = {"ts": now_ts, "snap": None}
+        return None
+    ema5 = float(ema5_series[-1])
+    ema15 = float(ema15_series[-1])
+    price = float(cur_price) if is_finite_price(cur_price) else float(closes5[-1])
+    vol_ratio = None
+    if len(values15) >= 2 and values15[-2] > 0:
+        vol_ratio = values15[-1] / values15[-2]
+    volume_ok = bool(vol_ratio is not None and vol_ratio >= TIME_EXIT_TREND_VOL_RATIO)
+    ema_alive = bool(price >= ema5 or price >= ema15)
+    snap = {
+        "ema5": ema5, "ema15": ema15, "price": price, "vol_ratio": vol_ratio,
+        "ema_alive": ema_alive, "volume_ok": volume_ok,
+        "alive": bool(ema_alive or volume_ok),
+        "dead": bool((not ema_alive) and (not volume_ok)),
+    }
+    _TIME_EXIT_TREND_CACHE[ticker] = {"ts": now_ts, "snap": dict(snap)}
+    return snap
+
+
+def evaluate_time_exit(st: dict, pnl: float, elapsed_sec: float, trend: dict = None) -> dict:
+    """시간청산 판정을 구조화해 돌려준다(지시서 2-4 · 2026-12-02 두 갈래 개선).
+
+    기본 조건: 60분 경과 & 고점 < +1.0% & 현재 < +0.5% → 청산(고점미달).
+    ① 무탄력/약세 정리: 45분 경과 & 고점 < +1.0% & 현재 <= -0.3% & 추세·거래량 모두 죽음(trend['dead'])이면
+      60분을 기다리지 않고 청산(kind='weak').
+    ② 추세 생존 유예: 60분 도달 시 현재 >= -0.3%이고 추세 또는 거래량이 살아 있으면(trend['alive'])
+      1회 유예(action='grace', 호출부가 st['grace_used']=True로 기록). 유예는 최대 120분까지 유지하고,
+      유예 만료 시 청산(kind='grace_end'). 유예 중에도 ① 규칙과 하드 손절·45분 회전이 먼저 적용된다.
+    trend가 None(데이터 없음·테스트)이면 ①·②를 건너뛰고 기존 60분 규칙만 쓴다(fail-safe).
     고점 +1.0% 이상을 찍었지만 동력이 죽은 경우는 기본적으로 '관찰 로그'만 남기고 유지한다
     (기존 +1.0% 예외 원칙 보존). TIME_EXIT_MOMENTUM_LOSS_EXIT=True 로 바꾸면 그 경우도 청산한다.
-    반환: {"action": "hold"|"exit", "reason": 사유, "log": 로그문장, "kind": "peak_short"|"momentum"}
+    반환: {"action": "hold"|"exit"|"grace", "reason": 사유, "log": 로그문장,
+           "kind": "peak_short"|"momentum"|"weak"|"grace"|"grace_end"}
     """
     peak = float(st.get("peak_pnl", 0.0) or 0.0)
     if not math.isfinite(peak):
         peak = 0.0
     if not math.isfinite(pnl):
         return {"action": "hold", "reason": "", "log": "", "kind": ""}
+    # ① 무탄력/약세 조기 정리 — 45분이 지나도 고점 미미 + 손실 + 추세·거래량 모두 죽음
+    if (trend is not None and elapsed_sec >= TIME_EXIT_WEAK_START_SEC
+            and peak < TIME_EXIT_MIN_PEAK_PCT and float(pnl) <= TIME_EXIT_WEAK_PNL_PCT
+            and bool(trend.get("dead"))):
+        ratio = trend.get("vol_ratio")
+        ratio_txt = f"{ratio:.2f}배" if isinstance(ratio, (int, float)) else "확인불가"
+        return {
+            "action": "exit", "kind": "weak",
+            "reason": "시간청산-무탄력정리",
+            "log": (f"🩹 시간청산-무탄력정리 ({TIME_EXIT_WEAK_START_SEC // 60}분 경과, 고점 {peak:+.2f}% < "
+                    f"+{TIME_EXIT_MIN_PEAK_PCT:.1f}%, 현재 {pnl:+.2f}% <= {TIME_EXIT_WEAK_PNL_PCT:.1f}%, "
+                    f"5분/15분 EMA 아래·15분 거래대금 {ratio_txt}) -> 조기 정리"),
+        }
     if elapsed_sec < TIME_EXIT_SEC:
         return {"action": "hold", "reason": "", "log": "", "kind": ""}
     if pnl >= TIME_EXIT_PNL_PCT:
         return {"action": "hold", "reason": "", "log": "", "kind": ""}
     if peak < TIME_EXIT_MIN_PEAK_PCT:
+        if st.get("grace_used"):
+            if elapsed_sec >= TIME_EXIT_GRACE_MAX_SEC:
+                return {
+                    "action": "exit", "kind": "grace_end",
+                    "reason": "시간청산-유예만료",
+                    "log": (f"⏱️ 시간청산-유예만료 ({TIME_EXIT_GRACE_MAX_SEC // 60}분 상한 도달, "
+                            f"고점 {peak:+.2f}%, 현재 {pnl:+.2f}%) -> 정리"),
+                }
+            return {"action": "hold", "kind": "grace", "reason": "", "log": ""}
+        if (trend is not None and float(pnl) >= TIME_EXIT_GRACE_PNL_PCT and bool(trend.get("alive"))):
+            ratio = trend.get("vol_ratio")
+            ratio_txt = f"{ratio:.2f}배" if isinstance(ratio, (int, float)) else "확인불가"
+            return {
+                "action": "grace", "kind": "grace",
+                "reason": "시간청산-유예",
+                "log": (f"⏳ 시간청산-유예 (60분 경과·고점 {peak:+.2f}%·현재 {pnl:+.2f}% 본절 부근, "
+                        f"5분/15분 추세 생존·15분 거래대금 {ratio_txt}) -> 최대 "
+                        f"{TIME_EXIT_GRACE_MAX_SEC // 60}분까지 1회 유예"),
+            }
         return {
             "action": "exit", "kind": "peak_short",
             "reason": "시간청산-고점미달",
@@ -3927,7 +4082,22 @@ def monitor_positions(managed_positions: dict):
                 print(f"[회전지연] {ticker} 회전 청산 주문 미체결 → 잔량 추적하며 체결 후 30분 잠금 적용"
                       f"(confirm_pending_order·잔고 대사에서 note_rotation_exit_fill_once로 연결)")
             continue
-        te = evaluate_time_exit(st, pnl, elapsed)
+        # 45분 이후에는 5분/15분 추세·15분 거래대금을 함께 본다(읽기 전용, 실패하면 기존 60분 규칙만)
+        trend = None
+        if (not DRY_RUN) and elapsed >= TIME_EXIT_WEAK_START_SEC:
+            fetcher = TIME_EXIT_TREND_FN or fetch_time_exit_trend
+            try:
+                trend = fetcher(ticker, cur)
+            except Exception as e:
+                print(f"[추세스냅샷] {ticker} 추세 판정 예외({type(e).__name__}: {e}) → 기존 60분 규칙만 적용")
+                trend = None
+        te = evaluate_time_exit(st, pnl, elapsed, trend=trend)
+        if not st["half_sold"] and te["action"] == "grace":
+            st["grace_used"] = True   # 유예는 1회만(상태 파일에 저장돼 재시작 후에도 유지)
+            if not st.get("grace_logged"):
+                print(f"{ticker} {te['log']}")
+                st["grace_logged"] = True
+            continue
         if not st["half_sold"] and te["log"] and not st.get("time_exit_logged"):
             print(f"{ticker} {te['log']}")
             st["time_exit_logged"] = True
