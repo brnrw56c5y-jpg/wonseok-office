@@ -139,6 +139,9 @@ def fetch_upbit_candles(market: str, unit: int, start_utc: datetime,
     frame = frame.drop_duplicates("date").set_index("date").sort_index()
     frame = frame[(frame.index >= pd.Timestamp(start_utc)) &
                   (frame.index <= pd.Timestamp(end_utc))]
+    # Never trade on an unfinished candle (daily and intraday alike).
+    candle_span = pd.Timedelta(days=1) if unit == 0 else pd.Timedelta(minutes=unit)
+    frame = frame[frame.index + candle_span <= pd.Timestamp(end_utc)]
     return frame.apply(pd.to_numeric, errors="coerce").dropna()
 
 
@@ -457,7 +460,7 @@ def run():
         x["ema20"] = x["close"].ewm(span=20, adjust=False).mean()
         x["ema60"] = x["close"].ewm(span=60, adjust=False).mean()
         prev_high = x["high"].shift(1).rolling(20).max()
-        vol_avg = x["volume"].rolling(20).mean()
+        vol_avg = x["volume"].shift(1).rolling(20).mean()
         x["vol_ratio"] = x["volume"] / vol_avg
         x["atr"] = pd.concat([
             x["high"] - x["low"],
