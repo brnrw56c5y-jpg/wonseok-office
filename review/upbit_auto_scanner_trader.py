@@ -170,6 +170,18 @@
      유예 중에도 하드 손절 -2.5%·45분 회전(+0.5%)·① 정리 규칙은 그대로 먼저 적용된다.
  69) 주문 POST 응답 JSON 파싱 실패는 `{}`로 삼키지 않고 예외로 올린다(부이 #414): `{}`는 호출부에서
      '빈 응답=주문 거부'로 오인돼 uncertain 잠금 없이 지나갈 수 있었다. 이제 접수 여부 불명으로 처리한다.
+- 제미나이 진단 5건 보완(2026-12-02):
+ 70) 매수 미체결 추적이 끝나기 전 `trailing_state`를 지우지 않는다: `prune_stale_trailing_state()`가
+     `pending_orders`·`parked_buy_orders`에 있는 코인은 보존한다. 지우면 진입 때 고정한 `tp1_pct`·`track`·
+     `entry_krw`·`entered_at`이 사라져 ATR 기반 1차 익절·트랙 성과가 무너졌다.
+ 71) 공개 시세 조회도 `PUBLIC_QUOTE_THROTTLE`(0.12초)+`requests.Session` 재사용: `get_top_krw_tickers()`는
+     `public_quote_get()`으로, `pyupbit.get_ohlcv/get_orderbook/get_current_price`는 `quote_ohlcv()`·
+     `quote_orderbook()`·`quote_current_price()`로 모아 429를 예방한다. 429면 쿨다운 뒤 1회만 재시도(멱등 GET).
+ 72) `warn_manual_reconcile()` 의도시각을 `datetime.fromtimestamp(..., tz=KST)`로 표시(UTC 서버 9시간 오차 제거).
+ 73) `note_profit_exit()`는 실제 체결이 확인된 경우만: 최종 목표익절·트레일링 매도도 `filled_qty > 0`일 때만
+     30분 재진입 잠금을 건다(주문 거절·미체결 상태에서 잠그면 팔지도 못한 코인을 30분간 다시 못 산다).
+ 74) `calc_wilder_rsi()` NaN·범위밖이면 `None`(fail-closed): 호출부는 `rsi is None`이면 진입을 건너뛴다.
+     예전 50.0 폴백은 데이터 이상을 '중립 RSI'처럼 보이게 했다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -208,7 +220,7 @@ SECRET_KEY = os.getenv("UPBIT_SECRET_KEY", "").strip()
 
 BUDGET_PER_COIN = 200_000   # 코인당 매수 금액 (원)
 MAX_HOLDINGS = 3            # 동시 최대 보유 코인 수
-MAX_DAILY_BUYS = 20         # 하루 최대 신규 매수 횟수
+MAX_DAILY_BUYS = 50         # 하루 최대 신규 매수 횟수(2026-12-02 원석님 요청: 20 → 50, 손절·손실 한도는 유지)
 MAX_DAILY_STOP_LOSSES = 2   # 하루 손절 2회 시 당일 신규 매수 자동 중단
 FIRST_TAKE_PROFIT_PCT = 3.0 # 1차 절반 익절 (%)
 FINAL_TAKE_PROFIT_PCT = 15.0# 최종 목표 익절 (%)
@@ -702,6 +714,32 @@ def has_active_pending_order(ticker: str, side: str = None) -> bool:
     if str(info.get("status") or "") in LOCKED_STATUSES:
         return True
     return False
+
+
+def prune_stale_trailing_state(managed_positions: dict) -> None:
+    """보유에서 빠지고 미체결 주문도 없는 코인의 trailing_state를 정리한다.
+
+    매수 미체결(pending_orders)과 매도 때문에 보존한 매수 추적(parked_buy_orders)은
+    **아직 체결 전**이므로 상태를 지우면 안 된다. 여기서 지우면 진입 시 고정한
+    tp1_pct·track·entry_krw·entered_at이 사라져 ATR 기반 1차 익절·트랙 통계가 무너진다
+    (2026-12-02 제미나이 진단).
+    """
+    for t in list(trailing_state.keys()):
+        if t in BALANCE_PARSE_ERROR_TICKERS:
+            continue   # 잔고 파싱 실패 = 상태 보존
+        if t in pending_orders or t in parked_buy_orders:
+            continue   # 매수 미체결 대기 = 체결 전 → 보존
+        if t not in managed_positions and t not in bot_managed_qty:
+            del trailing_state[t]
+
+
+def prune_missing_bot_managed_qty(positions: dict) -> None:
+    """계좌에 없고 미체결 주문도 없는 코인의 bot_managed_qty를 정리한다(파싱 실패 코인은 보존)."""
+    for t in list(bot_managed_qty.keys()):
+        if t in BALANCE_PARSE_ERROR_TICKERS:
+            continue   # 잔고 파싱 실패 = 봇 관리 수량 보존
+        if t not in positions and not is_order_pending(t) and balance_zero_confirmed(t):
+            del bot_managed_qty[t]
 
 
 def is_order_pending(ticker: str) -> bool:
@@ -1681,7 +1719,7 @@ def warn_manual_reconcile(ticker: str, info: dict, age_sec: float, history_check
     except Exception:
         qty = 0.0
     try:
-        created = datetime.fromtimestamp(float(info.get("ts", 0) or 0)).strftime("%m-%d %H:%M:%S")
+        created = datetime.fromtimestamp(float(info.get("ts", 0) or 0), tz=KST).strftime("%m-%d %H:%M:%S")
     except Exception:
         created = "(미상)"
     hist_txt = "완료/취소 이력까지 확인했지만" if history_checked else "완료/취소 이력 확인 없이"
@@ -2374,9 +2412,13 @@ def send_daily_summary(positions: dict):
 
 
 def get_top_krw_tickers(top_n: int = 10) -> list[str]:
-    """전체 KRW 마켓(유의종목 제외)을 100개씩 나눠 조회해 거래대금 상위 N개 추출 (공개 시세)"""
+    """전체 KRW 마켓(유의종목 제외)을 100개씩 나눠 조회해 거래대금 상위 N개 추출 (공개 시세)
+
+    공개 시세 조회도 `PUBLIC_QUOTE_THROTTLE`(0.12초)과 재사용 세션을 거친다(2026-12-02).
+    한 묶음이라도 비정상 응답이면 이번 스캔은 후보 없이 넘긴다(일부만으로 상위 N개를 만들면 순위가 틀어진다).
+    """
     try:
-        all_info = requests.get("https://api.upbit.com/v1/market/all?isDetails=true", timeout=5).json()
+        all_info = public_quote_get("https://api.upbit.com/v1/market/all?isDetails=true", timeout=5).json()
         safe_markets = [
             m["market"] for m in all_info
             if m["market"].startswith("KRW-")
@@ -2386,7 +2428,11 @@ def get_top_krw_tickers(top_n: int = 10) -> list[str]:
         all_tickers = []
         for i in range(0, len(safe_markets), 100):
             chunk = safe_markets[i:i + 100]
-            r = requests.get("https://api.upbit.com/v1/ticker", params={"markets": ",".join(chunk)}, timeout=5)
+            r = public_quote_get("https://api.upbit.com/v1/ticker", params={"markets": ",".join(chunk)}, timeout=5)
+            if _response_status(r) != 200:
+                print(f"[거래대금 상위 조회 오류] HTTP {_response_status(r)} (ticker {i // 100 + 1}번째 묶음) "
+                      f"→ 이번 스캔 보류")
+                return []
             data = r.json()
             if isinstance(data, list):
                 all_tickers.extend(data)
@@ -2402,17 +2448,31 @@ def get_top_krw_tickers(top_n: int = 10) -> list[str]:
         return []
 
 
-def calc_wilder_rsi(series, period: int = 14) -> float:
-    """업비트 차트와 동일한 Wilder 지수이동평균(EMA) 기반 RSI"""
-    delta = series.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, float("nan"))
-    rsi = 100 - (100 / (1 + rs))
-    val = rsi.iloc[-1]
-    return float(val) if val == val else 50.0
+def calc_wilder_rsi(series, period: int = 14) -> float | None:
+    """업비트 차트와 동일한 Wilder 지수이동평균(EMA) 기반 RSI.
+
+    계산할 수 없으면(봉 부족·NaN·inf·0~100 범위 밖) **None**을 돌려준다(fail-closed, 2026-12-02 제미나이 진단).
+    예전에는 50.0을 돌려줬는데, 데이터 이상을 '중립 RSI'로 둔갑시키면
+    - 트랙 A(`is_uptrend_pullback_ready`)는 RSI 62 이하만 보므로 통과했고
+    - 트랙 B(`is_downtrend_bounce_ready`)는 이전 RSI와 비교하므로 조용히 미달로 처리됐다.
+    호출부는 None이면 신규 진입을 건너뛰고 로그만 남긴다.
+    """
+    try:
+        if series is None:
+            return None
+        delta = series.diff()
+        gain = delta.clip(lower=0)
+        loss = -delta.clip(upper=0)
+        avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+        avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+        rs = avg_gain / avg_loss.replace(0, float("nan"))
+        rsi = 100 - (100 / (1 + rs))
+        val = rsi.iloc[-1]
+    except Exception:
+        return None
+    if not is_finite_number(val) or not (0.0 <= float(val) <= 100.0):
+        return None
+    return float(val)
 
 
 def _current_prices(tickers) -> dict:
@@ -2422,7 +2482,7 @@ def _current_prices(tickers) -> dict:
         return {}
     out = {}
     try:
-        res = pyupbit.get_current_price(list(tickers))
+        res = quote_current_price(list(tickers))
         if isinstance(res, dict):
             for k, v in res.items():
                 if is_finite_price(v):
@@ -2436,7 +2496,7 @@ def _current_prices(tickers) -> dict:
         pass
     for t in tickers:
         try:
-            px = pyupbit.get_current_price(t)
+            px = quote_current_price(t)
             if is_finite_price(px):
                 out[t] = float(px)
         except Exception:
@@ -2829,6 +2889,71 @@ class ApiThrottle:
 
 
 API_THROTTLE = ApiThrottle()
+
+
+# ── 공개 시세(비계정) 조회: 스로틀 + 세션 재사용 (2026-12-02 제미나이 진단) ─────────────
+# 업비트 공개 시세 API도 초당 호출 제한이 있다. 스캔 1회에 후보별 15분봉·1시간봉·호가 조회가
+# 몰리면 429(too_many_requests)가 나고, 그때는 후보 판정이 비어 신규 진입이 멈춘다.
+# 계정 API(API_THROTTLE)와 별도로 공개 시세 전용 간격·세션을 둔다.
+PUBLIC_QUOTE_MIN_INTERVAL_SEC = 0.12   # 공개 시세 호출 최소 간격(≈8회/초)
+PUBLIC_QUOTE_THROTTLE = ApiThrottle(PUBLIC_QUOTE_MIN_INTERVAL_SEC)
+_QUOTE_SESSION = None
+_QUOTE_SESSION_UNAVAILABLE = False
+
+
+def quote_session():
+    """공개 시세용 `requests.Session`(연결·DNS 재사용). 쓸 수 없으면 None → `requests.get` 폴백.
+
+    테스트의 requests 스텁처럼 Session이 없는 환경에서도 동작해야 하므로 지연 생성하고,
+    만들 수 없으면 다시 시도하지 않는다(경고 로그도 내지 않는다).
+    """
+    global _QUOTE_SESSION, _QUOTE_SESSION_UNAVAILABLE
+    if _QUOTE_SESSION is not None:
+        return _QUOTE_SESSION
+    if _QUOTE_SESSION_UNAVAILABLE:
+        return None
+    factory = getattr(requests, "Session", None)
+    if not isinstance(factory, type):
+        _QUOTE_SESSION_UNAVAILABLE = True
+        return None
+    try:
+        _QUOTE_SESSION = factory()
+    except Exception:
+        _QUOTE_SESSION_UNAVAILABLE = True
+        return None
+    return _QUOTE_SESSION
+
+
+def public_quote_get(url: str, **kwargs):
+    """공개 시세 GET — 호출 간 최소 간격을 지키고 세션을 재사용한다. 429면 1회만 재시도."""
+    resp = None
+    for attempt in (0, 1):
+        PUBLIC_QUOTE_THROTTLE.wait()
+        session = quote_session()
+        resp = session.get(url, **kwargs) if session is not None else requests.get(url, **kwargs)
+        if _response_status(resp) != 429 or attempt:
+            return resp
+        cooldown = PUBLIC_QUOTE_THROTTLE.note_rate_limited(_retry_after_header(resp))
+        print(f"[공개시세제한] 429 응답 → {cooldown:.1f}초 쿨다운 후 1회 재시도({url})")
+    return resp
+
+
+def quote_ohlcv(ticker: str, interval: str, count: int):
+    """pyupbit.get_ohlcv 공개 시세 조회 — 호출 간 최소 간격 보장(429 예방)."""
+    PUBLIC_QUOTE_THROTTLE.wait()
+    return pyupbit.get_ohlcv(ticker, interval=interval, count=count)
+
+
+def quote_orderbook(ticker: str):
+    """pyupbit.get_orderbook 공개 시세 조회 — 호출 간 최소 간격 보장(429 예방)."""
+    PUBLIC_QUOTE_THROTTLE.wait()
+    return pyupbit.get_orderbook(ticker)
+
+
+def quote_current_price(ticker_or_list):
+    """pyupbit.get_current_price 공개 시세 조회 — 호출 간 최소 간격 보장(429 예방)."""
+    PUBLIC_QUOTE_THROTTLE.wait()
+    return pyupbit.get_current_price(ticker_or_list)
 
 
 def _api_error_body(name: str, message: str) -> dict:
@@ -3889,9 +4014,9 @@ def fetch_time_exit_trend(ticker: str, cur_price: float = None, now_ts: float = 
     try:
         # 공용 스로틀을 경유해 분당 6회 수준의 공개 봉 조회도 429 예방 간격을 지킨다(안전장치 일관성)
         API_THROTTLE.wait()
-        df5 = pyupbit.get_ohlcv(ticker, interval="minute5", count=TIME_EXIT_TREND_EMA_LEN + 10)
+        df5 = quote_ohlcv(ticker, "minute5", TIME_EXIT_TREND_EMA_LEN + 10)
         API_THROTTLE.wait()
-        df15 = pyupbit.get_ohlcv(ticker, interval="minute15", count=TIME_EXIT_TREND_EMA_LEN + 5)
+        df15 = quote_ohlcv(ticker, "minute15", TIME_EXIT_TREND_EMA_LEN + 5)
     except Exception as e:
         print(f"[추세스냅샷] {ticker} 5분/15분봉 조회 실패({type(e).__name__}: {e}) → 시간청산은 기존 60분 규칙만 적용")
         _TIME_EXIT_TREND_CACHE[ticker] = {"ts": now_ts, "snap": None}
@@ -4001,7 +4126,7 @@ def monitor_positions(managed_positions: dict):
         if has_active_pending_order(ticker, side="sell"):
             continue
         try:
-            cur_raw = pyupbit.get_current_price(ticker)
+            cur_raw = quote_current_price(ticker)
         except Exception as e:
             note_quote_failure(ticker, f"시세 예외 {type(e).__name__}")
             print(f"[시세경고] {ticker} 시세 조회 예외({type(e).__name__}: {e}) → 손절·트레일링 판단 건너뜀"
@@ -4052,8 +4177,13 @@ def monitor_positions(managed_positions: dict):
 
         if pnl >= FINAL_TAKE_PROFIT_PCT:
             print(f"🚀 {ticker} 최종 목표({FINAL_TAKE_PROFIT_PCT}%) 도달 -> 전량 매도")
-            _sell(qty, f"목표익절 {pnl:+.2f}%")
-            note_profit_exit(ticker)   # 최종 익절 → 30분 뒤 재눌림 공략 허용
+            res = _sell(qty, f"목표익절 {pnl:+.2f}%")
+            # 체결이 확인된 경우에만 30분 재진입 잠금(2026-12-02 제미나이 진단): 주문이 거절·미체결인데
+            # 잠그면 팔지도 못한 코인을 30분간 다시 공략하지 못한다.
+            if res.get("filled_qty", 0) > 0:
+                note_profit_exit(ticker)
+            elif res.get("accepted"):
+                print(f"[목표익절지연] {ticker} 목표익절 주문 미체결 → 잔량 추적(체결 전에는 재진입 잠금 없음)")
             continue
 
         if not st["half_sold"] and pnl >= _tp1_pct_of(st):
@@ -4120,8 +4250,12 @@ def monitor_positions(managed_positions: dict):
         if st["half_sold"] and hit:
             print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, "
                   f"기준 {stop_price:,.2f}원 · {trail_floor:+.2f}% · 현재 {cur:,.2f}원) -> 잔여 전량 매도")
-            _sell(qty, f"트레일링 {pnl:+.2f}%")
-            note_profit_exit(ticker)   # 트레일링 익절 → 30분 뒤 재눌림 공략 허용
+            res = _sell(qty, f"트레일링 {pnl:+.2f}%")
+            # 최종 목표익절과 동일 기준: 실제 체결이 확인됐을 때만 30분 재진입 잠금을 건다.
+            if res.get("filled_qty", 0) > 0:
+                note_profit_exit(ticker)
+            elif res.get("accepted"):
+                print(f"[트레일링지연] {ticker} 트레일링 매도 주문 미체결 → 잔량 추적(체결 전에는 재진입 잠금 없음)")
 
 
 def is_us_open_volatility_window(now_kst: datetime | None = None) -> bool:
@@ -4183,7 +4317,7 @@ def check_btc_crash_cooldown(now_ts: float = None) -> float:
     if remaining > 0:
         return remaining
     try:
-        df15 = pyupbit.get_ohlcv("KRW-BTC", interval="minute15", count=3)
+        df15 = quote_ohlcv("KRW-BTC", "minute15", 3)
     except Exception as e:
         print(f"[BTC쿨다운] BTC 15분봉 조회 실패({type(e).__name__}: {e}) → 쿨다운 판단 보류")
         return 0.0
@@ -4206,7 +4340,7 @@ def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
     """KRW-BTC 1시간봉 또는 15분봉이 급락 중이면 True 반환."""
     try:
         has_valid_btc_data = False
-        df = pyupbit.get_ohlcv("KRW-BTC", interval="minute60", count=2)
+        df = quote_ohlcv("KRW-BTC", "minute60", 2)
         if df is not None and len(df) >= 1:
             o = float(df["open"].iloc[-1])
             c = float(df["close"].iloc[-1])
@@ -4215,7 +4349,7 @@ def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
                 pct_1h = ((c - o) / o) * 100.0
                 if pct_1h <= threshold_pct:
                     return True, pct_1h
-        df15 = pyupbit.get_ohlcv("KRW-BTC", interval="minute15", count=2)
+        df15 = quote_ohlcv("KRW-BTC", "minute15", 2)
         if df15 is not None and len(df15) >= 1:
             o15 = float(df15["open"].iloc[-1])
             c15 = float(df15["close"].iloc[-1])
@@ -4242,7 +4376,7 @@ def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
     """
     try:
         # 형성 중 봉 1개를 버리고도 확정봉 20개를 확보하기 위해 21봉 이상 조회한다
-        df_1h = pyupbit.get_ohlcv(ticker, interval="minute60", count=31)
+        df_1h = quote_ohlcv(ticker, "minute60", 31)
         if df_1h is None:
             return False, 0.0
         closes = df_1h["close"]
@@ -4276,14 +4410,19 @@ def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
         return False, 0.0
 
 
-def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
+def is_downtrend_bounce_ready(df_15m, rsi_now: float | None) -> bool:
     """하락장 보조 트랙(B): 확정봉 15분봉 RSI 35 이하→상승 전환 + 직전 확정봉 고가 회복 + 거래량 동반 시만 50% 소액 진입.
 
     rsi_now는 호출부에서 확정봉(iloc[-2])까지로 계산한 RSI다. 진행 중인 봉(iloc[-1])은 보지 않는다(3순위 B안).
+    RSI를 계산할 수 없으면(None) 비교 자체가 성립하지 않으므로 진입하지 않는다(fail-closed).
     """
+    if rsi_now is None:
+        return False
     if len(df_15m) < 27:
         return False
     rsi_prev = calc_wilder_rsi(df_15m["close"].iloc[:-2], 14)   # 확정봉(-2) 바로 전 봉(-3)의 RSI
+    if rsi_prev is None:
+        return False
     if not (rsi_prev <= 35.0 and rsi_now > rsi_prev):
         return False
     prev_high = float(df_15m["high"].iloc[-2])      # 확정봉 고가
@@ -4296,12 +4435,15 @@ def is_downtrend_bounce_ready(df_15m, rsi_now: float) -> bool:
     return vol_avg <= 0 or max(cur_vol, prev_vol) >= vol_avg
 
 
-def is_uptrend_pullback_ready(df_15m, rsi_now: float) -> tuple[bool, float]:
+def is_uptrend_pullback_ready(df_15m, rsi_now: float | None) -> tuple[bool, float]:
     """상승 주도 코인(A)의 건강한 눌림 반등 확인(확정봉 기준).
 
     직전 확정봉(iloc[-2]) 종가가 최근 2시간(확정봉 포함 8봉, iloc[-9:-1]) 고점 대비 -0.8%~-3.5% 눌림 +
     그 전 봉보다 하락 멈춤 + RSI 62 이하. 진행 중인 봉(iloc[-1])은 계산에서 뺀다(3순위 B안).
+    RSI가 None(계산 불가·NaN)이면 진입하지 않는다(fail-closed).
     """
+    if rsi_now is None:
+        return False, 0.0
     if len(df_15m) < 10 or rsi_now > RSI_PULLBACK_MAX:
         return False, 0.0
     recent_high = float(df_15m["high"].iloc[-9:-1].max())
@@ -4326,7 +4468,7 @@ def get_orderbook_metrics(ticker: str) -> dict | None:
     조회 실패·비정상 응답은 None(fail-closed: 호가를 모르면 신규 진입하지 않는다).
     """
     try:
-        ob = pyupbit.get_orderbook(ticker)
+        ob = quote_orderbook(ticker)
         if isinstance(ob, list) and ob:
             ob = ob[0]
         if not isinstance(ob, dict):
@@ -4577,7 +4719,7 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         if krw_cash < risk_entry_floor_krw():
             break
         t0 = time.monotonic()
-        df = pyupbit.get_ohlcv(ticker, interval="minute15", count=OHLCV_15M_COUNT)
+        df = quote_ohlcv(ticker, "minute15", OHLCV_15M_COUNT)
         if time.monotonic() - t0 > MAX_DATA_DELAY_SEC:
             if quote_failure_should_stop(ticker, "OHLCV 응답 지연"):
                 break
@@ -4964,16 +5106,9 @@ def _run_bot_inner():
                 summary_sent_date = today_str
                 save_state(today_str)
 
-            for t in list(trailing_state.keys()):
-                if t in BALANCE_PARSE_ERROR_TICKERS:
-                    continue   # 잔고 파싱 실패 = 상태 보존
-                if t not in managed_positions and t not in bot_managed_qty:
-                    del trailing_state[t]
-            for t in list(bot_managed_qty.keys()):
-                if t in BALANCE_PARSE_ERROR_TICKERS:
-                    continue   # 잔고 파싱 실패 = 봇 관리 수량 보존
-                if t not in positions and not is_order_pending(t) and balance_zero_confirmed(t):
-                    del bot_managed_qty[t]
+            # 매수 미체결 중인 코인의 tp1_pct·track·entry_krw·entered_at은 보존한다(2026-12-02 수정)
+            prune_stale_trailing_state(managed_positions)
+            prune_missing_bot_managed_qty(positions)
 
             # 1. 봇이 실제 체결로 보유한 수량만 분할 익절 / 트레일링 / 손절 감시
             monitor_positions(managed_positions)

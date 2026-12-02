@@ -62,6 +62,9 @@ sys.modules["pyupbit"] = _pyupbit
 
 import upbit_auto_scanner_trader as up  # noqa: E402
 
+# 다른 테스트가 monkeypatch하는 계산 함수의 원본 참조(테스트 간 오염 방지용)
+_ORIGINAL_CALC_RSI = up.calc_wilder_rsi
+
 PASSED = []
 FAILED = []
 
@@ -3914,6 +3917,236 @@ def test_query_upbit_order_falls_back_to_signed_get_upbit():
     assert row["remaining_qty"] == 0.0 and row["source"].startswith("주문조회"), row
 
 
+# =====================================================================
+# 제미나이 진단 5건 보완(2026-12-02) 회귀 테스트
+# =====================================================================
+def test_trailing_state_kept_while_buy_pending_upbit():
+    """매수 미체결(pending/parked) 중에는 tp1_pct·track·entry_krw·entered_at을 지우지 않는다"""
+    reset()
+    state = {"half_sold": False, "peak_pnl": 0.0, "entered_at": 111.0,
+             "tp1_pct": 4.2, "track": "A", "entry_krw": 250_000.0}
+    up.trailing_state["KRW-BUY"] = dict(state)
+    up.pending_orders["KRW-BUY"] = {
+        "side": "buy", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+        "status": up.ORDER_STATUS_ACCEPTED, "ts": time.time(), "reason": "주도눌림",
+    }
+    up.prune_stale_trailing_state({})   # 아직 체결 전(보유 0)
+    assert up.trailing_state.get("KRW-BUY") == state, \
+        f"매수 미체결 중 진입 상태가 삭제됨: {up.trailing_state}"
+
+    # 매도 때문에 보존한 매수 추적(parked_buy_orders)도 아직 체결 전이다
+    up.parked_buy_orders["KRW-BUY"] = dict(up.pending_orders.pop("KRW-BUY"))
+    up.prune_stale_trailing_state({})
+    assert up.trailing_state.get("KRW-BUY") == state, "parked 매수 추적 중 상태가 삭제됨"
+
+    # 추적이 끝나고 보유·봇관리에도 없으면 정리한다
+    up.parked_buy_orders.clear()
+    up.prune_stale_trailing_state({})
+    assert "KRW-BUY" not in up.trailing_state, "체결·보유·주문 모두 없는데 상태가 남음"
+
+
+def test_public_quote_throttle_and_session_reuse_upbit():
+    """공개 시세는 재사용 세션으로 조회하고 호출 간 최소 간격을 지킨다(429 예방)"""
+    reset()
+    old = {"sleep": up.API_SLEEP_FN, "throttle": up.PUBLIC_QUOTE_THROTTLE,
+           "session": up._QUOTE_SESSION, "unavail": up._QUOTE_SESSION_UNAVAILABLE,
+           "requests": up.requests}
+    delays = []
+    calls = []
+    markets = [{"market": "KRW-AAA", "market_event": {"warning": False}},
+               {"market": "KRW-BBB", "market_event": {"warning": False}}]
+    tickers = [{"market": "KRW-BBB", "acc_trade_price_24h": 9e11, "signed_change_rate": 0.01},
+               {"market": "KRW-AAA", "acc_trade_price_24h": 1e12, "signed_change_rate": 0.02}]
+
+    class _Resp:
+        status_code = 200
+
+        def __init__(self, data):
+            self._d = data
+
+        def json(self):
+            return self._d
+
+    class _Sess:
+        def get(self, url, **kw):
+            calls.append(url)
+            return _Resp(tickers if url.endswith("/v1/ticker") else markets)
+
+    def _no_direct_get(*a, **k):
+        raise AssertionError("공개 시세는 재사용 세션을 써야 합니다")
+
+    up._QUOTE_SESSION = _Sess()
+    up._QUOTE_SESSION_UNAVAILABLE = False
+    up.PUBLIC_QUOTE_THROTTLE = up.ApiThrottle(0.05)
+    up.API_SLEEP_FN = lambda s: delays.append(float(s))
+    up.requests = types.SimpleNamespace(get=_no_direct_get)
+    try:
+        got = up.get_top_krw_tickers(1)
+    finally:
+        up.API_SLEEP_FN = old["sleep"]
+        up.PUBLIC_QUOTE_THROTTLE = old["throttle"]
+        up._QUOTE_SESSION = old["session"]
+        up._QUOTE_SESSION_UNAVAILABLE = old["unavail"]
+        up.requests = old["requests"]
+    assert got == ["KRW-AAA"], f"거래대금 상위 추출 실패: {got}"
+    assert len(calls) == 2, f"시장·티커 2회 모두 세션으로 가야 함: {calls}"
+    assert any(d > 0 for d in delays), f"공개 시세 스로틀 대기가 없음: {delays}"
+
+    # Session이 없는 환경(테스트 스텁 등)에서는 기존 requests.get으로 폴백한다
+    calls2 = []
+
+    def _direct(url, **kw):
+        calls2.append(url)
+        return _Resp(markets if url.endswith("isDetails=true") else [])
+
+    up._QUOTE_SESSION = None
+    up._QUOTE_SESSION_UNAVAILABLE = False
+    up.PUBLIC_QUOTE_THROTTLE = up.ApiThrottle(0.0)
+    up.requests = types.SimpleNamespace(get=_direct)
+    try:
+        assert up.quote_session() is None, "Session 없는 환경에서 세션을 만들어선 안 됨"
+        up.get_top_krw_tickers(1)
+    finally:
+        up.PUBLIC_QUOTE_THROTTLE = old["throttle"]
+        up._QUOTE_SESSION = old["session"]
+        up._QUOTE_SESSION_UNAVAILABLE = old["unavail"]
+        up.requests = old["requests"]
+    assert calls2 and calls2[0].endswith("isDetails=true"), f"폴백 조회 실패: {calls2}"
+
+
+def test_quote_wrappers_throttle_pyupbit_calls_upbit():
+    """pyupbit 공개 시세 호출도 같은 스로틀을 거친다(인자 전달 포함)"""
+    reset()
+    old = {"sleep": up.API_SLEEP_FN, "throttle": up.PUBLIC_QUOTE_THROTTLE,
+           "ohlcv": _pyupbit.get_ohlcv}
+    delays = []
+    seen = {}
+
+    def _ohlcv(ticker, interval="minute15", count=60):
+        seen["args"] = (ticker, interval, count)
+        return "df"
+
+    _pyupbit.get_ohlcv = _ohlcv
+    up.PUBLIC_QUOTE_THROTTLE = up.ApiThrottle(0.05)
+    up.API_SLEEP_FN = lambda s: delays.append(float(s))
+    try:
+        assert up.quote_ohlcv("KRW-AAA", "minute60", 31) == "df"
+        up.quote_ohlcv("KRW-AAA", "minute15", 96)
+    finally:
+        up.API_SLEEP_FN = old["sleep"]
+        up.PUBLIC_QUOTE_THROTTLE = old["throttle"]
+        _pyupbit.get_ohlcv = old["ohlcv"]
+    assert seen["args"] == ("KRW-AAA", "minute15", 96), f"pyupbit 인자 전달 오류: {seen}"
+    assert any(d > 0 for d in delays), f"pyupbit 공개 시세 스로틀 없음: {delays}"
+
+
+def test_warn_manual_reconcile_prints_kst_time_upbit():
+    """[수동대사필요] 의도시각은 KST 기준으로 표시한다(UTC 서버 9시간 오차 제거)"""
+    from zoneinfo import ZoneInfo
+    reset()
+    ts = 1_764_633_600.0   # 2025-12-02 06:00 KST = 2025-12-01 21:00 UTC
+    old_kst = up.KST
+    up.KST = ZoneInfo("UTC")   # 봇이 '설정된 시간대'를 실제로 쓰는지로 검증한다
+    try:
+        out = capture_stdout(lambda: up.warn_manual_reconcile(
+            "KRW-X", {"ts": ts, "qty": 1.0, "side": "buy", "intent_id": "T-1"}, 1800, True))
+    finally:
+        up.KST = old_kst
+    utc_txt = datetime.fromtimestamp(ts, tz=ZoneInfo("UTC")).strftime("%m-%d %H:%M:%S")
+    kst_naive_txt = datetime.fromtimestamp(ts).strftime("%m-%d %H:%M:%S")
+    assert f"의도시각 {utc_txt}" in out, f"tz=KST(현재 패치된 UTC) 적용 안 됨: {out}"
+    assert f"의도시각 {kst_naive_txt}" not in out or utc_txt == kst_naive_txt, \
+        "서버 로컬시각(naive)으로 출력됨"
+
+
+def test_note_profit_exit_only_on_confirmed_fill_upbit():
+    """최종 목표익절·트레일링도 실제 체결이 확인된 경우에만 30분 재진입 잠금"""
+    reset()
+    orig_sell = up.execute_sell
+
+    def _accepted_unfilled(*a, **k):
+        return {"accepted": True, "filled_qty": 0.0, "fill_price": 0.0,
+                "pending_qty": 10.0, "order_no": "u-1"}
+
+    def _filled(qty=10.0):
+        return lambda *a, **k: {"accepted": True, "filled_qty": qty, "fill_price": 1_160.0,
+                                "pending_qty": 0.0, "order_no": "u-2"}
+
+    try:
+        # ① 최종 목표익절: 접수만 되고 미체결 → 잠금 없음
+        quotes({"KRW-F": 1_160.0})   # +16% (최종 목표 15%)
+        up.execute_sell = _accepted_unfilled
+        up.monitor_positions({"KRW-F": {"qty": 10.0, "avg_price": 1_000.0}})
+        assert "KRW-F" not in up.profit_exit_ts, "미체결 목표익절인데 30분 재진입 잠금이 걸림"
+
+        # ② 최종 목표익절: 체결 확인 → 잠금
+        up.trailing_state.clear()
+        up.pending_orders.clear()
+        up.execute_sell = _filled()
+        up.monitor_positions({"KRW-F": {"qty": 10.0, "avg_price": 1_000.0}})
+        assert "KRW-F" in up.profit_exit_ts, "체결됐는데 30분 재진입 잠금이 없음"
+
+        # ③ 트레일링: 미체결 → 잠금 없음 / 체결 → 잠금
+        for filled in (False, True):
+            up.profit_exit_ts.clear()
+            up.pending_orders.clear()
+            up.trailing_state["KRW-T"] = {"half_sold": True, "peak_pnl": 1.0,
+                                          "entered_at": time.time(), "trail_floor": -999.0}
+            quotes({"KRW-T": 9_990.0})   # -0.1% ≤ 본절잠금 +0.3% → 트레일링 발동(기준 10,000원)
+            up.execute_sell = _filled() if filled else _accepted_unfilled
+            up.monitor_positions({"KRW-T": {"qty": 10.0, "avg_price": 10_000.0}})
+            if filled:
+                assert "KRW-T" in up.profit_exit_ts, "트레일링 체결인데 잠금이 없음"
+            else:
+                assert "KRW-T" not in up.profit_exit_ts, "미체결 트레일링인데 잠금이 걸림"
+    finally:
+        up.execute_sell = orig_sell
+
+
+def test_calc_wilder_rsi_fails_closed_on_nan_upbit():
+    """RSI 계산 불가(NaN·무변동)는 50.0이 아니라 None → 진입 건너뜀"""
+    import pandas as pd
+    reset()
+    _patched_rsi = up.calc_wilder_rsi
+    up.calc_wilder_rsi = _ORIGINAL_CALC_RSI   # 앞선 테스트가 남긴 monkeypatch 제거
+    try:
+        _assert_rsi_fail_closed(pd)
+    finally:
+        up.calc_wilder_rsi = _patched_rsi
+
+
+def _assert_rsi_fail_closed(pd):
+    nan_tail = pd.Series([float("nan")] * 25)
+    assert up.calc_wilder_rsi(nan_tail, 14) is None, "NaN 시계열인데 숫자를 돌려줌(예전 50.0 폴백)"
+    inf_series = pd.Series([float("inf")] * 25)
+    assert up.calc_wilder_rsi(inf_series, 14) is None, "inf 시계열인데 숫자를 돌려줌"
+    flat = pd.Series([100.0] * 25)
+    assert up.calc_wilder_rsi(flat, 14) is None, "무변동(avg_loss=0)인데 숫자를 돌려줌"
+    mixed = pd.Series([100.0 + (5.0 if i % 2 else -5.0) for i in range(40)])
+    val = up.calc_wilder_rsi(mixed, 14)
+    assert val is not None and 0.0 <= val <= 100.0, f"정상 시계열 RSI 계산 실패: {val!r}"
+
+    class _DF(dict):
+        def __len__(self):
+            return 40
+
+    df = _DF(close=pd.Series([100.0] * 40), high=pd.Series([101.0] * 40),
+             low=pd.Series([99.0] * 40), open=pd.Series([100.0] * 40),
+             volume=pd.Series([1.0] * 40))
+    assert up.is_downtrend_bounce_ready(df, None) is False, "RSI None인데 트랙 B 비교로 들어감"
+    assert up.is_uptrend_pullback_ready(df, None) == (False, 0.0), "RSI None인데 트랙 A 판정 통과"
+
+
+def test_max_daily_buys_is_50_and_blocks_scan_upbit():
+    """2026-12-02 원석님 요청: 업비트 하루 신규 매수 한도 20 → 50회(손절·손실 한도는 그대로)"""
+    reset()
+    assert up.MAX_DAILY_BUYS == 50, f"하루 매수 한도가 50회가 아님: {up.MAX_DAILY_BUYS}"
+    assert up.MAX_DAILY_STOP_LOSSES == 2, f"일일 손절 한도가 바뀜: {up.MAX_DAILY_STOP_LOSSES}"
+    assert up.MAX_DAILY_LOSS_KRW == -10_000, f"일일 손실 한도가 바뀜: {up.MAX_DAILY_LOSS_KRW}"
+    up.daily_buys = up.MAX_DAILY_BUYS
+    assert up.scan_and_buy({}, {}, 10_000_000) == 0, "한도 도달인데 신규 매수 순회가 돌아감"
+
+
 if __name__ == "__main__":
     tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
         ("⑬ cancel_wait을 잔량 0으로 보지 않음", test_cancel_wait_is_not_zero_remaining),
@@ -4060,6 +4293,14 @@ if __name__ == "__main__":
         ("㉕ 추세 스냅샷 확정봉·TTL 캐시·실패 폴백", test_time_exit_trend_snapshot_confirmed_bars_and_cache_upbit),
         ("㉕ monitor 무탄력 정리·유예 반영", test_monitor_time_exit_two_branches_upbit),
         ("㉖ 부이#418 거래대금 미확인 시 조기정리 금지", test_time_exit_weak_skips_when_volume_unknown_upbit),
+        ("㉗ 매수 미체결 중 trailing_state 보존", test_trailing_state_kept_while_buy_pending_upbit),
+        ("㉗ 공개 시세 스로틀·세션 재사용", test_public_quote_throttle_and_session_reuse_upbit),
+        ("㉗ pyupbit 공개 시세도 스로틀 경유", test_quote_wrappers_throttle_pyupbit_calls_upbit),
+        ("㉗ 수동대사 경고 의도시각 KST 표시", test_warn_manual_reconcile_prints_kst_time_upbit),
+        ("㉗ 목표익절·트레일링 재진입 잠금은 체결 확인 시만",
+         test_note_profit_exit_only_on_confirmed_fill_upbit),
+        ("㉗ RSI NaN → None(fail-closed)", test_calc_wilder_rsi_fails_closed_on_nan_upbit),
+        ("㉘ 하루 매수 한도 50회(손절·손실 한도 불변)", test_max_daily_buys_is_50_and_blocks_scan_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

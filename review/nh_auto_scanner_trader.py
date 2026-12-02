@@ -96,7 +96,8 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
   39) 거대 매도벽 회피: 현재가 응답의 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × 3.0 이면 `[매도벽회피]`로 진입 스킵.
      잔량을 모르면 1시간 1회 `[매도벽미확인]` 경고 후 기존 필터 유지(추가 API 호출 없음).
   40) 09:00~09:05 시초가 흔들림 회피: `[장초반대기] 09:05 이후 신규 진입`으로 신규 단타 매수를 건너뛰고,
-     보유·오버나이트 종목의 갑 손절·감시는 그대로 수행한다.
+     보유·오버나이트 종목의 갑 손절·감시는 그대로 수행한다(2026-12-02: 장 시간 자체를 09:00부터 열어
+     익일갭손절이 실제로 돌게 수정 — 아래 54).
   41) 트랙 A 상한 축소: MAX_CHANGE_PCT 12% → **10%**(+10% 초과 과열주는 추격하지 않는다).
   42) 트랙 A 거래량 패턴: 1분봉 반등 확인에 '눌림 구간 거래량 수축 → 반등 봉에서 직전 봉 대비 재증가'를 추가로 요구한다.
 - 레퍼런스 보완·리뷰 반영(2026-12-01: ChatGPT 단타 봇 레퍼런스 · 제미나이 실전 단타 봇 2건 · 셋톡 키링#352·부이#353):
@@ -128,6 +129,17 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
      `[잔고불완전]`으로 이번 순회 매매를 보류한다(`RuntimeError`). 부분·모순 된 스냅샷으로 매도·추적삭제를 하지 않는다.
      실응답에는 종목명·코드가 빈 0수량 대응 행이 정상으로 섞여 오므로 그런 행은 건너뛰고(수량이 살아 있으면 보류),
      평단이 비었거나 0인 보유 행은 '평단 미제공'으로 보아 포지션을 버리지 않고 그 종목만 판단을 건너뛴다.
+- 제미나이 진단 4건 보완(2026-12-02):
+  54) `is_market_open()`을 09:00~15:30으로 연다(예전 09:05). 09:00~09:04에 `monitor_positions()`가 돌지 않아
+     익일 시초가 갭 손절(`OPENING_GAP_WINDOW` 09:00~09:15, -2.5%)이 비어 있던 사각지대를 없앤다.
+     **신규 매수만** `is_opening_quiet_window()`(09:00~09:05)·`is_buy_window()`(09:10~14:50)로 막는다.
+  55) 시각 표기 `datetime.fromtimestamp(..., tz=KST)`: 손절체결품질 로그의 요청·확인시각과 미체결 대사 시각이
+     UTC 서버에서 9시간 빠르게 남던 오차를 없앤다.
+  56) USE_MOCK 시세 파싱을 실전과 일치: `_naver_mock_quote()`가 네이버 당일 `price` 행에서
+     현재가·고가·저가·시가·거래량 5개를 모두 채운다. 예전에는 `basic` 응답에 고가가 없어 **고가=현재가**,
+     시가·저가·거래량=0 으로 실전(NH currentPrice)과 값이 달라 스윙 판정이 모의에서만 틀렸다.
+  57) 네이버 조회에 `naver_get()`(requests.Session 재사용 + 0.12초 간격)을 쓴다: 일봉·분봉·지수·등락률·
+     모의시세 조회가 매번 연결을 새로 열지 않아 지연·차단 위험이 줄어든다(Session 없는 환경은 requests.get 폴백).
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
@@ -656,6 +668,64 @@ def atr_take_profit_pct(bars, entry_price):
 
 _DAILY_BAR_CACHE: dict[str, tuple[float, list]] = {}
 
+# ── 네이버 시세 조회: 세션 재사용 + 호출 간 최소 간격 (2026-12-02 제미나이 진단) ──────────
+# 스캔 1회에 후보 수십 종목의 시세·일봉·분봉을 연속 조회한다. 단발 연결을 매번 새로 열면
+# 지연이 누적되고 반복 호출이 차단당할 수 있어 지속 연결(keep-alive)을 재사용하고 0.12초 간격을 둔다.
+NAVER_MIN_INTERVAL_SEC = 0.12
+_NAVER_LAST_CALL = 0.0
+_NAVER_SESSION = None
+_NAVER_SESSION_UNAVAILABLE = False
+
+
+def _naver_polite_wait() -> None:
+    """네이버 호출 사이 최소 간격 대기(마지막 호출 시각 기준)."""
+    global _NAVER_LAST_CALL
+    now = time.monotonic()
+    delay = float(NAVER_MIN_INTERVAL_SEC) - (now - float(_NAVER_LAST_CALL))
+    if delay > 0:
+        try:
+            time.sleep(delay)
+        except Exception:
+            pass
+    _NAVER_LAST_CALL = time.monotonic()
+
+
+def naver_session():
+    """네이버 조회용 requests.Session(연결 재사용). 쓸 수 없으면 None → requests.get 폴백.
+
+    테스트의 requests 스텁처럼 Session이 없어도 동작해야 하므로 지연 생성하고, 한 번 실패하면 재시도하지 않는다.
+    """
+    global _NAVER_SESSION, _NAVER_SESSION_UNAVAILABLE
+    if _NAVER_SESSION is not None:
+        return _NAVER_SESSION
+    if _NAVER_SESSION_UNAVAILABLE:
+        return None
+    factory = getattr(requests, "Session", None)
+    if not isinstance(factory, type):
+        _NAVER_SESSION_UNAVAILABLE = True
+        return None
+    try:
+        _NAVER_SESSION = factory()
+    except Exception:
+        _NAVER_SESSION_UNAVAILABLE = True
+        return None
+    return _NAVER_SESSION
+
+
+def naver_get(url: str, headers=None, timeout: float = 5):
+    """네이버 시세 GET — 세션 재사용 + 호출 간 최소 간격. 세션이 없으면 requests.get 폴백."""
+    _naver_polite_wait()
+    kwargs = {"timeout": timeout}
+    if headers is not None:
+        kwargs["headers"] = headers
+    session = naver_session()
+    if session is not None:
+        return session.get(url, **kwargs)
+    getter = getattr(requests, "get", None)
+    if getter is None:
+        raise RuntimeError("requests.get 없음")
+    return getter(url, **kwargs)
+
 
 def fetch_daily_bars_naver(code: str, count: int = 60):
     """네이버 금융 일봉(시·고·저·종가), 오래된→최신 정렬. 조회 실패면 None(0건과 구분)."""
@@ -664,7 +734,7 @@ def fetch_daily_bars_naver(code: str, count: int = 60):
     if cached and (now_ts - float(cached[0] or 0)) < DAILY_BAR_CACHE_SEC:
         return cached[1]
     try:
-        r = requests.get(
+        r = naver_get(
             f"https://m.stock.naver.com/api/stock/{code}/price?pageSize={int(count)}&page=1",
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=5,
@@ -1989,9 +2059,9 @@ def record_stop_loss_fill_quality(code: str, info: dict, filled_qty, fill_price)
             "code": code,
             "side": info.get("side", "sell"),
             "qty": int(filled_qty),
-            "request_ts": datetime.fromtimestamp(req_ts).strftime("%Y-%m-%d %H:%M:%S") if req_ts > 0 else "",
+            "request_ts": datetime.fromtimestamp(req_ts, tz=KST).strftime("%Y-%m-%d %H:%M:%S") if req_ts > 0 else "",
             "request_ref_price": round(ref_price, 2),
-            "fill_checked_at": datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S"),
+            "fill_checked_at": datetime.fromtimestamp(now_ts, tz=KST).strftime("%Y-%m-%d %H:%M:%S"),
             "fill_price": round(fill_price, 2),
             "latency_to_confirm_sec": round(latency, 2),
             "slippage_pct": round(slip_pct, 4),
@@ -2047,7 +2117,7 @@ def adopt_open_order_for_uncertain(code: str, info: dict) -> bool:
         sub_ts = float(info.get("submitted_at") or info.get("ts") or 0)
         if len(orr_hms) >= 6 and orr_hms[:6].isdigit() and sub_ts > 0:
             try:
-                now_d = datetime.fromtimestamp(sub_ts)
+                now_d = datetime.fromtimestamp(sub_ts, tz=KST)
                 ord_dt = now_d.replace(hour=int(orr_hms[:2]), minute=int(orr_hms[2:4]), second=int(orr_hms[4:6]))
                 if ord_dt.timestamp() < sub_ts - 10.0:
                     continue
@@ -2291,11 +2361,18 @@ def send_daily_summary(holdings: dict):
 
 
 def is_market_open() -> bool:
+    """평일 09:00~15:30 KST = 봇이 돌아야 하는 시간(보유 감시 포함).
+
+    2026-12-02 수정: 예전에는 09:05부터 열려 09:00~09:04 구간에 `monitor_positions()`가 돌지 않았다.
+    그 구간이 바로 익일 시초가 갭 손절(`OPENING_GAP_WINDOW` 09:00~09:15, -2.5%) 창이라
+    갭 하락 손절이 5분간 비어 있었다. 이제 장 시간은 09:00부터 열고,
+    **신규 매수만** `is_opening_quiet_window()`(09:00~09:05)·`is_buy_window()`(09:10~14:50)로 막는다.
+    """
     now = now_kst()
     if now.weekday() >= 5:
         return False
     hhmm = now.hour * 100 + now.minute
-    return 905 <= hhmm <= 1530
+    return 900 <= hhmm <= 1530
 
 
 def is_buy_window() -> bool:
@@ -2380,7 +2457,7 @@ def is_market_panic() -> tuple[bool, str]:
     headers = {"User-Agent": "Mozilla/5.0"}
     for idx in ("KOSPI", "KOSDAQ"):
         try:
-            r = requests.get(f"https://m.stock.naver.com/api/index/{idx}/basic", headers=headers, timeout=5)
+            r = naver_get(f"https://m.stock.naver.com/api/index/{idx}/basic", headers=headers, timeout=5)
             d = r.json()
             ratio = float(str(d.get("fluctuationsRatio") or "0").replace(",", ""))
             if ratio <= MARKET_PANIC_PCT:
@@ -2403,7 +2480,7 @@ def scan_leading_stocks(limit: int = 50) -> list[dict]:
     ]
     for url in urls:
         try:
-            r = requests.get(url, headers=headers, timeout=5)
+            r = naver_get(url, headers=headers, timeout=5)
             data = r.json()
             for s in data.get("stocks", []):
                 code = str(s.get("itemCode") or "").strip()
@@ -2446,7 +2523,7 @@ def check_5d_trend_and_surge(code: str, cur_price: int, today_vol: int = 0) -> t
     조회 실패(예외·HTTP 오류·데이터 부족)는 False(매수 보류)를 돌려준다.
     """
     try:
-        r = requests.get(
+        r = naver_get(
             f"https://m.stock.naver.com/api/stock/{code}/price?pageSize=6&page=1",
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=5,
@@ -2612,11 +2689,44 @@ def evaluate_time_rotation(st: dict, pnl: float, elapsed_sec: float, skip: bool 
     return hold
 
 
+def _naver_mock_quote(code: str) -> dict:
+    """모의(USE_MOCK) 시세 — 네이버 당일 시세 1회로 현재가·고가·저가·시가·거래량을 모두 채운다.
+
+    예전 모의 경로는 `basic` 엔드포인트의 `closePrice`만 받았다. 그 응답에는 `highPrice`가 없어
+    고가가 **항상 현재가로 대체**됐고 시가·저가·거래량은 0이었다. 그러면 실전(NH currentPrice)과
+    같은 함수가 종목에 따라 다른 값을 돌려줘 스윙 판정(당일 고점 대비 이탈)·오버나이트 조건이
+    모의에서만 다르게 계산된다(2026-12-02 제미나이 진단).
+    `price` 엔드포인트의 당일 행은 다섯 값이 모두 있어 실전 경로와 같은 의미로 채울 수 있다.
+    조회·파싱 실패는 0으로 두고 호출부가 '시세 실패'로 fail-closed 처리하게 둔다.
+    """
+    out = {"cur": 0, "high": 0, "low": 0, "open": 0, "vol": 0}
+    try:
+        r = naver_get(
+            f"https://m.stock.naver.com/api/stock/{code}/price?pageSize=1&page=1",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10,
+        )
+        r.raise_for_status()
+        raw = r.json()
+        row = raw[0] if isinstance(raw, list) and raw else (raw if isinstance(raw, dict) else {})
+        if not isinstance(row, dict):
+            return out
+        cur = to_amount(row.get("closePrice") or 0)
+        high = to_amount(row.get("highPrice") or 0)
+        low = to_amount(row.get("lowPrice") or 0)
+        open_p = to_amount(row.get("openPrice") or 0)
+        vol = to_amount(row.get("accumulatedTradingVolume") or 0)
+        out.update(cur=cur, high=high or cur, low=low, open=open_p, vol=vol)
+    except Exception as e:
+        print(f"[모의시세오류] {code} 네이버 당일 시세 조회 실패({type(e).__name__}: {e}) → 0으로 두고 fail-closed")
+    return out
+
+
 def get_nh_quote_full(code: str) -> tuple[int, int, int, int, int]:
-    """NH API로 현재가, 고가, 저가, 시가, 누적거래량 조회."""
+    """NH API로 현재가, 고가, 저가, 시가, 누적거래량 조회. 모의서버는 네이버 당일 시세로 동일하게 채운다."""
     if USE_MOCK:
-        cur, high = get_nh_quote(code)
-        return cur, high, 0, 0, 0
+        q = _naver_mock_quote(code)
+        return q["cur"], q["high"], q["low"], q["open"], q["vol"]
     res = call("/krstock/quote/v1/currentPrice", {"iem_cd": code, "market_cd": "KRX"})
     o0 = res.get("Output_0") if isinstance(res, dict) else None
     if not isinstance(o0, dict):
@@ -2631,18 +2741,10 @@ def get_nh_quote_full(code: str) -> tuple[int, int, int, int, int]:
 
 
 def get_nh_quote(code: str) -> tuple[int, int]:
-    """NH API로 현재가, 당일 고가 조회 (모의서버 USE_MOCK=True 시 네이버 실시간 시세 폴백)"""
+    """NH API로 현재가, 당일 고가 조회 (모의서버 USE_MOCK=True 시 네이버 당일 시세 폴백)"""
     if USE_MOCK:
-        r = requests.get(
-            f"https://m.stock.naver.com/api/stock/{code}/basic",
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=10,
-        )
-        r.raise_for_status()
-        d = r.json()
-        cur = to_amount(d.get("closePrice") or "0")
-        high = to_amount(d.get("highPrice") or cur)
-        return cur, high
+        q = _naver_mock_quote(code)
+        return q["cur"], q["high"]
     res = call("/krstock/quote/v1/currentPrice", {"iem_cd": code, "market_cd": "KRX"})
     o0 = res.get("Output_0") if isinstance(res, dict) else None
     if not isinstance(o0, dict):
@@ -2653,10 +2755,10 @@ def get_nh_quote(code: str) -> tuple[int, int]:
 
 
 def get_nh_quote_with_open(code: str) -> tuple[int, int, int]:
-    """NH API로 현재가, 당일 고가, 당일 시가 조회 (모의서버 시 현재가=시가 폴백)"""
+    """NH API로 현재가, 당일 고가, 당일 시가 조회 (모의서버는 네이버 당일 시세로 동일하게 채운다)"""
     if USE_MOCK:
-        cur, high = get_nh_quote(code)
-        return cur, high, 0
+        q = _naver_mock_quote(code)
+        return q["cur"], q["high"], q["open"]
     res = call("/krstock/quote/v1/currentPrice", {"iem_cd": code, "market_cd": "KRX"})
     o0 = res.get("Output_0") if isinstance(res, dict) else None
     if not isinstance(o0, dict):
@@ -3248,7 +3350,7 @@ def fetch_index_change_pct() -> dict:
     headers = {"User-Agent": "Mozilla/5.0"}
     for idx in ("KOSPI", "KOSDAQ"):
         try:
-            r = requests.get(f"https://m.stock.naver.com/api/index/{idx}/basic", headers=headers, timeout=5)
+            r = naver_get(f"https://m.stock.naver.com/api/index/{idx}/basic", headers=headers, timeout=5)
             d = r.json()
             ratio = float(str(d.get("fluctuationsRatio") or "").replace(",", ""))
             if is_finite_number(ratio):
@@ -3269,7 +3371,7 @@ def fetch_day_change_pct(code: str):
         return cached[1]
     val = None
     try:
-        r = requests.get(
+        r = naver_get(
             f"https://m.stock.naver.com/api/stock/{code}/basic",
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=5,
@@ -3634,11 +3736,8 @@ def _normalize_naver_volumes(bars: list) -> list:
 
 def _bars_from_naver(code: str):
     """네이버 분봉(안전 폴백). 마지막 항목은 형성 중인 봉이므로 완성봉 판단은 호출부에서 한다."""
-    getter = getattr(requests, "get", None)
-    if getter is None:
-        raise RuntimeError("requests.get 없음")
-    r = getter(f"https://api.stock.naver.com/chart/domestic/item/{code}/minute",
-               headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+    r = naver_get(f"https://api.stock.naver.com/chart/domestic/item/{code}/minute",
+                  headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
     rows = r.json()
     if not isinstance(rows, list):
         raise RuntimeError("응답 형식 오류")

@@ -1,5 +1,6 @@
 import json
 import inspect
+import io
 import math
 import os
 import pathlib
@@ -3171,6 +3172,167 @@ class NhReferencePatchTest(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+
+class NhGeminiPatchTest(unittest.TestCase):
+    """제미나이 진단 4건(2026-12-02) 회귀 테스트.
+
+    ① 09:00~09:04 익일 갭 손절 사각지대(장 시간 09:00부터·신규 매수만 09:00~09:05 차단)
+    ② 시각 표기 `tz=KST`(UTC 서버 9시간 오차 제거)
+    ③ USE_MOCK 시세 파싱을 실전과 같은 5개 값으로 일치
+    ④ 네이버 조회 requests.Session 재사용 + 호출 간 최소 간격
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_gemini_")
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
+            "USE_MOCK": nh.USE_MOCK, "requests": nh.requests, "get_kst_now": nh.get_kst_now,
+            "KST": nh.KST, "SESSION": nh._NAVER_SESSION, "UNAVAIL": nh._NAVER_SESSION_UNAVAILABLE,
+            "WAIT": nh._naver_polite_wait, "FAILS": nh.consecutive_price_failures,
+            "is_sell_pending": nh.is_sell_order_pending, "get_nh_quote": nh.get_nh_quote,
+        }
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.DRY_RUN = True
+        nh.consecutive_price_failures = 0
+        nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.daily_trades.clear()
+        nh._DAILY_BAR_CACHE.clear()
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            attr = {"SESSION": "_NAVER_SESSION", "UNAVAIL": "_NAVER_SESSION_UNAVAILABLE",
+                    "WAIT": "_naver_polite_wait", "FAILS": "consecutive_price_failures",
+                    "is_sell_pending": "is_sell_order_pending"}.get(k, k)
+            setattr(nh, attr, v)
+
+    # ---------------- ① 09:00~09:04 갭 손절 사각지대 ----------------
+    def test_market_opens_at_0900_so_gap_stop_runs(self):
+        kst = ZoneInfo("Asia/Seoul")
+
+        def _at(hh, mm):
+            return datetime(2026, 12, 2, hh, mm, tzinfo=kst)
+
+        try:
+            nh.get_kst_now = lambda: _at(8, 59)
+            self.assertFalse(nh.is_market_open(), "08:59는 장 시간이 아님")
+            nh.get_kst_now = lambda: _at(9, 0)
+            self.assertTrue(nh.is_market_open(), "09:00에 보유 감시(익일갭손절)가 열려야 함")
+            self.assertTrue(nh.is_opening_quiet_window(), "09:00~09:05는 시초가 흔들림 구간")
+            self.assertEqual(nh.scan_and_buy({}, {}, 10_000_000), 0,
+                             "09:00~09:05에 신규 매수가 나가면 안 됨(감시만)")
+            nh.get_kst_now = lambda: _at(9, 4)
+            self.assertTrue(nh.is_market_open(), "09:04도 보유 감시는 돌아야 함")
+            nh.get_kst_now = lambda: _at(9, 6)
+            self.assertFalse(nh.is_opening_quiet_window(), "09:05 이후는 신규 진입 창")
+            nh.get_kst_now = lambda: _at(15, 30)
+            self.assertTrue(nh.is_market_open())
+            nh.get_kst_now = lambda: _at(15, 31)
+            self.assertFalse(nh.is_market_open(), "15:30 이후 장 종료")
+
+            # 09:00에 전일 보유 종목이 -3%면 갭 손절이 실제로 나간다
+            nh.get_kst_now = lambda: _at(9, 0)
+            nh.trailing_state["005930"] = {"half_sold": False, "entry_day": "2026-12-01",
+                                          "entered_at": time.time() - 86400}
+            nh.get_nh_quote = lambda code: (97_000, 100_000)
+            nh.is_sell_order_pending = lambda code: False
+            out = io.StringIO()
+            old_stdout = sys.stdout
+            sys.stdout = out
+            try:
+                nh.monitor_positions({"005930": {"qty": 10, "avg_price": 100_000.0}})
+            finally:
+                sys.stdout = old_stdout
+            self.assertIn("익일갭손절", out.getvalue(), "09:00 갭 하락인데 갭 손절이 돌지 않음")
+        finally:
+            nh.get_kst_now = self.orig["get_kst_now"]
+
+    # ---------------- ② 시각 표기 KST ----------------
+    def test_slippage_log_timestamps_use_kst(self):
+        ts = 1_764_633_600.0   # 2025-12-02 06:00 KST = 2025-12-01 21:00 UTC
+        nh.KST = ZoneInfo("UTC")   # 봇이 '설정된 시간대'를 쓰는지로 검증(서버 TZ 무관)
+        try:
+            nh.record_stop_loss_fill_quality(
+                "005930",
+                {"ts": ts, "price_ref": 10_000.0, "avg_price": 10_000.0, "side": "sell",
+                 "reason": "손절 -2.7%", "order_no": "X1"},
+                10, 9_700.0,
+            )
+        finally:
+            nh.KST = self.orig["KST"]
+        rows = (nh.LOG_DIR / "nh_slippage_log.jsonl").read_text(encoding="utf-8").strip().splitlines()
+        row = json.loads(rows[-1])
+        want = datetime.fromtimestamp(ts, tz=ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S")
+        naive = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        self.assertEqual(row["request_ts"], want, f"요청시각이 tz=KST로 기록되지 않음: {row['request_ts']}")
+        if want != naive:
+            self.assertNotEqual(row["request_ts"], naive, "서버 로컬시각(naive)으로 기록됨")
+
+    # ---------------- ③ USE_MOCK 시세 파싱 일치 ----------------
+    def test_use_mock_quote_parses_all_five_fields(self):
+        row = [{"closePrice": "200,500", "openPrice": "196,000", "highPrice": "202,500",
+                "lowPrice": "194,400", "accumulatedTradingVolume": 9_774_167}]
+        urls = []
+
+        class _Resp:
+            status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return row
+
+        def _get(url, headers=None, timeout=5):
+            urls.append(url)
+            return _Resp()
+
+        nh.requests = types.SimpleNamespace(get=_get)   # Session 없음 → 단발 GET 폴백
+        nh._NAVER_SESSION = None
+        nh._NAVER_SESSION_UNAVAILABLE = False
+        nh.USE_MOCK = True
+        self.assertEqual(nh.get_nh_quote_full("005930"), (200_500, 202_500, 194_400, 196_000, 9_774_167),
+                         "모의 시세가 실전과 같은 5개 값으로 파싱되지 않음")
+        self.assertEqual(nh.get_nh_quote("005930"), (200_500, 202_500),
+                         "모의 고가가 현재가로 대체됨(basic 응답에는 highPrice가 없음)")
+        self.assertEqual(nh.get_nh_quote_with_open("005930"), (200_500, 202_500, 196_000),
+                         "모의 시가가 0으로 남음")
+        self.assertTrue(urls and all("/price?pageSize=1&page=1" in u for u in urls), urls)
+
+    # ---------------- ④ 네이버 세션 재사용 ----------------
+    def test_naver_session_reuse_and_polite_wait(self):
+        calls = []
+        waits = []
+        rows = [{"closePrice": "10,000", "highPrice": "10,100", "lowPrice": "9,900",
+                 "openPrice": "9,950"} for _ in range(3)]
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return rows
+
+        class _Sess:
+            def get(self, url, **kw):
+                calls.append(url)
+                return _Resp()
+
+        def _no_direct(*a, **k):
+            raise AssertionError("세션을 두고 단발 GET을 씀")
+
+        nh._NAVER_SESSION = _Sess()
+        nh._NAVER_SESSION_UNAVAILABLE = False
+        nh.requests = types.SimpleNamespace(get=_no_direct)
+        nh._naver_polite_wait = lambda: waits.append(1)
+        nh._DAILY_BAR_CACHE.clear()
+        bars = nh.fetch_daily_bars_naver("005930", count=3)
+        self.assertTrue(bars and len(bars) == 3, f"일봉 조회 실패: {bars}")
+        self.assertEqual(len(calls), 1, f"세션 재사용 대신 다른 경로를 씀: {calls}")
+        self.assertEqual(len(waits), 1, "네이버 호출 간 최소 간격 대기가 없음")
 
 
 if __name__ == "__main__":
