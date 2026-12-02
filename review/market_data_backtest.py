@@ -316,7 +316,9 @@ def simulate_portfolio(frames, label, fee_rt, slip_rt, initial_cash=1_000_000,
     return summary, trades, curve
 
 
-def run_upbit_intraday(frames):
+def run_upbit_intraday(frames, vol_min=1.5, atr_mult=1.5, max_bars=12,
+                        start_time=None, end_time=None):
+    """5m paper strategy. Indicators use only past/current completed bars."""
     out = {}
     for symbol, raw in frames.items():
         x = raw.copy()
@@ -328,34 +330,55 @@ def run_upbit_intraday(frames):
         tr = pd.concat([x["high"]-x["low"], (x["high"]-prev).abs(),
                         (x["low"]-prev).abs()], axis=1).max(axis=1)
         x["atr"] = tr.rolling(14).mean()
+        start_i = max(65, int(x.index.searchsorted(pd.Timestamp(start_time), side="left"))) if start_time else 65
+        end_i = min(len(x), int(x.index.searchsorted(pd.Timestamp(end_time), side="left"))) if end_time else len(x)
+        if end_i - start_i < 3:
+            out[symbol] = {"bars_5m": max(0, end_i-start_i), "trades": 0,
+                           "net_pnl_per_100k_krw": 0.0, "win_rate_pct": 0,
+                           "profit_factor": None, "expectancy_krw": 0,
+                           "gross_profit": 0.0, "gross_loss": 0.0}
+            continue
         cash, pos, pnl_list = 100_000.0, None, []
         side_cost = (0.003 + 0.002) / 2
-        for i in range(65, len(x) - 1):
+        for i in range(start_i, end_i - 1):
             row = x.iloc[i]
             if pos:
                 pos["bars"] += 1
                 hi, lo, close, op = (float(row[k]) for k in ("high", "low", "close", "open"))
+                exit_px, reason = None, None
                 if lo <= pos["stop"]:
-                    px = min(op, pos["stop"])
-                    proceeds = pos["qty"] * px * (1 - side_cost)
-                    pnl = proceeds - pos["entry_cost"]
-                    cash += proceeds; pnl_list.append(pnl); pos = None
+                    exit_px, reason = min(op, pos["stop"]), "STOP"
                 else:
                     r = (hi - pos["entry"]) / pos["risk"]
                     if r >= 1 and not pos["be"]:
                         pos["stop"] = max(pos["stop"], pos["entry"] * (1 + 0.005))
                         pos["be"] = True
-                    if pos["bars"] >= 12:
-                        proceeds = pos["qty"] * close * (1 - side_cost)
-                        pnl = proceeds - pos["entry_cost"]
-                        cash += proceeds; pnl_list.append(pnl); pos = None
+                    if r >= 2 and not pos["partial"]:
+                        q = pos["qty"] * 0.5
+                        target = pos["entry"] + 2 * pos["risk"]
+                        proceeds = q * target * (1 - side_cost)
+                        pnl = proceeds - q * pos["entry"] * (1 + side_cost)
+                        cash += proceeds
+                        pos["realized"] += pnl
+                        pos["qty"] -= q
+                        pos["partial"] = True
+                    if pos["bars"] >= max_bars:
+                        exit_px, reason = close, "TIME_EXIT"
+                if exit_px is not None:
+                    proceeds = pos["qty"] * exit_px * (1 - side_cost)
+                    pnl = proceeds - pos["qty"] * pos["entry"] * (1 + side_cost)
+                    cash += proceeds
+                    pnl_list.append(pos["realized"] + pnl)
+                    pos = None
             if pos is None:
                 if (row["close"] > row["ema20"] > row["ema60"]
                     and row["close"] > row["prev_high20"]
-                    and row["vol_ratio"] >= 1.5 and pd.notna(row["atr"])
+                    and row["vol_ratio"] >= vol_min and pd.notna(row["atr"])
                     and row["atr"] > 0):
                     entry = float(x.iloc[i + 1]["open"])
-                    stop = entry - 1.5 * float(row["atr"])
+                    stop = entry - atr_mult * float(row["atr"])
+                    if entry <= 0 or stop <= 0:
+                        continue
                     qty = min(cash * 0.005 / (entry - stop + entry * 0.005),
                               cash * 0.20 / (entry * (1 + side_cost)))
                     entry_cost = qty * entry * (1 + side_cost)
@@ -363,22 +386,133 @@ def run_upbit_intraday(frames):
                         cash -= entry_cost
                         pos = {"entry": entry, "qty": qty, "stop": stop,
                                "risk": entry - stop, "entry_cost": entry_cost,
-                               "bars": 0, "be": False}
+                               "realized": 0.0, "bars": 0, "be": False,
+                               "partial": False}
         if pos:
-            px = float(x.iloc[-1]["close"])
+            px = float(x.iloc[end_i - 1]["close"])
             proceeds = pos["qty"] * px * (1 - side_cost)
-            pnl_list.append(proceeds - pos["entry_cost"]); cash += proceeds
+            pnl = proceeds - pos["qty"] * pos["entry"] * (1 + side_cost)
+            cash += proceeds
+            pnl_list.append(pos["realized"] + pnl)
         wins = [p for p in pnl_list if p > 0]
         losses = [p for p in pnl_list if p < 0]
         out[symbol] = {
-            "bars_5m": len(x), "trades": len(pnl_list),
+            "bars_5m": end_i - start_i, "trades": len(pnl_list),
             "net_pnl_per_100k_krw": round(cash - 100_000, 2),
             "win_rate_pct": round(100 * len(wins) / len(pnl_list), 2) if pnl_list else 0,
             "profit_factor": round(sum(wins) / abs(sum(losses)), 3) if losses else None,
             "expectancy_krw": round(float(np.mean(pnl_list)), 2) if pnl_list else 0,
+            "gross_profit": round(sum(wins), 2),
+            "gross_loss": round(abs(sum(losses)), 2),
             "roundtrip_cost_including_slippage": 0.005
         }
     return out
+
+
+def aggregate_intraday(result):
+    vals = list(result.values())
+    trades = sum(x.get("trades", 0) for x in vals)
+    gp = sum(x.get("gross_profit", 0) for x in vals)
+    gl = sum(x.get("gross_loss", 0) for x in vals)
+    net = sum(x.get("net_pnl_per_100k_krw", 0) for x in vals)
+    return {
+        "symbols": len(vals), "trades": trades,
+        "net_pnl_sum_per_100k_each": round(net, 2),
+        "profit_factor": round(gp / gl, 3) if gl else None,
+        "gross_profit": round(gp, 2), "gross_loss": round(gl, 2)
+    }
+
+
+def run_swing_grid(frames, label, fee_rt, slip_rt, min_turnover=0):
+    dates = sorted(set().union(*(set(f.index) for f in frames.values())))
+    if len(dates) < 200:
+        return {"status": "insufficient_history", "sessions": len(dates)}
+    split_date = dates[int(len(dates) * 0.70)]
+    train = {s: f[f.index < split_date] for s, f in frames.items()}
+    test = {s: f[f.index >= split_date] for s, f in frames.items()}
+    grid = []
+    for atr_mult, vol_min, contraction_max in product(
+        (1.2, 1.5, 1.8), (1.3, 1.5, 1.8), (0.65, 0.75, 0.85)
+    ):
+        summary, _, _ = simulate_portfolio(
+            train, label, fee_rt, slip_rt, min_turnover=min_turnover,
+            atr_mult=atr_mult, vol_min=vol_min, contraction_max=contraction_max
+        )
+        summary["parameters"] = {
+            "atr_mult": atr_mult, "vol_min": vol_min,
+            "contraction_max": contraction_max
+        }
+        grid.append(summary)
+    # Select on training only. Require a minimum sample; otherwise prefer the
+    # least-bad PF but explicitly flag insufficient sample size.
+    eligible = [x for x in grid if x["trades"] >= 30 and x["profit_factor"] is not None]
+    ranked = sorted(eligible or grid, key=lambda x: (
+        x["profit_factor"] if x["profit_factor"] is not None else -1,
+        x["expectancy_krw"], x["max_drawdown_pct"]
+    ), reverse=True)
+    top = ranked[:3]
+    oos = []
+    for candidate in top:
+        p = candidate["parameters"]
+        summary, _, _ = simulate_portfolio(
+            test, label + "_OOS", fee_rt, slip_rt, min_turnover=min_turnover,
+            atr_mult=p["atr_mult"], vol_min=p["vol_min"],
+            contraction_max=p["contraction_max"]
+        )
+        summary["parameters"] = p
+        oos.append(summary)
+    return {
+        "split_date": str(split_date),
+        "training_sessions": len(dates[:int(len(dates)*0.70)]),
+        "out_of_sample_sessions": len(dates[int(len(dates)*0.70):]),
+        "grid_variants": len(grid),
+        "eligible_training_variants": len(eligible),
+        "training_top3": top,
+        "out_of_sample_top3": oos
+    }
+
+
+def run_intraday_grid(frames):
+    dates = sorted(set().union(*(set(f.index) for f in frames.values())))
+    if len(dates) < 1000:
+        return {"status": "insufficient_history", "bars": len(dates)}
+    split_date = dates[int(len(dates) * 0.70)]
+    grid = []
+    for vol_min, atr_mult, max_bars in product(
+        (1.2, 1.5, 2.0), (1.2, 1.5, 1.8), (6, 12, 18)
+    ):
+        train = run_upbit_intraday(
+            frames, vol_min=vol_min, atr_mult=atr_mult,
+            max_bars=max_bars, end_time=split_date
+        )
+        agg = aggregate_intraday(train)
+        grid.append({
+            "parameters": {"vol_min": vol_min, "atr_mult": atr_mult, "max_bars": max_bars},
+            **agg
+        })
+    eligible = [x for x in grid if x["trades"] >= 50 and x["profit_factor"] is not None]
+    ranked = sorted(eligible or grid, key=lambda x: (
+        x["net_pnl_sum_per_100k_each"], x["profit_factor"] or -1
+    ), reverse=True)
+    top = ranked[:3]
+    oos = []
+    for candidate in top:
+        p = candidate["parameters"]
+        test = run_upbit_intraday(
+            frames, vol_min=p["vol_min"], atr_mult=p["atr_mult"],
+            max_bars=p["max_bars"], start_time=split_date
+        )
+        oos.append({
+            "parameters": p, "aggregate": aggregate_intraday(test),
+            "by_symbol": test
+        })
+    return {
+        "split_date_utc": str(split_date),
+        "grid_variants": len(grid),
+        "eligible_training_variants": len(eligible),
+        "training_top3": top,
+        "out_of_sample_top3": oos
+    }
 
 
 def run():
