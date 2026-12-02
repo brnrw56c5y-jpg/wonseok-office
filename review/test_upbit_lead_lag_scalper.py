@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -151,13 +152,28 @@ class BaseCase(unittest.IsolatedAsyncioTestCase):
         bot.leader_to_market[ctx.leader_symbol] = market
         return ctx
 
-    def prime_signal(self, bot, ctx, rise_bps=20.0, age_ms=100):
+    def prime_signal(self, bot, ctx, rise_bps=20.0, age_ms=100, *, taker_buy_krw=80_000.0,
+                     taker_sell_krw=20_000.0):
         now_ms = int(bot.wall_clock() * 1000)
         base = 100.0
         ctx.leader_ticks.clear()
         ctx.leader_ticks.append((now_ms - 500, base))
         ctx.leader_ticks.append((now_ms - age_ms, base * (1 + rise_bps / 10_000.0)))
         ctx.leader_last_mono = bot.clock()
+        self.prime_taker_flow(bot, ctx, buy_krw=taker_buy_krw, sell_krw=taker_sell_krw)
+
+    def prime_taker_flow(self, bot, ctx, *, buy_krw=80_000.0, sell_krw=20_000.0):
+        """최근 1초 taker 체결 버퍼를 채운다(진입 게이트 통과용 기본값: 매수 80%)."""
+        now = bot.clock()
+        ctx.recent_trades.clear()
+        if buy_krw > 0:
+            ctx.recent_trades.append((now - 0.2, buy_krw, True))
+        if sell_krw > 0:
+            ctx.recent_trades.append((now - 0.2, sell_krw, False))
+        flow = ll.taker_flow(ctx.recent_trades, now, bot.cfg.taker_window_sec)
+        ctx.trade_buy_krw_1s = flow["buy_krw"] if flow else 0.0
+        ctx.trade_sell_krw_1s = flow["sell_krw"] if flow else 0.0
+        ctx.taker_buy_ratio = flow["ratio"] if flow else None
 
     def myorder_msg(self, *, ident, market="KRW-SOL", side="BID", state="done",
                     executed=1.0, avg_price=1000.0, remaining=0.0, uuid_value="uuid-1", price=None):
@@ -320,7 +336,11 @@ class EntrySignalTests(unittest.TestCase):
         self.cfg = ll.BotConfig(order_krw=100_000.0)
 
     def decision(self, *, ticks, bid=1000.0, ask=1000.5, obi=0.5, units=15,
-                 quote_age=0, leader_age=50, depth=2_000_000.0, required=300_000.0):
+                 quote_age=0, leader_age=50, depth=2_000_000.0, required=300_000.0,
+                 trades=None, now_mono=0.5):
+        if trades is None:
+            # 기본: 최근 1초 매수 70% (게이트 통과)
+            trades = [(0.0, 70_000.0, True), (0.0, 30_000.0, False)]
         return ll.evaluate_entry_signal(
             leader_ticks=ticks,
             leader_age_ms=leader_age,
@@ -332,6 +352,8 @@ class EntrySignalTests(unittest.TestCase):
             cfg=self.cfg,
             ask_depth_krw=depth,
             required_depth_krw=required,
+            recent_trades=trades,
+            now_mono=now_mono,
         )
 
     @staticmethod
@@ -388,6 +410,7 @@ class EntrySignalTests(unittest.TestCase):
             cfg=ll.BotConfig(max_abs_change_pct=8.0),
             ask_depth_krw=2_000_000.0, required_depth_krw=300_000.0,
             change_rate_pct=10.5,
+            recent_trades=[(0.0, 70_000.0, True), (0.0, 30_000.0, False)], now_mono=0.5,
         )
         self.assertFalse(d2.passed)
         self.assertIn("변동성과다", d2.reasons)
@@ -397,6 +420,7 @@ class EntrySignalTests(unittest.TestCase):
             cfg=ll.BotConfig(max_abs_change_pct=8.0),
             ask_depth_krw=2_000_000.0, required_depth_krw=300_000.0,
             change_rate_pct=-3.0,
+            recent_trades=[(0.0, 70_000.0, True), (0.0, 30_000.0, False)], now_mono=0.5,
         )
         self.assertTrue(d3.passed, d3.reasons)
 
@@ -1040,7 +1064,250 @@ class ReconcileAndStateTests(BaseCase):
 
 
 # --------------------------------------------------------------------------
-# 10. 설정·CLI
+# 10. 1000배수 리디노미네이션 매핑·가격 정규화 (v2-1)
+# --------------------------------------------------------------------------
+class LeaderSymbolMappingTests(unittest.TestCase):
+    def test_brief_mapping_complete(self):
+        expected = {
+            "PEPE": "1000pepeusdt",
+            "SHIB": "1000shibusdt",
+            "BONK": "1000bonkusdt",
+            "FLOKI": "1000flokiusdt",
+            "LUNC": "1000luncusdt",
+            "XEC": "1000xecusdt",
+            "SATS": "1000satsusdt",
+            "RATS": "1000ratsusdt",
+            "CAT": "1000catusdt",
+        }
+        for coin, symbol in expected.items():
+            with self.subTest(coin=coin):
+                self.assertEqual(ll.leader_symbol_for(coin), symbol)
+                self.assertEqual(ll.leader_symbol_for(coin.lower()), symbol)
+
+    def test_unmapped_coin_falls_back_to_lower_usdt(self):
+        self.assertEqual(ll.leader_symbol_for("SOL"), "solusdt")
+        self.assertEqual(ll.leader_symbol_for(" eth "), "ethusdt")
+
+    def test_empty_coin_raises(self):
+        for bad in ("", "   ", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ll.leader_symbol_for(bad)  # type: ignore[arg-type]
+
+    def test_scale_reads_redonomination_multiplier(self):
+        self.assertEqual(ll.leader_price_scale("1000pepeusdt"), 1000.0)
+        self.assertEqual(ll.leader_price_scale("1000SATSUSDT"), 1000.0)
+        self.assertEqual(ll.leader_price_scale("10000ladysusdt"), 10000.0)
+
+    def test_scale_is_one_for_plain_symbols(self):
+        for symbol in ("solusdt", "1inchusdt", "btcusdt", "", None):
+            with self.subTest(symbol=symbol):
+                self.assertEqual(ll.leader_price_scale(symbol), 1.0)  # type: ignore[arg-type]
+
+    def test_normalize_price_1000_contract(self):
+        # 1000PEPEUSDT 체결가 0.012345 → 현물 환산 0.000012345
+        self.assertAlmostEqual(ll.normalize_leader_price("1000pepeusdt", 0.012345), 0.000012345, places=15)
+        self.assertAlmostEqual(ll.normalize_leader_price("solusdt", 123.45), 123.45, places=9)
+
+    def test_normalization_keeps_lead_bps(self):
+        """1000배수 정규화는 비율(bp) 계산을 바꾸지 않는다."""
+        t0 = 1_700_000_000_000
+        raw = [(t0, 0.0100), (t0 + 400, 0.0102)]
+        scaled = [(ts, ll.normalize_leader_price("1000pepeusdt", px)) for ts, px in raw]
+        self.assertAlmostEqual(
+            ll.compute_lead_bps(scaled, 500), ll.compute_lead_bps(raw, 500), places=9
+        )
+
+
+# --------------------------------------------------------------------------
+# 11. 1초 taker 매수주도 필터 (v2-2)
+# --------------------------------------------------------------------------
+class TakerFlowTests(unittest.TestCase):
+    def test_ratio_and_amounts(self):
+        flow = ll.taker_flow([(10.0, 70_000.0, True), (10.1, 30_000.0, False)], 10.5, 1.0)
+        self.assertIsNotNone(flow)
+        self.assertAlmostEqual(flow["buy_krw"], 70_000.0)
+        self.assertAlmostEqual(flow["sell_krw"], 30_000.0)
+        self.assertAlmostEqual(flow["ratio"], 0.7, places=9)
+        self.assertEqual(flow["trades"], 2.0)
+
+    def test_window_excludes_old_trades(self):
+        flow = ll.taker_flow([(8.0, 90_000.0, True), (9.8, 10_000.0, True), (9.9, 10_000.0, False)], 10.0, 1.0)
+        self.assertAlmostEqual(flow["total_krw"], 20_000.0)
+        self.assertAlmostEqual(flow["ratio"], 0.5, places=9)
+
+    def test_future_and_invalid_rows_ignored(self):
+        flow = ll.taker_flow(
+            [(10.5, 50_000.0, True), (9.9, -1.0, True), (9.9, float("nan"), True), (9.9, 10_000.0, True)],
+            10.0, 1.0,
+        )
+        self.assertEqual(flow["trades"], 1.0)
+        self.assertAlmostEqual(flow["ratio"], 1.0)
+
+    def test_empty_or_zero_window_returns_none(self):
+        self.assertIsNone(ll.taker_flow([], 10.0, 1.0))
+        self.assertIsNone(ll.taker_flow([(9.9, 10_000.0, True)], 10.0, 0.0))
+        self.assertIsNone(ll.taker_flow([(9.9, 0.0, True)], 10.0, 1.0))
+
+
+class TakerEntryGateTests(unittest.TestCase):
+    TICKS = [(1_700_000_000_000, 100.0), (1_700_000_000_400, 100.2)]
+
+    def verdict(self, *, trades, now_mono=0.5, cfg=None):
+        return ll.evaluate_entry_signal(
+            leader_ticks=self.TICKS, leader_age_ms=50, best_bid=1000.0, best_ask=1000.5,
+            obi=0.5, book_units=15, quote_age_ms=0,
+            cfg=cfg or ll.BotConfig(order_krw=100_000.0),
+            ask_depth_krw=2_000_000.0, required_depth_krw=300_000.0,
+            recent_trades=trades, now_mono=now_mono,
+        )
+
+    def test_default_config_enables_gate(self):
+        cfg = ll.BotConfig()
+        self.assertTrue(cfg.require_taker_buy_ratio)
+        self.assertAlmostEqual(cfg.min_taker_buy_ratio, 0.65)
+        self.assertAlmostEqual(cfg.taker_window_sec, 1.0)
+
+    def test_pass_when_buy_dominant(self):
+        d = self.verdict(trades=[(0.0, 70_000.0, True), (0.0, 30_000.0, False)])
+        self.assertTrue(d.passed, d.reasons)
+        self.assertAlmostEqual(d.taker_buy_ratio, 0.7, places=9)
+
+    def test_block_when_sell_heavy(self):
+        d = self.verdict(trades=[(0.0, 40_000.0, True), (0.0, 60_000.0, False)])
+        self.assertFalse(d.passed)
+        self.assertIn("매수주도부족", d.reasons)
+        self.assertAlmostEqual(d.taker_buy_ratio, 0.4, places=9)
+
+    def test_boundary_exactly_threshold_passes(self):
+        d = self.verdict(trades=[(0.0, 65_000.0, True), (0.0, 35_000.0, False)])
+        self.assertTrue(d.passed, d.reasons)
+
+    def test_block_when_sample_too_small(self):
+        d = self.verdict(trades=[(0.0, 9_000.0, True)])
+        self.assertFalse(d.passed)
+        self.assertIn("체결표본부족", d.reasons)
+
+    def test_block_when_no_trades(self):
+        d = self.verdict(trades=[])
+        self.assertFalse(d.passed)
+        self.assertIn("체결표본부족", d.reasons)
+        d2 = ll.evaluate_entry_signal(
+            leader_ticks=self.TICKS, leader_age_ms=50, best_bid=1000.0, best_ask=1000.5,
+            obi=0.5, book_units=15, quote_age_ms=0, cfg=ll.BotConfig(),
+            ask_depth_krw=2_000_000.0, required_depth_krw=300_000.0,
+        )
+        self.assertFalse(d2.passed)
+        self.assertIn("체결표본부족", d2.reasons)
+
+    def test_stale_trades_outside_window_block(self):
+        d = self.verdict(trades=[(0.0, 80_000.0, True), (0.0, 20_000.0, False)], now_mono=5.0)
+        self.assertFalse(d.passed)
+        self.assertIn("체결표본부족", d.reasons)
+
+    def test_gate_can_be_disabled(self):
+        d = self.verdict(trades=[], cfg=ll.BotConfig(require_taker_buy_ratio=False))
+        self.assertTrue(d.passed, d.reasons)
+        self.assertIsNone(d.taker_buy_ratio)
+
+    def test_threshold_tunable(self):
+        cfg = ll.BotConfig(min_taker_buy_ratio=0.75)
+        d = self.verdict(trades=[(0.0, 70_000.0, True), (0.0, 30_000.0, False)], cfg=cfg)
+        self.assertFalse(d.passed)
+        self.assertIn("매수주도부족", d.reasons)
+
+
+class LeaderScalingInBotTests(BaseCase):
+    async def test_initialize_universe_maps_symbols_and_scale(self):
+        def handler(method, url, content):
+            if "/v1/market/all" in url:
+                return FakeResponse(200, [
+                    {"market": "KRW-PEPE"}, {"market": "KRW-SOL"}, {"market": "KRW-USDT"},
+                ])
+            if "/v1/ticker" in url:
+                return FakeResponse(200, [
+                    {"market": "KRW-PEPE", "acc_trade_price_24h": 9e9, "trade_price": 0.000012, "signed_change_rate": 0.12},
+                    {"market": "KRW-SOL", "acc_trade_price_24h": 5e9, "trade_price": 123.4, "signed_change_rate": -0.03},
+                    {"market": "KRW-USDT", "acc_trade_price_24h": 9.9e9, "trade_price": 1400.0, "signed_change_rate": 0.0},
+                ])
+            return FakeResponse(404, {"error": "unexpected"})
+
+        bot = self.make_bot(handler=handler)
+        markets = await bot.initialize_universe()
+        self.assertEqual(markets, ["KRW-PEPE", "KRW-SOL"])
+        self.assertNotIn("KRW-USDT", bot.contexts)
+        pepe = bot.contexts["KRW-PEPE"]
+        self.assertEqual(pepe.leader_symbol, "1000pepeusdt")
+        self.assertEqual(pepe.leader_scale, 1000.0)
+        self.assertEqual(bot.contexts["KRW-SOL"].leader_scale, 1.0)
+        self.assertEqual(bot.leader_to_market["1000pepeusdt"], "KRW-PEPE")
+
+    async def test_leader_tick_is_normalized_before_lead_bps(self):
+        bot = self.make_bot()
+        ctx = ll.MarketContext(upbit_market="KRW-PEPE", leader_symbol="1000pepeusdt", leader_scale=1000.0)
+        bot.contexts["KRW-PEPE"] = ctx
+        bot.leader_to_market["1000pepeusdt"] = "KRW-PEPE"
+        now_ms = int(bot.wall_clock() * 1000)
+        bot.handle_leader_tick("1000pepeusdt", now_ms - 400, 0.012000)
+        bot.handle_leader_tick("1000pepeusdt", now_ms - 50, 0.012024)  # +20bp
+        self.assertAlmostEqual(ctx.leader_ticks[-1][1], 0.000012024, places=15)
+        self.assertEqual(bot.metrics["leader_ticks_scaled"], 2)
+        lead = ll.compute_lead_bps(list(ctx.leader_ticks), bot.cfg.lead_window_ms)
+        self.assertAlmostEqual(lead, 20.0, places=6)
+
+    async def test_plain_symbol_tick_not_scaled(self):
+        bot = self.make_bot()
+        ctx = self.add_ctx(bot)
+        now_ms = int(bot.wall_clock() * 1000)
+        bot.handle_leader_tick("solusdt", now_ms, 123.45)
+        self.assertAlmostEqual(ctx.leader_ticks[-1][1], 123.45, places=9)
+        self.assertEqual(bot.metrics["leader_ticks_scaled"], 0)
+
+
+class TakerGateInBotTests(BaseCase):
+    async def test_sell_heavy_flow_blocks_entry(self):
+        bot = self.make_bot(self.make_cfg(entry_cooldown_sec=0.0))
+        ctx = self.add_ctx(bot)
+        self.prime_signal(bot, ctx, taker_buy_krw=10_000.0, taker_sell_krw=90_000.0)
+        await bot.evaluate_entry(ctx)
+        self.assertEqual(bot.positions, {})
+        self.assertEqual(bot.pending, {})
+        self.assertEqual(bot.metrics["signals_passed"], 0)
+        self.assertEqual(bot.metrics["taker_blocked"], 1)
+
+    async def test_buy_dominant_flow_allows_entry(self):
+        bot = self.make_bot(self.make_cfg(entry_cooldown_sec=0.0))
+        ctx = self.add_ctx(bot)
+        self.prime_signal(bot, ctx, taker_buy_krw=75_000.0, taker_sell_krw=25_000.0)
+        await bot.evaluate_entry(ctx)
+        self.assertIn("KRW-SOL", bot.positions)
+        self.assertEqual(bot.metrics["signals_passed"], 1)
+
+    async def test_empty_trade_buffer_blocks_entry(self):
+        bot = self.make_bot(self.make_cfg(entry_cooldown_sec=0.0))
+        ctx = self.add_ctx(bot)
+        self.prime_signal(bot, ctx)
+        ctx.recent_trades.clear()
+        await bot.evaluate_entry(ctx)
+        self.assertEqual(bot.positions, {})
+        self.assertEqual(bot.metrics["taker_sample_blocked"], 1)
+
+    async def test_trade_messages_fill_taker_ratio(self):
+        bot = self.make_bot()
+        ctx = self.add_ctx(bot)
+        self.clock.advance(1.0)
+        await bot.handle_upbit_public({"ty": "trade", "cd": "KRW-SOL", "tp": 1000.0, "tv": 10.0, "ab": "BID"})
+        await bot.handle_upbit_public({"ty": "trade", "cd": "KRW-SOL", "tp": 1000.0, "tv": 5.0, "ab": "ASK"})
+        self.assertAlmostEqual(ctx.taker_buy_ratio, 10_000.0 / 15_000.0, places=9)
+        self.assertAlmostEqual(ctx.trade_buy_krw_1s, 10_000.0)
+        self.assertAlmostEqual(ctx.trade_sell_krw_1s, 5_000.0)
+        # 1초 넘게 지난 체결은 평가지점에서 제외된다
+        self.clock.advance(2.0)
+        self.assertIsNone(ll.taker_flow(ctx.recent_trades, bot.clock(), bot.cfg.taker_window_sec))
+
+
+# --------------------------------------------------------------------------
+# 12. 설정·CLI
 # --------------------------------------------------------------------------
 class ConfigTests(unittest.TestCase):
     def test_default_is_dry_run(self):
@@ -1065,6 +1332,36 @@ class ConfigTests(unittest.TestCase):
 
     def test_leader_symbol_overrides(self):
         self.assertEqual(ll.LEADER_SYMBOL_OVERRIDES["PEPE"], "1000pepeusdt")
+        self.assertEqual(ll.LEADER_SYMBOL_OVERRIDES["CAT"], "1000catusdt")
+
+    def test_validate_flags_bad_taker_settings(self):
+        for kwargs in (
+            {"taker_window_sec": 0.0},
+            {"min_taker_buy_ratio": 0.0},
+            {"min_taker_buy_ratio": 1.5},
+            {"min_taker_sample_krw": -1.0},
+        ):
+            with self.subTest(kwargs=kwargs):
+                errors = [m for level, m in ll.BotConfig(**kwargs).validate() if level == "error"]
+                self.assertTrue(errors, kwargs)
+
+    def test_env_overrides_taker_filter(self):
+        with unittest.mock.patch.dict(os.environ, {
+            "TAKER_FILTER": "0",
+            "TAKER_WINDOW_SEC": "2.5",
+            "MIN_TAKER_BUY_RATIO": "0.7",
+            "MIN_TAKER_SAMPLE_KRW": "25000",
+        }):
+            cfg = ll.build_config_from_env(ll.parse_args([]))
+        self.assertFalse(cfg.require_taker_buy_ratio)
+        self.assertAlmostEqual(cfg.taker_window_sec, 2.5)
+        self.assertAlmostEqual(cfg.min_taker_buy_ratio, 0.7)
+        self.assertAlmostEqual(cfg.min_taker_sample_krw, 25_000.0)
+
+    def test_env_bad_number_falls_back(self):
+        with unittest.mock.patch.dict(os.environ, {"MIN_TAKER_BUY_RATIO": "abc"}):
+            cfg = ll.build_config_from_env(ll.parse_args([]))
+        self.assertAlmostEqual(cfg.min_taker_buy_ratio, ll.BotConfig.min_taker_buy_ratio)
 
 
 if __name__ == "__main__":

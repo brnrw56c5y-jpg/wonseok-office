@@ -29,6 +29,14 @@
   리드 과열(데이터 오류 방지) 게이트를 추가했다.
 - 킬스위치는 실현손익뿐 아니라 **미실현 평가손익까지** 합산해 판정한다(보수적).
 - 리드 피드(선행 거래소)를 교체 가능하게 분리했다: `binance`(원안 기본) / `bybit`(대체 검증용).
+- **1000배수 리디노미네이션 심볼 매핑**: 바이낸스/바이비트가 `1000PEPEUSDT`처럼 1000개를
+  1계약으로 묶어 상장한 종목은 심볼만 바꿔 구독하면 가격이 현물의 1000배로 들어온다.
+  `leader_symbol_for()`가 심볼을 매핑하고(원안은 소문자+usdt만 붙였음), `leader_price_scale()`이
+  배수를 읽어 수신 가격을 1/1000로 정규화한다(상승률 bp는 비율이라 영향 없음, 로그·비교용 가격이 일치).
+- **1초 taker 매수주도 필터**: 업비트 체결 틱 버퍼에서 최근 `taker_window_sec`(기본 1초) 동안의
+  **taker 매수 체결 금액 비율**이 `min_taker_buy_ratio`(기본 0.65) 이상일 때만 진입한다.
+  표본이 `min_taker_sample_krw`보다 적으면 판정하지 않고 진입을 막는다(가짜 펌핑·매도폭탄 직전
+  추격 진입 차단, fail-closed). `require_taker_buy_ratio=0`으로 끌 수 있다.
 
 의존성
 ------
@@ -46,6 +54,10 @@
 
     # 실전은 환경변수로만 (권장하지 않음, 별도 검토 후)
     LIVE_TRADING=1 UPBIT_ACCESS_KEY=... UPBIT_SECRET_KEY=... python3 upbit_lead_lag_scalper.py
+
+    # 1초 taker 매수주도 필터 조정(기본값: 켜짐·1초·0.65·표본 1만원)
+    TAKER_FILTER=0 MIN_TAKER_BUY_RATIO=0.70 TAKER_WINDOW_SEC=1.0 MIN_TAKER_SAMPLE_KRW=10000 \
+        python3 upbit_lead_lag_scalper.py --duration 30
 """
 
 from __future__ import annotations
@@ -58,6 +70,7 @@ import logging
 import math
 import os
 import pathlib
+import re
 import signal
 import sys
 import time
@@ -139,7 +152,8 @@ STABLE_COINS = {
     "PYUSD", "RLUSD", "USD1", "USDR", "USDG", "EURC", "EURT", "GYEN",
 }
 
-# 1000단위 계약으로 상장된 바이낸스/바이비트 선물 심볼 보정 (원안은 단순 소문자+usdt만 씀)
+# 1000배수 리디노미네이션 계약으로 상장된 바이낸스/바이비트 선물 심볼 보정
+# (원안은 단순 소문자+usdt만 써서 PEPE 같은 종목이 "pepeusdt"로 구독 실패했다)
 LEADER_SYMBOL_OVERRIDES = {
     "PEPE": "1000pepeusdt",
     "BONK": "1000bonkusdt",
@@ -149,7 +163,14 @@ LEADER_SYMBOL_OVERRIDES = {
     "XEC": "1000xecusdt",
     "SATS": "1000satsusdt",
     "RATS": "1000ratsusdt",
+    "CAT": "1000catusdt",
+    "CHEEMS": "1000cheemsusdt",
+    "WHY": "1000whyusdt",
 }
+
+# 심볼 앞자리 배수(1000/10000)만 가격 정규화 대상으로 인정한다(예: 1INCH는 해당 없음)
+_REDENOM_PATTERN = re.compile(r"^(\d{3,5})(.+)$")
+_REDENOM_MULTIPLIERS = (1000, 10000)
 
 ORDER_ACTIVE_STATES = {"submitting", "open", "uncertain"}
 ORDER_FINAL_STATES = {"done", "cancel", "rejected"}
@@ -187,6 +208,36 @@ def _to_decimal(price: Any) -> Decimal:
         return Decimal(d)
     except InvalidOperation as exc:  # pragma: no cover - 방어
         raise ValueError(f"가격 변환 실패: {price!r}") from exc
+
+
+def leader_symbol_for(coin: str) -> str:
+    """업비트 코인 코드 → 선행 거래소 USDT 선물 심볼(소문자).
+
+    1000배수 계약(PEPE→1000PEPEUSDT 등)은 오버라이드 표로, 나머지는 ``<coin>usdt``로 만든다.
+    """
+    code = str(coin or "").strip().upper()
+    if not code:
+        raise ValueError("코인 코드가 비었습니다")
+    return LEADER_SYMBOL_OVERRIDES.get(code, f"{code.lower()}usdt")
+
+
+def leader_price_scale(symbol: str) -> float:
+    """선행 심볼의 리디노미네이션 배수. 1000배수 계약이면 1000.0, 아니면 1.0.
+
+    ``1000PEPEUSDT``의 체결가는 현물 PEPE 가격의 1000배이므로, 수신가를 이 값으로 나눠
+    현물과 같은 스케일로 맞춘다. ``10000LADYSUSDT`` 같은 10000배수 계약도 같은 규칙으로 읽는다.
+    """
+    match = _REDENOM_PATTERN.match(str(symbol or "").strip().lower())
+    if not match:
+        return 1.0
+    multiplier = int(match.group(1))
+    return float(multiplier) if multiplier in _REDENOM_MULTIPLIERS else 1.0
+
+
+def normalize_leader_price(symbol: str, price: float) -> float:
+    """1000배수 계약 체결가를 현물 스케일로 정규화(그 외 심볼은 그대로)."""
+    scale = leader_price_scale(symbol)
+    return float(price) / scale if scale > 1.0 else float(price)
 
 
 def get_krw_tick_size(price: float) -> float:
@@ -295,6 +346,11 @@ class BotConfig:
     max_spread_bps: float = 8.0
     min_obi: float = 0.25
     obi_depth: int = 5                    # OBI 계산 호가 단수
+    # 1초 taker 매수주도 필터(가짜 펌핑·매도폭탄 추격 차단)
+    require_taker_buy_ratio: bool = True
+    taker_window_sec: float = 1.0         # 체결 주도 판정 윈도우(초)
+    min_taker_buy_ratio: float = 0.65     # 이 비율 미만이면 진입 금지(0.65~0.70 권장)
+    min_taker_sample_krw: float = 10_000.0  # 윈도우 내 최소 체결 표본(원), 미달이면 판정 보류
     min_depth_mult: float = 3.0           # 매도 1~3호가 잔량(원) ≥ 주문금액 × 배수
     stale_quote_ms: int = 1500            # 이보다 오래된 호가로는 판단하지 않음
     take_profit_bps: float = 28.0
@@ -340,6 +396,14 @@ class BotConfig:
             out.append(("warn", f"익절 {self.take_profit_bps:.1f}bp < 왕복수수료+여유 {need:.1f}bp (기대값 음수)"))
         if self.time_cut_sec < 5:
             out.append(("warn", f"타임컷 {self.time_cut_sec:.0f}s는 주문 왕복 지연 대비 너무 짧습니다"))
+        if self.taker_window_sec <= 0:
+            out.append(("error", "taker_window_sec는 0보다 커야 합니다"))
+        if not (0.0 < self.min_taker_buy_ratio <= 1.0):
+            out.append(("error", f"min_taker_buy_ratio는 0~1 사이여야 합니다: {self.min_taker_buy_ratio}"))
+        if self.min_taker_sample_krw < 0:
+            out.append(("error", "min_taker_sample_krw는 0 이상이어야 합니다"))
+        if self.require_taker_buy_ratio and self.min_taker_sample_krw < UPBIT_MIN_ORDER_KRW:
+            out.append(("warn", f"taker 표본 하한 {self.min_taker_sample_krw:.0f}원이 업비트 최소 주문보다 작습니다"))
         if self.live_trading and not (self.access_key and self.secret_key):
             out.append(("error", "LIVE_TRADING=1 이지만 API 키가 없습니다"))
         if not self.live_trading and (self.access_key or self.secret_key):
@@ -381,6 +445,7 @@ class PositionState:
 class MarketContext:
     upbit_market: str                     # "KRW-SOL"
     leader_symbol: str                    # "solusdt"
+    leader_scale: float = 1.0             # 1000배수 계약이면 1000.0 (수신가를 나눔)
     leader_ticks: Deque[Tuple[int, float]] = field(default_factory=lambda: deque(maxlen=300))
     best_bid: float = 0.0
     best_ask: float = 0.0
@@ -398,6 +463,7 @@ class MarketContext:
     leader_last_mono: float = 0.0         # 마지막 리드 틱 도착(monotonic) — 시계 오차 영향 없음
     trade_buy_krw_1s: float = 0.0
     trade_sell_krw_1s: float = 0.0
+    taker_buy_ratio: Optional[float] = None   # 최근 taker_window_sec 매수주도 비율(참고·로그용)
     recent_trades: Deque[Tuple[float, float, bool]] = field(default_factory=lambda: deque(maxlen=300))
 
     def quote_age_ms(self, now_mono: float) -> Optional[int]:
@@ -443,6 +509,7 @@ class SignalDecision:
     obi: Optional[float]
     quote_age_ms: Optional[int]
     reasons: Tuple[str, ...] = ()
+    taker_buy_ratio: Optional[float] = None
 
     def reason_text(self) -> str:
         return ",".join(self.reasons) if self.reasons else "OK"
@@ -556,6 +623,50 @@ def compute_lead_bps(
     return (newest_px - base_px) / base_px * 10_000.0
 
 
+def taker_flow(
+    trades: Sequence[Tuple[float, float, bool]],
+    now_mono: float,
+    window_sec: float,
+) -> Optional[Dict[str, float]]:
+    """최근 window_sec 내 체결을 taker 방향으로 집계(순수 함수).
+
+    ``trades``는 ``(monotonic_ts, 체결금액_원, taker가 매수인지)`` 튜플이다.
+    업비트 체결 메시지의 ``ask_bid == "BID"``는 **taker가 매수**한 체결이다.
+    윈도우 안에 유효 체결이 없으면 None(판정 불가 → 호출측에서 fail-closed).
+    """
+    if window_sec <= 0 or not math.isfinite(now_mono):
+        return None
+    cutoff = now_mono - window_sec
+    buy_krw = 0.0
+    sell_krw = 0.0
+    count = 0
+    for row in trades or ():
+        try:
+            ts, krw, is_buy = float(row[0]), float(row[1]), bool(row[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not (math.isfinite(ts) and math.isfinite(krw)) or krw <= 0:
+            continue
+        # 로컬 시계보다 미래인 틱은 다른 시계의 값으로 보고 버린다
+        if ts < cutoff or ts > now_mono + 1e-6:
+            continue
+        count += 1
+        if is_buy:
+            buy_krw += krw
+        else:
+            sell_krw += krw
+    total = buy_krw + sell_krw
+    if count == 0 or total <= 0:
+        return None
+    return {
+        "buy_krw": buy_krw,
+        "sell_krw": sell_krw,
+        "total_krw": total,
+        "ratio": buy_krw / total,
+        "trades": float(count),
+    }
+
+
 def evaluate_entry_signal(
     *,
     leader_ticks: Sequence[Tuple[int, float]],
@@ -570,6 +681,8 @@ def evaluate_entry_signal(
     ask_depth_krw: Optional[float] = None,
     required_depth_krw: Optional[float] = None,
     change_rate_pct: Optional[float] = None,
+    recent_trades: Optional[Sequence[Tuple[float, float, bool]]] = None,
+    now_mono: Optional[float] = None,
 ) -> SignalDecision:
     """진입 조건 판정(순수 함수). 차단 사유를 전부 모아 돌려준다."""
     reasons: List[str] = []
@@ -611,6 +724,22 @@ def evaluate_entry_signal(
     ):
         reasons.append("변동성과다")
 
+    # 1초 taker 매수주도: 매수 체결 금액 비율이 기준 미만이면 추격 진입 금지.
+    # 표본이 없거나 너무 적으면 판정하지 않고 막는다(fail-closed).
+    taker_ratio: Optional[float] = None
+    if cfg.require_taker_buy_ratio:
+        flow = (
+            taker_flow(recent_trades or (), now_mono, cfg.taker_window_sec)
+            if (recent_trades is not None and now_mono is not None)
+            else None
+        )
+        if flow is None or flow["total_krw"] < cfg.min_taker_sample_krw - 1e-9:
+            reasons.append("체결표본부족")
+        else:
+            taker_ratio = flow["ratio"]
+            if taker_ratio < cfg.min_taker_buy_ratio - BPS_EPS:
+                reasons.append("매수주도부족")
+
     return SignalDecision(
         passed=not reasons,
         lead_bps=lead,
@@ -618,6 +747,7 @@ def evaluate_entry_signal(
         obi=obi,
         quote_age_ms=quote_age_ms,
         reasons=tuple(reasons),
+        taker_buy_ratio=taker_ratio,
     )
 
 
@@ -1121,6 +1251,9 @@ class LeadLagScalper:
             "orb_incomplete": 0,
             "signals_evaluated": 0,
             "signals_passed": 0,
+            "taker_blocked": 0,
+            "taker_sample_blocked": 0,
+            "leader_ticks_scaled": 0,
             "entries": 0,
             "exits": 0,
             "rejected": 0,
@@ -1164,12 +1297,16 @@ class LeadLagScalper:
         for row in rows:
             market = str(row["market"])
             coin = market.split("-", 1)[1].upper()
-            symbol = LEADER_SYMBOL_OVERRIDES.get(coin, f"{coin.lower()}usdt")
-            ctx = MarketContext(upbit_market=market, leader_symbol=symbol.lower())
+            symbol = leader_symbol_for(coin)
+            scale = leader_price_scale(symbol)
+            ctx = MarketContext(upbit_market=market, leader_symbol=symbol.lower(), leader_scale=scale)
             ctx.last_price = float(row.get("trade_price") or 0.0)
             ctx.change_rate_pct = float(row.get("signed_change_rate") or 0.0) * 100.0
             self.contexts[market] = ctx
             self.leader_to_market[symbol.lower()] = market
+        scaled = [f"{m}({c.leader_symbol}/÷{int(c.leader_scale)})" for m, c in self.contexts.items() if c.leader_scale > 1.0]
+        if scaled:
+            log.info("[리디노미네이션] 1000배수 계약 가격 정규화: %s", ", ".join(scaled))
         log.info(
             "[유니버스] 상위 %d개: %s",
             len(self.contexts),
@@ -1326,7 +1463,11 @@ class LeadLagScalper:
         if not math.isfinite(price) or price <= 0:
             return
         ctx = self.contexts[market]
-        ctx.leader_ticks.append((int(ts_ms), float(price)))
+        scale = ctx.leader_scale if ctx.leader_scale > 0 else 1.0
+        normalized = float(price) / scale
+        if scale > 1.0:
+            self.metrics["leader_ticks_scaled"] += 1
+        ctx.leader_ticks.append((int(ts_ms), normalized))
         ctx.leader_last_mono = self.clock()
         self.metrics["leader_ticks"] += 1
         self.metrics["leader_symbols_seen"].add(symbol.lower())
@@ -1373,11 +1514,14 @@ class LeadLagScalper:
             ctx.last_price = px
             is_bid = (msg.get("ab") or msg.get("ask_bid")) == "BID"
             now = self.clock()
+            window = max(self.cfg.taker_window_sec, 1.0)
             ctx.recent_trades.append((now, px * vol, is_bid))
-            while ctx.recent_trades and now - ctx.recent_trades[0][0] > 1.0:
+            while len(ctx.recent_trades) > 1 and now - ctx.recent_trades[0][0] > window:
                 ctx.recent_trades.popleft()
-            ctx.trade_buy_krw_1s = sum(v for _, v, b in ctx.recent_trades if b)
-            ctx.trade_sell_krw_1s = sum(v for _, v, b in ctx.recent_trades if not b)
+            flow = taker_flow(ctx.recent_trades, now, self.cfg.taker_window_sec)
+            ctx.trade_buy_krw_1s = flow["buy_krw"] if flow else 0.0
+            ctx.trade_sell_krw_1s = flow["sell_krw"] if flow else 0.0
+            ctx.taker_buy_ratio = flow["ratio"] if flow else None
         else:
             self.metrics["up_msgs"]["other"] += 1
 
@@ -1423,9 +1567,28 @@ class LeadLagScalper:
             ask_depth_krw=ctx.ask_depth_krw,
             required_depth_krw=self.cfg.order_krw * self.cfg.min_depth_mult,
             change_rate_pct=ctx.change_rate_pct,
+            recent_trades=ctx.recent_trades,
+            now_mono=now,
         )
         self.metrics["signals_evaluated"] += 1
         if not decision.passed:
+            reason_set = set(decision.reasons)
+            taker_reasons = {"매수주도부족", "체결표본부족"}
+            # 다른 게이트는 모두 통과했는데 taker 주도 때문에 막힌 경우만 따로 센다
+            if reason_set & taker_reasons and not (reason_set - taker_reasons):
+                if "매수주도부족" in reason_set:
+                    self.metrics["taker_blocked"] += 1
+                    if self.metrics["taker_blocked"] <= 5 or self.metrics["taker_blocked"] % 20 == 0:
+                        log.info(
+                            "[매수주도차단] %s taker매수=%.2f (<%.2f) OBI=%+.2f 리드=%+.1fbp",
+                            ctx.upbit_market,
+                            decision.taker_buy_ratio or 0.0,
+                            self.cfg.min_taker_buy_ratio,
+                            decision.obi or 0.0,
+                            decision.lead_bps or 0.0,
+                        )
+                else:
+                    self.metrics["taker_sample_blocked"] += 1
             return
         self.metrics["signals_passed"] += 1
         ctx.last_signal_ts = now
@@ -1469,9 +1632,10 @@ class LeadLagScalper:
             )
             self._settle_pending(pending, "done", "")
             log.info(
-                "[진입] %s %.0f원 @ %.8f | 리드=%+.1fbp OBI=%+.2f 스프레드=%.1fbp (모의)",
+                "[진입] %s %.0f원 @ %.8f | 리드=%+.1fbp OBI=%+.2f 스프레드=%.1fbp taker=%.2f (모의)",
                 market, self.cfg.order_krw, res.price,
                 decision.lead_bps or 0.0, decision.obi or 0.0, decision.spread_bps or 0.0,
+                decision.taker_buy_ratio or 0.0,
             )
             return
 
@@ -1480,9 +1644,9 @@ class LeadLagScalper:
             pending.state = "open"
             pending.remaining_qty = 0.0 if pending.ord_type == "price" else pending.request_qty
             log.info(
-                "[진입접수] %s uuid=%s id=%s | 리드=%+.1fbp OBI=%+.2f 스프레드=%.1fbp",
+                "[진입접수] %s uuid=%s id=%s | 리드=%+.1fbp OBI=%+.2f 스프레드=%.1fbp taker=%.2f",
                 market, res.uuid, ident, decision.lead_bps or 0.0, decision.obi or 0.0,
-                decision.spread_bps or 0.0,
+                decision.spread_bps or 0.0, decision.taker_buy_ratio or 0.0,
             )
             return
 
@@ -2148,6 +2312,15 @@ class LeadLagScalper:
             "orderbook_incomplete": self.metrics["orb_incomplete"],
             "signals_evaluated": self.metrics["signals_evaluated"],
             "signals_passed": self.metrics["signals_passed"],
+            "taker_blocked": self.metrics["taker_blocked"],
+            "taker_sample_blocked": self.metrics["taker_sample_blocked"],
+            "leader_ticks_scaled": self.metrics["leader_ticks_scaled"],
+            "taker_filter": {
+                "enabled": self.cfg.require_taker_buy_ratio,
+                "min_ratio": self.cfg.min_taker_buy_ratio,
+                "window_sec": self.cfg.taker_window_sec,
+                "min_sample_krw": self.cfg.min_taker_sample_krw,
+            },
             "positions_open": len(self.positions),
             "closed_trades": traded,
             "win_rate": (wins / traded * 100.0) if traded else None,
@@ -2192,6 +2365,18 @@ def _configure_logging(level: str, log_file: str = "") -> None:
     )
 
 
+def _env_float(name: str, default: float) -> float:
+    """환경변수 숫자 읽기. 없거나 잘못된 값이면 기본값(경고 로그)."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        log.warning("[설정경고] %s=%r 는 숫자가 아니라 기본값 %s 사용", name, raw, default)
+        return default
+
+
 def build_config_from_env(args: argparse.Namespace) -> BotConfig:
     live = os.getenv("LIVE_TRADING", "0") == "1"
     if args.live:  # pragma: no cover - CLI로는 실전을 열지 않는다
@@ -2205,6 +2390,10 @@ def build_config_from_env(args: argparse.Namespace) -> BotConfig:
         order_krw=args.order_krw,
         state_path=args.state or "",
         lock_path=args.lock or "",
+        require_taker_buy_ratio=os.getenv("TAKER_FILTER", "1").strip() != "0",
+        taker_window_sec=_env_float("TAKER_WINDOW_SEC", BotConfig.taker_window_sec),
+        min_taker_buy_ratio=_env_float("MIN_TAKER_BUY_RATIO", BotConfig.min_taker_buy_ratio),
+        min_taker_sample_krw=_env_float("MIN_TAKER_SAMPLE_KRW", BotConfig.min_taker_sample_krw),
     )
     return cfg
 
