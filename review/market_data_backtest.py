@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
-import FinanceDataReader as fdr
+import FinanceDataReader as fdr\nimport yfinance as yf
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "market_data" / "cache"
@@ -29,10 +29,7 @@ def upbit_get(path, params=None):
 
 def latest_krx_date():
     today = datetime.now(KST).date()
-    frame = fdr.DataReader("KS11", (today - timedelta(days=10)).isoformat(), today.isoformat())
-    if frame is None or frame.empty:
-        raise RuntimeError("KOSPI index data unavailable")
-    return pd.Timestamp(frame.index[-1]).strftime("%Y%m%d")
+    frame = yf.Ticker("^KS11").history(\n        start=(today - timedelta(days=10)).isoformat(), end=(today + timedelta(days=1)).isoformat(),\n        auto_adjust=True, timeout=15\n    )\n    if frame is None or frame.empty:\n        raise RuntimeError("Yahoo Finance KOSPI index data unavailable")\n    return pd.Timestamp(frame.index[-1]).strftime("%Y%m%d")
 
 
 def get_krx_universe(per_market=12):
@@ -59,11 +56,7 @@ def fetch_krx_daily(symbols, start, end):
     frames, errors = {}, []
     for ticker, market in symbols:
         try:
-            f = fdr.DataReader(
-                f"NAVER:{ticker}",
-                f"{start[:4]}-{start[4:6]}-{start[6:]}",
-                f"{end[:4]}-{end[4:6]}-{end[6:]}"
-            )
+            suffix = ".KS" if market == "KOSPI" else ".KQ"\n            f = yf.Ticker(f"{ticker}{suffix}").history(\n                start=f"{start[:4]}-{start[4:6]}-{start[6:]}",\n                end=f"{end[:4]}-{end[4:6]}-{end[6:]}",\n                auto_adjust=True, timeout=15\n            )
             if f is None or f.empty:
                 errors.append(f"{ticker}:empty")
                 continue
@@ -407,7 +400,7 @@ def run():
         krx_frames = {}
         for market in ("KOSPI", "KOSDAQ"):
             benchmark_symbol = "KS11" if market == "KOSPI" else "KQ11"
-            bench_frame = fdr.DataReader(benchmark_symbol, start_iso, end_iso)
+            yahoo_index = "^KS11" if market == "KOSPI" else "^KQ11"\n            bench_frame = yf.Ticker(yahoo_index).history(\n                start=start_iso, end=end_iso, auto_adjust=True, timeout=15\n            )
             if bench_frame is None or bench_frame.empty:
                 errors.append(f"{market}: benchmark unavailable")
                 continue
