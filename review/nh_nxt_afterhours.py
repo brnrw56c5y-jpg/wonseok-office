@@ -10,10 +10,12 @@
 
 [1~2] 세션·시세·호가 무결성
    - 장외 매매 시간(KST, 평일): 프리마켓 08:05~08:45 진입 / 08:45~08:50 청산 전용,
-     애프터마켓 15:45~19:40 진입 / 19:40~19:45 진입 마감 / 19:45~19:50 청산 / 19:50 이후 차단.
+     애프터마켓 15:45~19:40 진입 / 19:40~19:45 진입 마감 / 19:45~20:00 청산(실제 애프터마켓 종료까지) / 20:00 이후 차단.
      정규장(08:50~15:45)·주말은 진입 차단.
-   - 휴장일·조기폐장 훅 `is_holiday_or_early_close()` — 달력 미연동이면 **기본 진입 차단(fail-closed)**,
-     드라이런/모의테스트에서만 `NXT_ALLOW_UNVERIFIED_CALENDAR=true`로 명시 허용.
+   - 휴장일·조기폐장 훅 `is_holiday_or_early_close()` — 달력 미연동·부분 등록이면 **진입 차단(fail-closed)**,
+     드라이런/모의테스트에서도 '일부 날짜만 넣은' 달력은 허용하지 않는다(2026-12-02 챗GPT 지적).
+     연간 달력 완전성은 `NXT_HOLIDAY_CALENDAR_YEARS=2026`(검증 완료 연도) 또는 최소 휴장일 수로 판정한다.
+   - VI(정적·동적)·단일가매매 상태가 감지되면 신규 진입 차단(`vi_state`, `REQUIRE_VI_VERIFICATION` 기본 True=fail-closed).
    - 한쪽 호가만 존재(bid/ask 가격·잔량 ≤ 0)하면 즉시 거부.
    - 시세 지연(`MAX_QUOTE_AGE_SEC=5.0`), 최근 체결 공백(`MAX_TRADE_GAP_SEC=120`)이면 fail-closed.
 
@@ -44,7 +46,7 @@
      **주의**: NH 오픈API 취소 경로는 아직 확인되지 않았다(정규장 봇도 계좌 미체결 조회로 대사).
      엔드포인트가 설정되지 않으면 요청하지 않고 `cancel_endpoint_unknown`을 돌려준다.
    - 1회 125,000원 · 동시 2종목 · 1일 진입 2회 · 1일 손절 1회 또는 -30,000원에서 중단.
-   - 청산 구간(19:45~19:50) 미청산 정리(기본). 청산 창을 놓친 경우도 다음 장 시작 강제정리 계획을 낸다.
+   - 청산 구간(19:45~20:00) 미청산 정리(기본). 청산 창을 놓친 경우도 다음 장 시작 강제정리 계획을 낸다.
      오버나잇은 정책을 명시적으로 켠 경우 +0.5% 이상만.
    - 신호·거부 사유·당시 호가/스프레드·주문/체결/취소 결과를 구조화 dict + JSONL(`EventLogger`).
 
@@ -131,7 +133,7 @@ PREMARKET_END = dtime(8, 50)             # 프리마켓 종료 — 이후 정규
 AFTERHOURS_ENTRY_START = dtime(15, 45)   # 애프터마켓 신규 진입 시작(정규장 마감 5분 회피)
 AFTERHOURS_LAST_ENTRY = dtime(19, 40)    # 애프터마켓 신규 진입 마감(청산 여유 5분)
 FLATTEN_START = dtime(19, 45)            # 미청산 포지션 정리 시작
-AFTERHOURS_END = dtime(19, 50)           # 애프터마켓 종료
+AFTERHOURS_END = dtime(20, 0)            # 애프터마켓 실제 종료 — 청산 감시는 이때까지 유지(2026-12-02)
 
 SESSION_PREMARKET = "premarket"
 SESSION_AFTERHOURS = "afterhours"
@@ -248,9 +250,9 @@ def classify_session(now: datetime | None = None) -> SessionInfo:
         return SessionInfo(SESSION_AFTERHOURS, PHASE_NO_ENTRY, "애프터마켓 신규 진입 마감(19:40~19:45)",
                            now, date_str, spec=get_session_spec(SESSION_AFTERHOURS))
     if t < AFTERHOURS_END:
-        return SessionInfo(SESSION_AFTERHOURS, PHASE_FLATTEN, "애프터마켓 종료 전 청산(19:45~19:50)",
+        return SessionInfo(SESSION_AFTERHOURS, PHASE_FLATTEN, "애프터마켓 종료 전 청산(19:45~20:00)",
                            now, date_str, spec=get_session_spec(SESSION_AFTERHOURS))
-    return SessionInfo(SESSION_CLOSED, PHASE_CLOSED, "애프터마켓 종료(19:50 이후)", now, date_str,
+    return SessionInfo(SESSION_CLOSED, PHASE_CLOSED, "애프터마켓 종료(20:00 이후)", now, date_str,
                        spec=get_session_spec(SESSION_CLOSED))
 
 
@@ -263,42 +265,120 @@ def classify_session(now: datetime | None = None) -> SessionInfo:
 MARKET_HOLIDAYS: frozenset[str] = frozenset(
     h.strip() for h in os.getenv("NXT_MARKET_HOLIDAYS", "").split(",") if h.strip()
 )
-# 달력 미연동 시 기본은 진입 차단(fail-closed). 드라이런·모의테스트에서만 명시적으로 허용한다.
+# 달력 미연동 시 기본은 진입 차단(fail-closed). 드라이런·모의테스트에서도 '일부 날짜만 넣은' 달력은 통과시키지 않는다.
 ALLOW_UNVERIFIED_CALENDAR = _env_flag("NXT_ALLOW_UNVERIFIED_CALENDAR", False)
 # 조기폐장일: {"2026-12-31": "15:30"} (정규장 조기 마감 시각)
 EARLY_CLOSE_DAYS: dict[str, str] = {}
 EARLY_CLOSE_ENTRY_BUFFER_MIN = 10      # 조기폐장 10분 전부터 신규 진입 금지
 HOLIDAY_CALENDAR_SOURCE = ""           # 예: "KRX 2026 거래일력" — 채워지기 전엔 미연동
+# 완전성을 검증한 연도(메타데이터). 예: NXT_HOLIDAY_CALENDAR_YEARS=2026,2027
+HOLIDAY_CALENDAR_YEARS: frozenset[int] = frozenset(
+    int(y) for y in os.getenv("NXT_HOLIDAY_CALENDAR_YEARS", "").replace(";", ",").split(",")
+    if y.strip().isdigit()
+)
+# 최소 요건: KRX 연간 휴장일은 10~15일 수준이다. 이보다 적으면 '부분 등록'으로 본다.
+MIN_HOLIDAYS_PER_YEAR = 8
+
+
+def validate_holiday_calendar(year, holidays=None, *, source=None, verified_years=None,
+                              min_per_year=None) -> dict:
+    """해당 연도의 휴장일 달력이 '완전·유효'한지 검사한다(2026-12-02 챗GPT 지적).
+
+    종전에는 목록에 날짜가 1개라도 있으면 '달력 연동'으로 통과시켰다 → 1~2일만 넣은 반쪽 달력이
+    정상처럼 보였고, 빠진 휴장일에 그대로 진입할 수 있었다. 이제는 다음 둘 중 하나만 통과한다.
+      1) 메타데이터: 그 연도가 `HOLIDAY_CALENDAR_YEARS`(검증 완료 연도)에 있다.
+      2) 최소 요건: 그 연도의 유효 휴장일이 `MIN_HOLIDAYS_PER_YEAR`개 이상이고 형식 오류가 0건이다.
+    형식이 깨진 날짜(예: 2026-13-40)나 해당 연도 날짜가 하나도 없는 달력은 미충족으로 본다.
+
+    반환: {"ok": bool, "kind": ""/"calendar_missing"/"calendar_partial"/"calendar_invalid",
+           "year": int, "count": int, "invalid": list, "reason": str, "verified_by": str}
+    """
+    try:
+        year_i = int(year)
+    except (TypeError, ValueError):
+        return {"ok": False, "kind": "calendar_invalid", "year": None, "count": 0,
+                "invalid": [], "verified_by": "", "reason": f"연도 해석 불가: {year!r}"}
+    hol = MARKET_HOLIDAYS if holidays is None else frozenset(str(h) for h in holidays)
+    src = HOLIDAY_CALENDAR_SOURCE if source is None else str(source or "")
+    vyears = HOLIDAY_CALENDAR_YEARS if verified_years is None else frozenset(verified_years)
+    try:
+        minv = int(MIN_HOLIDAYS_PER_YEAR if min_per_year is None else min_per_year)
+    except (TypeError, ValueError):
+        minv = MIN_HOLIDAYS_PER_YEAR
+    if not hol:
+        return {"ok": False, "kind": "calendar_missing", "year": year_i, "count": 0,
+                "invalid": [], "verified_by": "",
+                "reason": f"{year_i}년 휴장일 달력미연동 → 진입 금지(fail-closed)"}
+    invalid: list[str] = []
+    in_year: set[str] = set()
+    for raw in sorted(hol):
+        try:
+            d = datetime.strptime(str(raw).strip(), "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            invalid.append(str(raw))
+            continue
+        if d.year == year_i:
+            in_year.add(d.isoformat())
+    count = len(in_year)
+    if invalid:
+        return {"ok": False, "kind": "calendar_invalid", "year": year_i, "count": count,
+                "invalid": invalid, "verified_by": "",
+                "reason": (f"{year_i}년 휴장일 달력에 형식 오류 {len(invalid)}건({invalid[:3]}) "
+                           f"→ 진입 금지(fail-closed)")}
+    if year_i in vyears:
+        return {"ok": True, "kind": "", "year": year_i, "count": count, "invalid": [],
+                "verified_by": "verified_year",
+                "reason": f"{year_i}년 휴장일 달력 검증 완료(휴장 {count}일{', ' + src if src else ''})"}
+    if count >= max(1, minv):
+        return {"ok": True, "kind": "", "year": year_i, "count": count, "invalid": [],
+                "verified_by": "min_requirements",
+                "reason": (f"{year_i}년 휴장일 {count}일 ≥ 최소 {max(1, minv)}일·형식 오류 0건"
+                           f"{', ' + src if src else ''}")}
+    return {"ok": False, "kind": "calendar_partial", "year": year_i, "count": count,
+            "invalid": [], "verified_by": "",
+            "reason": (f"{year_i}년 휴장일 달력 부분 등록({count}일 < 최소 {max(1, minv)}일) "
+                       f"→ 진입 금지(fail-closed). 연간 휴장일 전체 등록 또는 "
+                       f"NXT_HOLIDAY_CALENDAR_YEARS={year_i} 검증 표시 필요")}
 
 
 def is_holiday_or_early_close(now: datetime | None = None, *,
                               holidays=None, early_close=None,
-                              allow_unverified: bool | None = None) -> dict:
+                              allow_unverified: bool | None = None,
+                              calendar_verified: bool | None = None,
+                              min_holidays_per_year: int | None = None,
+                              holiday_source: str | None = None) -> dict:
     """휴장일·조기폐장 여부를 판정한다.
 
-    반환: {"blocked": bool, "kind": "holiday"/"early_close"/"calendar_missing"/"", "reason": str,
-           "calendar_loaded": bool}
+    반환: {"blocked": bool, "kind": "holiday"/"early_close"/"calendar_missing"/"calendar_partial"/"calendar_invalid"/"",
+           "reason": str, "calendar_loaded": bool, "calendar_year": int}
     달력이 비어 있으면(미연동) **진입을 차단(fail-closed)** 한다. 드라이런·모의테스트에서만
-    `allow_unverified=True`(또는 `NXT_ALLOW_UNVERIFIED_CALENDAR=true`)로 명시적으로 우회한다.
+    `allow_unverified=True`(또는 `NXT_ALLOW_UNVERIFIED_CALENDAR=true`)로 '미연동'을 우회할 수 있다.
+    단, '일부 날짜만 등록한 달력'·'형식 오류 달력'은 이 우회로도 통과하지 않는다(부분 등록 허점 차단).
     """
     now = to_kst(now)
     date_str = now.date().isoformat()
+    year = now.date().year
     hol = MARKET_HOLIDAYS if holidays is None else frozenset(str(h) for h in holidays)
     early = EARLY_CLOSE_DAYS if early_close is None else dict(early_close)
-    loaded = bool(hol or early or HOLIDAY_CALENDAR_SOURCE)
     allow = ALLOW_UNVERIFIED_CALENDAR if allow_unverified is None else bool(allow_unverified)
+    if calendar_verified is None:
+        vyears = HOLIDAY_CALENDAR_YEARS
+    elif calendar_verified:
+        vyears = frozenset(HOLIDAY_CALENDAR_YEARS) | {year}
+    else:
+        vyears = frozenset()
+    cal = validate_holiday_calendar(year, hol, source=holiday_source, verified_years=vyears,
+                                    min_per_year=min_holidays_per_year)
+    loaded = bool(cal["ok"])
     if not loaded:
-        if not allow:
-            return {"blocked": True, "kind": "calendar_missing",
-                    "reason": ("휴장일 달력 미연동 → 진입 금지(fail-closed). "
-                               "NXT_MARKET_HOLIDAYS 설정 또는 드라이런 한정 "
-                               "NXT_ALLOW_UNVERIFIED_CALENDAR=true 필요"),
-                    "calendar_loaded": False}
-        return {"blocked": False, "kind": "", "reason": "휴장일 달력 미연동(명시 허용)",
-                "calendar_loaded": False}
+        if cal["kind"] == "calendar_missing" and allow:
+            return {"blocked": False, "kind": "", "reason": "휴장일 달력 미연동(명시 허용)",
+                    "calendar_loaded": False, "calendar_year": year}
+        return {"blocked": True, "kind": cal["kind"], "reason": cal["reason"],
+                "calendar_loaded": False, "calendar_year": year}
     if date_str in hol:
         return {"blocked": True, "kind": "holiday", "reason": f"휴장일({date_str})",
-                "calendar_loaded": loaded}
+                "calendar_loaded": loaded, "calendar_year": year}
     raw = early.get(date_str)
     if raw:
         try:
@@ -418,6 +498,60 @@ class Quote:
     session_open: float | None = None           # 장외 세션 시작가(첫 체결가)
     is_etf_or_etn: bool | None = None           # ETF/ETN 여부(장외 거래 제한 → 진입 제외)
     name: str = ""                              # 종목명(ETF/ETN 판별 보조)
+    vi_state: dict | None = None                # VI(정적·동적)·단일가매매 원본 필드(예: Output_2)
+
+
+VI_FIELD_KEYS = ("vi_type_code", "vi_cls_code",
+                 "vi_static_yn", "vi_static_cls_code",
+                 "vi_dynamic_yn", "vi_dynamic_cls_code",
+                 "single_price_yn", "seln_sltr_yn", "single_price_auction_yn")
+# VI 상태를 확인할 수 없을 때의 기본 동작: 신규 진입 차단(fail-closed, 2026-12-02 챗GPT 지적).
+#  켜 둔 상태에서 진입하려면 호출부가 Quote.vi_state(정상 상태 필드)를 반드시 넣어야 한다.
+REQUIRE_VI_VERIFICATION = _env_flag("NXT_REQUIRE_VI_VERIFICATION", True)
+
+
+def detect_vi_state(vi_state) -> dict:
+    """VI(정적·동적 변동성완화장치)·단일가매매 상태를 판정한다(2026-12-02 챗GPT 지적).
+
+    NH/KRX 응답에서 확인되는 필드만 본다.
+      - `vi_type_code`/`vi_cls_code`: 1=VI발동(KRX), 2=VI발동(NXT)
+      - `vi_static_yn`/`vi_static_cls_code`·`vi_dynamic_yn`/`vi_dynamic_cls_code`: 정적/동적 VI(Y·1·2)
+      - `single_price_yn`/`seln_sltr_yn`/`single_price_auction_yn`: 단일가매매(Y·1)
+    VI·단일가 구간에서는 접속매매 대신 단일가매매가 돌아 지정가가 호가에 대기하므로 신규 진입을 막는다.
+
+    반환: {"active": bool, "unknown": bool, "static": bool, "dynamic": bool,
+           "single_price": bool, "reason": str}
+    """
+    base = {"active": False, "unknown": False, "static": False, "dynamic": False,
+            "single_price": False, "reason": ""}
+    if not isinstance(vi_state, dict) or not vi_state:
+        return {**base, "unknown": True, "reason": "VI·단일가 상태 미확인(필드 없음·fail-closed)"}
+
+    def _val(*keys):
+        for k in keys:
+            if k in vi_state and vi_state[k] is not None and str(vi_state[k]).strip() != "":
+                return str(vi_state[k]).strip().upper()
+        return None
+
+    vi_code = _val("vi_type_code", "vi_cls_code")
+    static = _val("vi_static_yn", "vi_static_cls_code")
+    dynamic = _val("vi_dynamic_yn", "vi_dynamic_cls_code")
+    single = _val("single_price_yn", "seln_sltr_yn", "single_price_auction_yn")
+    static_on = static in ("1", "2", "Y", "ON")
+    dynamic_on = dynamic in ("1", "2", "Y", "ON")
+    single_on = single in ("1", "Y", "ON")
+    out = {**base, "static": static_on, "dynamic": dynamic_on, "single_price": single_on}
+    if vi_code in ("1", "2"):
+        kind = "KRX" if vi_code == "1" else "NXT"
+        return {**out, "active": True, "reason": f"VI발동({kind}, vi_type_code={vi_code})"}
+    if static_on or dynamic_on:
+        tags = "/".join(k for k, on in (("정적VI", static_on), ("동적VI", dynamic_on)) if on)
+        return {**out, "active": True, "reason": f"VI발동({tags})"}
+    if single_on:
+        return {**out, "active": True, "reason": "단일가매매 상태(접속매매 아님) → 신규 진입 금지"}
+    if all(v is None for v in (vi_code, static, dynamic, single)):
+        return {**out, "unknown": True, "reason": "VI·단일가 상태 미확인(인식 필드 없음·fail-closed)"}
+    return {**out, "reason": "정상(VI·단일가 아님)"}
 
 
 def classify_product_type(name=None, flag=None) -> bool | None:
@@ -457,6 +591,7 @@ def parse_quote(code: str, o0: dict, *, session_value_krw: float | None = None,
                 recent_trade_count: int | None = None,
                 is_etf_or_etn: bool | None = None, name: str = "",
                 quote_ts: float | None = None,
+                vi_state: dict | None = None,
                 now: datetime | None = None) -> Quote | None:
     """NH 현재가 응답(Output_0)을 Quote로 변환한다.
 
@@ -512,6 +647,10 @@ def parse_quote(code: str, o0: dict, *, session_value_krw: float | None = None,
             rtc = None
     rc = _num(regular_close)
     so = _num(session_open)
+    # VI·단일가 상태: 호출부가 Output_2 등을 넘기면 그대로 쓰고, 없으면 Output_0의 인식 필드만 모은다.
+    vi = vi_state if isinstance(vi_state, dict) else {
+        k: o0.get(k) for k in VI_FIELD_KEYS if o0.get(k) is not None
+    }
     return Quote(
         code=str(code),
         last=float(last),
@@ -531,6 +670,7 @@ def parse_quote(code: str, o0: dict, *, session_value_krw: float | None = None,
         session_open=so if (so is not None and so > 0) else None,
         is_etf_or_etn=classify_product_type(name=name, flag=is_etf_or_etn),
         name=str(name or ""),
+        vi_state=vi or None,
     )
 
 
@@ -681,6 +821,7 @@ REJECT_DEPTH = "thin_bid_depth"
 REJECT_WALL = "sell_wall"
 REJECT_ORDER_DEPTH = "order_to_depth"
 REJECT_PRODUCT = "etf_etn_excluded"
+REJECT_VI = "vi_active"
 REJECT_CHURN = "order_churn"
 REJECT_API_LIMIT = "api_rate_limited"
 REJECT_BUDGET = "budget_too_small"
@@ -688,7 +829,7 @@ REJECT_BUDGET = "budget_too_small"
 REJECT_LABEL = {
     REJECT_SESSION: "장외 진입 시간 아님",
     REJECT_HOLIDAY: "휴장일·조기폐장",
-    REJECT_CALENDAR: "휴장일 달력 미연동(진입 차단)",
+    REJECT_CALENDAR: "휴장일 달력 미연동·부분 등록(진입 차단)",
     REJECT_HALT: "당일 장외 매매 중단",
     REJECT_EMERGENCY: "비상정지",
     REJECT_MAX_POS: "동시 보유 한도",
@@ -708,6 +849,7 @@ REJECT_LABEL = {
     REJECT_WALL: "매도벽",
     REJECT_ORDER_DEPTH: "주문 대비 호가 잔량 부족",
     REJECT_PRODUCT: "ETF/ETN 장외 제외",
+    REJECT_VI: "VI·단일가 상태(신규 진입 차단)",
     REJECT_CHURN: "단시간 주문·취소 반복(쿨다운)",
     REJECT_API_LIMIT: "API 호출 제한 쿨다운",
     REJECT_BUDGET: "예산 부족(1주 미만)",
@@ -786,11 +928,13 @@ def evaluate_entry(quote: Quote | None, now: datetime | None = None, *,
                    churn_guard: "OrderChurnGuard | None" = None,
                    call_limiter: "CallLimiter | None" = None,
                    holidays=None, early_close=None,
-                   allow_unverified_calendar: bool | None = None) -> EntryDecision:
+                   allow_unverified_calendar: bool | None = None,
+                   calendar_verified: bool | None = None,
+                   min_holidays_per_year: int | None = None) -> EntryDecision:
     """장외 진입 한 건을 판정한다(검사 순서 고정·첫 실패 사유 반환).
 
-    순서: 세션 → 휴장/조기폐장(달력 미연동이면 차단) → 당일 중단·비상정지 → 동시 보유 → 시세 유효
-          → 시세 지연/체결 공백 → 한쪽 호가 → 최소가 → 과열 → 눌림
+    순서: 세션 → 휴장/조기폐장(달력 미연동·부분 등록이면 차단) → 당일 중단·비상정지 → 동시 보유 → 시세 유효
+          → VI·단일가 → 시세 지연/체결 공백 → 한쪽 호가 → 최소가 → 과열 → 눌림
           → 정규장 종가 갭 → 세션 시작가 변동 → 누적 거래대금 → 장외 거래대금 → 체결 건수
           → 스프레드 → 매수잔량 → 매도벽 → 지정가/수량 → 주문 대비 잔량 → 예산
     """
@@ -804,9 +948,12 @@ def evaluate_entry(quote: Quote | None, now: datetime | None = None, *,
         return reject(REJECT_SESSION, f"{session.reason} → 신규 진입 금지")
 
     hol = is_holiday_or_early_close(session.now, holidays=holidays, early_close=early_close,
-                                     allow_unverified=allow_unverified_calendar)
+                                     allow_unverified=allow_unverified_calendar,
+                                     calendar_verified=calendar_verified,
+                                     min_holidays_per_year=min_holidays_per_year)
     if hol.get("blocked"):
-        reason = REJECT_CALENDAR if hol.get("kind") == "calendar_missing" else REJECT_HOLIDAY
+        reason = (REJECT_CALENDAR if hol.get("kind") in
+                  ("calendar_missing", "calendar_partial", "calendar_invalid") else REJECT_HOLIDAY)
         return reject(reason, hol.get("reason") or "휴장일·조기폐장")
 
     if state is not None:
@@ -837,6 +984,14 @@ def evaluate_entry(quote: Quote | None, now: datetime | None = None, *,
                           f"{lim.get('reason')} (재시도 {lim.get('retry_after_sec')}초 후)")
     if quote is None:
         return reject(REJECT_INVALID_QUOTE, "시세 없음(fail-closed)")
+
+    # VI(정적·동적)·단일가매매 상태면 신규 진입 금지(2026-12-02 챗GPT 지적).
+    #  상태를 확인할 수 없으면 REQUIRE_VI_VERIFICATION(기본 True)에 따라 fail-closed로 막는다.
+    vi = detect_vi_state(getattr(quote, "vi_state", None))
+    if vi["active"]:
+        return reject(REJECT_VI, vi["reason"])
+    if vi["unknown"] and REQUIRE_VI_VERIFICATION:
+        return reject(REJECT_VI, vi["reason"])
 
     # ETF/ETN은 장외(애프터마켓) 거래가 제한됨 → 진입 대상에서 제외
     product = quote.is_etf_or_etn
@@ -1061,7 +1216,7 @@ class SessionRiskState:
 
 
 def is_flatten_window(session: SessionInfo) -> bool:
-    """장외 세션의 청산 전용 구간(프리마켓 08:45~08:50·애프터마켓 19:45~19:50)인지."""
+    """장외 세션의 청산 전용 구간(프리마켓 08:45~08:50·애프터마켓 19:45~20:00)인지."""
     return (session.session in (SESSION_PREMARKET, SESSION_AFTERHOURS)
             and session.phase == PHASE_FLATTEN)
 
@@ -1069,7 +1224,7 @@ def is_flatten_window(session: SessionInfo) -> bool:
 def flatten_overdue_reason(session: SessionInfo) -> str:
     """청산 구간을 놓친 뒤인지 판정한다(빈 문자열 = 아직 놓친 것이 아님).
 
-    청산 창을 놓치고 마감 이후(19:50 이후·08:50 이후)나 주말·프리마켓 시작 전이 되었는데도
+    청산 창을 놓치고 마감 이후(20:00 이후·08:50 이후)나 주말·프리마켓 시작 전이 되었는데도
     보유 포지션이 남아 있는 상황을 '침묵'시키지 않기 위한 판정이다.
     """
     if is_flatten_window(session):
@@ -1352,7 +1507,7 @@ def plan_session_flatten(holdings: dict, now: datetime | None = None, *,
                          pending_buy_codes: set | None = None) -> dict:
     """청산 구간에서 보유·미체결을 정리하는 계획을 만든다.
 
-    청산 창(19:45~19:50 등)을 놓쳐 마감 이후가 되었더라도 **보유 포지션이 남아 있으면 침묵하지 않고**
+    청산 창(19:45~20:00 등)을 놓쳐 마감 이후가 되었더라도 **보유 포지션이 남아 있으면 침묵하지 않고**
     `force_exit`(다음 장 시작과 동시에 강제정리) 계획을 내놓는다.
     holdings: {code: {"qty": int, "avg_price": float, "last": float}}
     action type: cancel(매수 미체결 취소) / sell(전량 매도) / hold(오버나잇 유지) /

@@ -33,6 +33,18 @@ def dt(h, m, s=0, day=2):
     return datetime(2026, 12, day, h, m, s, tzinfo=nxt.KST)
 
 
+# 테스트용 '연간 달력 완전성' 픽스처. 실제 KRX 거래일력이 아니라 형식·최소 요건 검증용이다.
+HOLIDAYS_2026 = frozenset({
+    "2026-01-01", "2026-02-16", "2026-02-17", "2026-02-18", "2026-03-01",
+    "2026-03-02", "2026-05-05", "2026-05-24", "2026-05-25", "2026-06-06",
+    "2026-08-15", "2026-08-17", "2026-09-24", "2026-09-25", "2026-09-26",
+    "2026-10-03", "2026-10-05", "2026-10-09", "2026-12-25",
+})
+# 정상(VI·단일가 아님) 상태 필드 — make_quote 기본값
+VI_NORMAL = {"vi_type_code": "0", "vi_static_yn": "N", "vi_dynamic_yn": "N",
+             "single_price_yn": "N"}
+
+
 def make_quote(**over):
     """기본으로 '모든 필터를 통과하는' 애프터마켓 시세. 각 테스트는 필요한 값만 덮어쓴다."""
     base = dict(
@@ -54,6 +66,7 @@ def make_quote(**over):
         session_open=60_500.0,
         is_etf_or_etn=False,
         name="삼성전자",
+        vi_state=dict(VI_NORMAL),
     )
     base.update(over)
     return nxt.Quote(**base)
@@ -130,7 +143,10 @@ class TimeWindowTest(unittest.TestCase):
         self.check(dt(19, 44, 59), nxt.SESSION_AFTERHOURS, nxt.PHASE_NO_ENTRY)
         self.check(dt(19, 45), nxt.SESSION_AFTERHOURS, nxt.PHASE_FLATTEN)
         self.check(dt(19, 49, 59), nxt.SESSION_AFTERHOURS, nxt.PHASE_FLATTEN)
-        self.check(dt(19, 50), nxt.SESSION_CLOSED, nxt.PHASE_CLOSED)
+        # 2026-12-02: 실제 애프터마켓 종료(20:00)까지 청산 감시를 유지한다(신규 진입은 19:40 마감 그대로)
+        self.check(dt(19, 50), nxt.SESSION_AFTERHOURS, nxt.PHASE_FLATTEN)
+        self.check(dt(19, 59, 59), nxt.SESSION_AFTERHOURS, nxt.PHASE_FLATTEN)
+        self.check(dt(20, 0), nxt.SESSION_CLOSED, nxt.PHASE_CLOSED)
 
     def test_weekend_blocked(self):
         sat = datetime(2026, 12, 5, 16, 0, tzinfo=nxt.KST)   # 토요일
@@ -153,13 +169,13 @@ class HolidayHookTest(unittest.TestCase):
     """1번: 휴장일·조기폐장 훅."""
 
     def test_holiday_blocked(self):
-        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays={"2026-12-02"})
+        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays=HOLIDAYS_2026 | {"2026-12-02"})
         self.assertTrue(r["blocked"])
         self.assertEqual(r["kind"], "holiday")
 
     def test_normal_day_not_blocked(self):
-        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays={"2026-12-25"})
-        self.assertFalse(r["blocked"])
+        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays=HOLIDAYS_2026)
+        self.assertFalse(r["blocked"], r["reason"])
 
     def test_empty_calendar_is_fail_closed(self):
         # 달력이 비어 있으면 기본은 차단(fail-closed)
@@ -178,27 +194,134 @@ class HolidayHookTest(unittest.TestCase):
 
     def test_early_close_buffer(self):
         early = {"2026-12-02": "15:30"}
-        r1 = nxt.is_holiday_or_early_close(dt(15, 19, 59), holidays=set(), early_close=early)
+        r1 = nxt.is_holiday_or_early_close(dt(15, 19, 59), holidays=HOLIDAYS_2026, early_close=early)
         self.assertFalse(r1["blocked"], "조기폐장 10분 전 이전인데 차단됨")
-        r2 = nxt.is_holiday_or_early_close(dt(15, 20), holidays=set(), early_close=early)
+        r2 = nxt.is_holiday_or_early_close(dt(15, 20), holidays=HOLIDAYS_2026, early_close=early)
         self.assertTrue(r2["blocked"])
         self.assertEqual(r2["kind"], "early_close")
 
     def test_unparsable_early_close_fails_closed(self):
-        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays=set(),
+        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays=HOLIDAYS_2026,
                                           early_close={"2026-12-02": "??"})
         self.assertTrue(r["blocked"])
 
     def test_entry_rejected_on_holiday(self):
-        d = nxt.evaluate_entry(make_quote(), NOW, holidays={"2026-12-02"})
+        d = nxt.evaluate_entry(make_quote(), NOW, holidays=HOLIDAYS_2026 | {"2026-12-02"})
         self.assertFalse(d.ok)
         self.assertEqual(d.reason, nxt.REJECT_HOLIDAY)
 
-    def test_entry_rejected_on_early_close(self):
-        d = nxt.evaluate_entry(make_quote(), NOW, holidays=set(),
-                               early_close={"2026-12-02": "15:30"})
+    def test_partial_calendar_is_blocked_even_with_allow(self):
+        """챗GPT 지적(2026-12-02): 1~2일만 넣은 반쪽 달력은 '연동'으로 통과시키지 않는다."""
+        for allow in (True, False):
+            r = nxt.is_holiday_or_early_close(dt(16, 0), holidays={"2026-12-02"},
+                                              allow_unverified=allow)
+            self.assertTrue(r["blocked"], f"부분 등록 달력이 통과됨(allow={allow}): {r}")
+            self.assertEqual(r["kind"], "calendar_partial", r)
+
+    def test_calendar_with_only_other_year_is_partial(self):
+        r = nxt.is_holiday_or_early_close(dt(16, 0),
+                                          holidays={"2025-01-01", "2025-03-01", "2025-05-05"},
+                                          allow_unverified=True)
+        self.assertTrue(r["blocked"])
+        self.assertEqual(r["kind"], "calendar_partial")
+        self.assertEqual(r["calendar_year"], 2026)
+
+    def test_invalid_calendar_dates_are_blocked(self):
+        r = nxt.is_holiday_or_early_close(dt(16, 0),
+                                          holidays=HOLIDAYS_2026 | {"2026-02-30", "2026-13-01"},
+                                          allow_unverified=True)
+        self.assertTrue(r["blocked"])
+        self.assertEqual(r["kind"], "calendar_invalid", r)
+
+    def test_verified_year_metadata_passes_small_calendar(self):
+        # 메타데이터로 그 연도를 검증 완료했으면 최소 개수 미달이어도 통과(검증된 달력만)
+        r = nxt.is_holiday_or_early_close(dt(16, 0), holidays={"2026-12-24"},
+                                          calendar_verified=True)
+        self.assertFalse(r["blocked"], r)
+        self.assertTrue(r["calendar_loaded"])
+        r2 = nxt.is_holiday_or_early_close(dt(16, 0), holidays={"2026-12-02"},
+                                           calendar_verified=True)
+        self.assertTrue(r2["blocked"])
+        self.assertEqual(r2["kind"], "holiday")
+
+    def test_validate_holiday_calendar_reports_min_requirements(self):
+        ok = nxt.validate_holiday_calendar(2026, HOLIDAYS_2026)
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["verified_by"], "min_requirements")
+        self.assertGreaterEqual(ok["count"], nxt.MIN_HOLIDAYS_PER_YEAR)
+        bad = nxt.validate_holiday_calendar(2026, {"2026-01-01", "2026-03-01"})
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["kind"], "calendar_partial")
+        empty = nxt.validate_holiday_calendar(2026, set())
+        self.assertEqual(empty["kind"], "calendar_missing")
+
+    def test_entry_rejected_on_partial_calendar(self):
+        d = nxt.evaluate_entry(make_quote(), NOW, holidays={"2026-12-25"},
+                               allow_unverified_calendar=True)
         self.assertFalse(d.ok)
-        self.assertEqual(d.reason, nxt.REJECT_HOLIDAY)
+        self.assertEqual(d.reason, nxt.REJECT_CALENDAR)
+
+
+class ViGuardTest(unittest.TestCase):
+    """VI(정적·동적)·단일가매매 감지 → 신규 진입 차단(2026-12-02 챗GPT 지적)."""
+
+    def test_detect_vi_type_codes(self):
+        for code, label in (("1", "KRX"), ("2", "NXT")):
+            r = nxt.detect_vi_state({"vi_type_code": code})
+            self.assertTrue(r["active"], r)
+            self.assertIn(f"VI발동({label}", r["reason"])
+
+    def test_detect_static_dynamic_and_single_price(self):
+        self.assertTrue(nxt.detect_vi_state({"vi_static_yn": "Y"})["active"])
+        self.assertTrue(nxt.detect_vi_state({"vi_dynamic_cls_code": "2"})["active"])
+        r = nxt.detect_vi_state({"single_price_yn": "Y"})
+        self.assertTrue(r["active"] and r["single_price"])
+        self.assertIn("단일가", r["reason"])
+        self.assertTrue(nxt.detect_vi_state({"seln_sltr_yn": "Y"})["single_price"])
+
+    def test_detect_normal_and_unknown(self):
+        normal = nxt.detect_vi_state(dict(VI_NORMAL))
+        self.assertFalse(normal["active"] or normal["unknown"], normal)
+        unknown = nxt.detect_vi_state(None)
+        self.assertTrue(unknown["unknown"])
+        self.assertFalse(unknown["active"])
+        self.assertTrue(nxt.detect_vi_state({})["unknown"])
+
+    def test_entry_rejected_when_vi_active(self):
+        for state in ({"vi_type_code": "1"}, {"vi_static_yn": "Y"},
+                      {"vi_dynamic_yn": "Y"}, {"single_price_yn": "Y"}):
+            d = nxt.evaluate_entry(make_quote(vi_state=state), NOW, holidays=HOLIDAYS_2026)
+            self.assertFalse(d.ok, f"VI·단일가 상태를 통과시킴: {state}")
+            self.assertEqual(d.reason, nxt.REJECT_VI, state)
+
+    def test_entry_blocks_unknown_vi_by_default(self):
+        orig = nxt.REQUIRE_VI_VERIFICATION
+        try:
+            nxt.REQUIRE_VI_VERIFICATION = True
+            d = nxt.evaluate_entry(make_quote(vi_state=None), NOW, holidays=HOLIDAYS_2026)
+            self.assertFalse(d.ok, "VI 미확인을 진입 허용함(fail-closed 위반)")
+            self.assertEqual(d.reason, nxt.REJECT_VI)
+            nxt.REQUIRE_VI_VERIFICATION = False
+            d2 = nxt.evaluate_entry(make_quote(vi_state=None), NOW, holidays=HOLIDAYS_2026)
+            self.assertTrue(d2.ok, d2.detail)
+        finally:
+            nxt.REQUIRE_VI_VERIFICATION = orig
+
+    def test_parse_quote_collects_vi_fields(self):
+        o0 = {"stck_prpr": "61,200", "stck_hgpr": "62,500", "stck_prdy_clpr": "60,000",
+              "prdy_ctrt": "2.0", "acml_tr_pbmn": "50000",
+              "bidp1": "60000", "bidp2": "59900", "bidp3": "59800", "bidp4": "59700", "bidp5": "59600",
+              "askp1": "60100", "askp2": "60200", "askp3": "60300", "askp4": "60400", "askp5": "60500",
+              "bidp_rsqn1": "120", "bidp_rsqn2": "80", "bidp_rsqn3": "60", "bidp_rsqn4": "50", "bidp_rsqn5": "40",
+              "askp_rsqn1": "300", "askp_rsqn2": "200", "askp_rsqn3": "150", "askp_rsqn4": "100", "askp_rsqn5": "50",
+              "hoga_bsop_hour": "15:59:59", "vi_type_code": "0"}
+        q = nxt.parse_quote("005930", o0, vi_state={"vi_type_code": "1"}, now=NOW)
+        self.assertIsNotNone(q)
+        self.assertEqual(q.vi_state, {"vi_type_code": "1"})
+        self.assertEqual(nxt.detect_vi_state(q.vi_state)["active"], True)
+        q2 = nxt.parse_quote("005930", o0, now=NOW)
+        self.assertEqual(q2.vi_state, {"vi_type_code": "0"})
+        self.assertFalse(nxt.detect_vi_state(q2.vi_state)["active"])
 
 
 class QuoteIntegrityTest(unittest.TestCase):
@@ -1336,7 +1459,7 @@ class CalendarFailClosedTest(unittest.TestCase):
         self.assertIn("달력", d.detail)
 
     def test_entry_allowed_with_loaded_calendar(self):
-        d = nxt.evaluate_entry(make_quote(), NOW, holidays={"2026-12-25"}, early_close={},
+        d = nxt.evaluate_entry(make_quote(), NOW, holidays=HOLIDAYS_2026, early_close={},
                                allow_unverified_calendar=False)
         self.assertTrue(d.ok, d.detail)
 
@@ -1369,7 +1492,7 @@ class LateFlattenTest(unittest.TestCase):
     }
 
     def test_after_close_plans_force_exit(self):
-        r = nxt.plan_session_flatten(self.HOLDINGS, dt(19, 51))
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(20, 1))
         self.assertTrue(r["overdue"])
         types = [(a["type"], a["code"]) for a in r["actions"]]
         self.assertEqual(types, [("force_exit", "005930"), ("force_exit", "000660")])
@@ -1390,24 +1513,24 @@ class LateFlattenTest(unittest.TestCase):
 
     def test_unknown_price_still_reports_overdue(self):
         r = nxt.plan_session_flatten({"005930": {"qty": 2, "avg_price": 60_000.0, "last": None}},
-                                     dt(19, 51))
+                                     dt(20, 1))
         self.assertEqual(r["actions"][0]["type"], "manual")
         self.assertTrue(r["actions"][0]["overdue"])
 
     def test_swing_policy_may_hold_after_window(self):
-        r = nxt.plan_session_flatten(self.HOLDINGS, dt(19, 51),
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(20, 1),
                                      policy=nxt.OVERNIGHT_POLICY_SWING)
         by_code = {a["code"]: a for a in r["actions"]}
         self.assertEqual(by_code["005930"]["type"], "hold")
         self.assertEqual(by_code["000660"]["type"], "force_exit")
 
     def test_pending_buy_cancelled_even_when_overdue(self):
-        r = nxt.plan_session_flatten(self.HOLDINGS, dt(19, 51), pending_buy_codes={"005930"})
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(20, 1), pending_buy_codes={"005930"})
         self.assertEqual(r["actions"][0]["type"], "cancel")
         self.assertEqual(r["actions"][1]["type"], "force_exit")
 
     def test_no_holdings_no_escalation(self):
-        r = nxt.plan_session_flatten({}, dt(19, 51))
+        r = nxt.plan_session_flatten({}, dt(20, 1))
         self.assertEqual(r["actions"], [])
         self.assertNotIn("escalate", r)
 
@@ -1418,7 +1541,7 @@ class LateFlattenTest(unittest.TestCase):
         self.assertIn("청산 구간 아님", r["note"])
 
     def test_exit_unknown_pnl_still_flattens_after_close(self):
-        d = nxt.evaluate_exit(None, dt(19, 51))
+        d = nxt.evaluate_exit(None, dt(20, 1))
         self.assertEqual(d["action"], "exit")
         self.assertEqual(d["reason"], "session_end")
         self.assertTrue(d["pnl_unknown"])
@@ -1429,18 +1552,35 @@ class LateFlattenTest(unittest.TestCase):
         self.assertEqual(d["action"], "exit")
         self.assertEqual(d["reason"], "session_end")
 
+    def test_flatten_watch_stays_until_2000(self):
+        """2026-12-02 챗GPT 지적: 19:50~20:00에도 청산 감시가 살아 있어야 한다(놓친 것이 아님)."""
+        r = nxt.plan_session_flatten(self.HOLDINGS, dt(19, 51))
+        self.assertFalse(r["overdue"], f"실제 종료(20:00) 전인데 청산 창을 놓친 것으로 처리: {r}")
+        self.assertEqual({a["type"] for a in r["actions"]}, {"sell"},
+                         f"19:51에는 청산 매도 계획이어야 함: {r['actions']}")
+        d = nxt.evaluate_exit(0.3, dt(19, 55))
+        self.assertEqual(d["action"], "exit")
+        self.assertEqual(d["reason"], "session_end")
+        self.assertFalse(d.get("overdue"))
+        # 신규 진입은 19:40부터 계속 막힌다
+        self.assertEqual(nxt.evaluate_entry(make_quote(), dt(19, 41)).reason, nxt.REJECT_SESSION)
+        # 20:00 이후는 '놓침(force_exit)'
+        late = nxt.plan_session_flatten(self.HOLDINGS, dt(20, 0))
+        self.assertTrue(late["overdue"])
+        self.assertEqual({a["type"] for a in late["actions"]}, {"force_exit"})
+
     def test_exit_unknown_pnl_holds_in_entry_window(self):
         d = nxt.evaluate_exit(None, NOW)
         self.assertEqual(d["action"], "hold")
         self.assertEqual(d["reason"], "pnl_unknown")
 
     def test_exit_profit_position_still_flattens_after_close(self):
-        d = nxt.evaluate_exit(0.3, dt(19, 51))
+        d = nxt.evaluate_exit(0.3, dt(20, 1))
         self.assertEqual(d["reason"], "session_end")
         self.assertTrue(d["overdue"])
 
     def test_stop_loss_wins_over_session_end(self):
-        d = nxt.evaluate_exit(-1.5, dt(19, 51))
+        d = nxt.evaluate_exit(-1.5, dt(20, 1))
         self.assertEqual(d["reason"], "stop_loss")
 
 

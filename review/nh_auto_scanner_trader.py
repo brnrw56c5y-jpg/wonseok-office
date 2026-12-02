@@ -106,7 +106,8 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
   44) `RISK_PER_TRADE_PCT` 네임스페이스 분리: `NH_RISK_PER_TRADE_PCT` → `RISK_PER_TRADE_PCT`(공용·하위 호환) → 0.6 순서로 읽어
      같은 `.env`를 쓰는 업비트 봇(0.35%)과 값이 서로 덮지 않게 한다.
   45) VI·거래정지 제외: 현재가 응답(UNT)의 `vi_type_code`(1=VI발동 KRX·2=NXT)·`sltr_yn`(Y=정리매매)만 보고 `[VI발동제외]`로 신규 매수를 건너뛴다.
-     필드가 없거나 조회 실패면 `[VI미확인]` 1시간 1회 경고 후 기존 필터 유지(진입 차단 아님·매도는 정상).
+     필드가 없거나 조회 실패면 `[VI미확인차단]`(종목별 10분 1회 로그)로 **신규 매수를 건너뛴다(fail-closed, 2026-12-02)**.
+     단일가매매·호가 대기 위험을 감수하지 않는다. 보유 종목의 손절·트레일링·매도 감시는 이 가드와 무관하게 계속 돈다.
   46) 트랙 A 반등 확인 우회 버그 수정: 가격이 올랐더라도(cur > prev) pullback_volume=True면 분봉 반등·눌림 거래량 패턴을 반드시 통과한다.
   47) 매도벽 빈 호가 방어: 매도·매수 1~5호가 잔량이 모두 0인 불완전 응답은 '벽 없음'으로 통과시키지 않고 `[매도벽미확인]` 경로로 보낸다.
   48) 잔고 연속조회 완결성: cts(연속조회 키)·has_next가 남아 있는데 페이지가 끊기거나(20페이지·cts 반복·2페이지 이후 실패),
@@ -2731,7 +2732,10 @@ _LAST_QUOTE_DEPTH: dict[str, tuple[float, float, float]] = {}   # code -> (ts, �
 _VWAP_CACHE: dict[str, tuple[float, float | None]] = {}          # code -> (ts, 당일 VWAP)
 _SELL_WALL_WARN_TS = {"ts": 0.0}                                # 호가 잔량 미확인 경고 쓰로틈(1시간 1회)
 _OPENING_QUIET_LOGGED = {"logged": False}                        # [장초반대기] 로그 중복 방지
-_VI_WARN_TS = {"ts": 0.0}                                        # VI 정보 미확인 경고 쓰로틀(1시간 1회)
+_VI_WARN_TS = {"ts": 0.0}                                        # VI 미확인 차단 로그 전역 쓰로틀(상태 보고·호환)
+_VI_WARN_BY_CODE: dict[str, float] = {}                            # 종목별 [VI미확인차단] 로그 쓰로틀
+VI_UNKNOWN_LOG_INTERVAL_SEC = 600                                  # 같은 종목 차단 로그는 10분 1회
+VI_UNKNOWN_LOG_MAX_CODES = 300                                     # 종목별 쓰로틀 기억 상한(메모리 보호)
 
 
 def _record_quote_depth(code: str, o0: dict) -> None:
@@ -2951,7 +2955,9 @@ def check_vi_halt_nh(code: str) -> dict:
     미체결이 쌓여 중복 주문·슬리피지 위험이 커진다 → 신규 매수만 제외한다(매도는 정상).
 
     반환: {"halted": 진입제외, "unknown": 판단불가(필드 없음·조회 실패), "note": 로그용 사유}
-    모의서버·조회 실패·필드 부재는 `unknown=True`로 돌리고, 호출부는 기존 필터로 진행한다(매도벽미확인과 동일 정책).
+    모의서버·조회 실패·필드 부재는 `unknown=True`로 돌리고, 호출부(scan_and_buy)는 **신규 매수를 차단한다(fail-closed)**.
+    2026-12-02 챗GPT 지적: VI 여부를 모르는 종목을 '기존 필터 통과'로 사면, VI 발동 순간 단일가매매에
+    지정가가 호가에 남아 미체결·중복주문이 쌓일 수 있다. 모르면 사지 않는다(매도·손절 감시는 정상).
     """
     if USE_MOCK:
         return {"halted": False, "unknown": True, "note": "모의서버(VI 필드 미확인)"}
@@ -4256,9 +4262,22 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
         if vi["halted"]:
             print(f"[VI발동제외] {c.get('name', code)}({code}) {vi['note']} → 신규 매수 스킵(보유 감시·매도는 정상)")
             continue
-        if vi["unknown"] and (time.time() - float(_VI_WARN_TS.get("ts", 0) or 0)) >= 3600:
-            print(f"[VI미확인] {code} {vi['note']} → 기존 필터로 진행(진입 차단 아님)")
-            _VI_WARN_TS["ts"] = time.time()
+        if vi["unknown"]:
+            # 2026-12-02 챗GPT 지적: VI 상태를 확인하지 못하면 신규 진입을 막는다(fail-closed).
+            #  매도·손절·트레일링은 monitor_positions가 별도로 돌므로 이 차단과 무관하게 계속된다.
+            now_ts = time.time()
+            _VI_WARN_TS["ts"] = now_ts
+            if len(_VI_WARN_BY_CODE) >= VI_UNKNOWN_LOG_MAX_CODES:
+                for k, ts in list(_VI_WARN_BY_CODE.items()):
+                    if now_ts - float(ts or 0) >= VI_UNKNOWN_LOG_INTERVAL_SEC:
+                        _VI_WARN_BY_CODE.pop(k, None)
+                if len(_VI_WARN_BY_CODE) >= VI_UNKNOWN_LOG_MAX_CODES:
+                    _VI_WARN_BY_CODE.clear()
+            if now_ts - float(_VI_WARN_BY_CODE.get(code, 0) or 0) >= VI_UNKNOWN_LOG_INTERVAL_SEC:
+                print(f"[VI미확인차단] {c.get('name', code)}({code}) {vi['note']} → 신규 매수 스킵"
+                      f"(fail-closed·보유 감시·매도는 정상)")
+                _VI_WARN_BY_CODE[code] = now_ts
+            continue
         st = trailing_state.setdefault(code, {"half_sold": False, "trailing_active": False, "peak_pnl": -999.0})
         st["tp1_pct"] = float(tp1_pct)
         # 3순위·2순위: 트랙 기록·진입일(익일 갭 손절 판단)·진입시각(청산요약 보유시간)·종목명(청산요약)

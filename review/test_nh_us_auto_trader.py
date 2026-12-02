@@ -935,15 +935,35 @@ class TestOrderPayloadAndSubmit(unittest.TestCase):
     def test_submit_live_disabled_by_default(self):
         calls = []
         r = us.submit_limit_order("buy", "AAPL", 3, Decimal("20.01"), "NAS",
+                                  book=us.OrderBook(),
                                   api_call=lambda *a: calls.append(a),
                                   dry_run=False, account_no="TEST-ACCOUNT")
         self.assertFalse(r["sent"])
         self.assertEqual(r["error"], "live_orders_disabled")
         self.assertEqual(calls, [])
 
+    def test_submit_live_without_order_book_is_rejected(self):
+        """챗GPT 지적(2026-12-02): 실거래(dry_run=False)에서 book=None이면 주문을 보내지 않는다."""
+        calls = []
+        for extra in ({"account_no": "TEST-ACCOUNT"},
+                      {"account_no": ""},
+                      {"account_no": "TEST-ACCOUNT", "live": False}):
+            kwargs = {k: v for k, v in extra.items() if k != "live"}
+            r = us.submit_limit_order("buy", "AAPL", 3, Decimal("20.01"), "NAS",
+                                      api_call=lambda *a: calls.append(a), dry_run=False,
+                                      live_enabled=extra.get("live", True), **kwargs)
+            self.assertFalse(r["sent"], f"book 없이 실주문을 보냄: {kwargs} → {r}")
+            self.assertEqual(r["error"], "order_book_required", f"거부 사유 오류: {kwargs} → {r}")
+            self.assertEqual(r.get("order_id"), None, f"book 없이 주문 기록을 만듦: {r}")
+        self.assertEqual(calls, [], f"book 없이 주문 API를 호출함: {calls}")
+        # 드라이런은 book 없이도 그대로 동작한다(회귀 방지)
+        r = us.submit_limit_order("buy", "AAPL", 3, Decimal("20.01"), "NAS", dry_run=True)
+        self.assertTrue(r["dry_run"])
+
     def test_submit_requires_account_when_live(self):
         calls = []
         r = us.submit_limit_order("buy", "AAPL", 3, Decimal("20.01"), "NAS",
+                                  book=us.OrderBook(),
                                   api_call=lambda *a: calls.append(a),
                                   dry_run=False, live_enabled=True, account_no="")
         self.assertEqual(r["error"], "no_account_no")
@@ -951,6 +971,7 @@ class TestOrderPayloadAndSubmit(unittest.TestCase):
 
     def test_submit_requires_api_client(self):
         r = us.submit_limit_order("buy", "AAPL", 3, Decimal("20.01"), "NAS",
+                                  book=us.OrderBook(),
                                   dry_run=False, live_enabled=True, account_no="TEST-ACCOUNT")
         self.assertEqual(r["error"], "no_api_client")
 

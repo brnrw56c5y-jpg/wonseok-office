@@ -333,6 +333,7 @@ class NhFinalDirectiveTest(unittest.TestCase):
             "LOCK_FILE": nh.LOCK_FILE,
             "USE_MOCK": nh.USE_MOCK,
             "call": nh.call,
+            "check_vi_halt_nh": nh.check_vi_halt_nh,
         }
         self.tmpdir = tempfile.mkdtemp(prefix="nh_final_")
         nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
@@ -356,6 +357,8 @@ class NhFinalDirectiveTest(unittest.TestCase):
         nh.daily_buys = 0
         nh.ignored_codes = set()
         nh.consecutive_price_failures = 0
+        # VI 상태는 별도 테스트가 다룬다 — 매수 시나리오 테스트는 '정상'으로 고정한다.
+        nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": False, "note": "정상(테스트 stub)"}
 
     def tearDown(self):
         for k, v in self.orig.items():
@@ -2207,6 +2210,7 @@ class NhPriority123Test(unittest.TestCase):
             "fetch_day_change_pct": nh.fetch_day_change_pct,
             "fetch_index_change_pct": nh.fetch_index_change_pct,
             "get_adaptive_scale": nh.get_adaptive_scale,
+            "check_vi_halt_nh": nh.check_vi_halt_nh,
         }
         self.tmpdir = tempfile.mkdtemp(prefix="nh_p123_")
         nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
@@ -2229,6 +2233,7 @@ class NhPriority123Test(unittest.TestCase):
         nh.is_eod_close_window = lambda: False
         nh.is_opening_gap_window = lambda: False
         nh.is_opening_early_window = lambda: False
+        nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": False, "note": "정상(테스트 stub)"}
         self.sold = []
         nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
             self.sold.append((side, code, qty, reason))
@@ -2479,6 +2484,7 @@ class NhFinalProPatchTest(unittest.TestCase):
             "get_intraday_vwap_nh": nh.get_intraday_vwap_nh,
             "get_minute_bars": nh.get_minute_bars,
             "requests": nh.requests,
+            "check_vi_halt_nh": nh.check_vi_halt_nh,
         }
         self.tmpdir = tempfile.mkdtemp(prefix="nh_pro_")
         nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
@@ -2504,6 +2510,7 @@ class NhFinalProPatchTest(unittest.TestCase):
         nh.is_opening_quiet_window = lambda: False
         nh.is_buy_window = lambda: True
         nh.is_market_panic = lambda: (False, "")
+        nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": False, "note": "정상(테스트 stub)"}
         self.sold = []
         nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
             self.sold.append((side, code, qty, reason))
@@ -2908,12 +2915,41 @@ class NhReferencePatchTest(unittest.TestCase):
         self.assertEqual(self.sold, [], f"VI 발동 종목에 주문을 넣음: {self.sold}")
         self.assertIn("[VI발동제외]", log, f"VI 제외 로그가 없음: {log[-300:]}")
 
-        # VI 미확인은 차단이 아니라 경고 후 기존 필터로 진행
+    def test_scan_blocks_entry_when_vi_unknown(self):
+        """챗GPT 지적(2026-12-02): VI 상태 미확인은 '기존 필터 유지'가 아니라 신규 진입 차단(fail-closed)."""
+        nh.get_nh_quote_full = lambda code: (9_850, 10_000, 9_800, 9_840, 1_000_000)
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
+        nh.is_bounce_confirmed = lambda code, cur, pullback_volume=False: True
+        nh.get_intraday_vwap_nh = lambda code: None
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+        for note in ("vi_type_code 필드 없음", "VI 조회 실패(TimeoutError: timeout)"):
+            if hasattr(nh, "_VI_WARN_BY_CODE"):
+                nh._VI_WARN_BY_CODE.clear()
+            nh.check_vi_halt_nh = lambda code, _n=note: {"halted": False, "unknown": True, "note": _n}
+            bought, log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                      [{"code": "005930", "name": "삼성전자"}])
+            self.assertEqual(bought, 0, f"VI 미확인인데 신규 매수함({note}): {log[-400:]}")
+            self.assertEqual(self.sold, [], f"VI 미확인인데 주문을 넣음({note}): {self.sold}")
+            self.assertIn("[VI미확인차단]", log, f"VI 미확인 차단 로그가 없음({note}): {log[-300:]}")
+
+    def test_vi_unknown_block_does_not_stop_sell_monitoring(self):
+        """신규 진입만 막고, 보유 종목 손절·트레일링 매도 감시는 계속 돈다."""
+        if hasattr(nh, "_VI_WARN_BY_CODE"):
+            nh._VI_WARN_BY_CODE.clear()
         nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": True, "note": "vi_type_code 필드 없음"}
-        bought2, log2 = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
-                                    [{"code": "005930", "name": "삼성전자"}])
-        self.assertEqual(bought2, 1, f"VI 미확인을 진입 차단으로 처리함: {log2[-400:]}")
-        self.assertIn("[VI미확인]", log2)
+        nh.get_nh_quote_full = lambda code: (9_850, 10_000, 9_800, 9_840, 1_000_000)
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 1.5)
+        nh.is_bounce_confirmed = lambda code, cur, pullback_volume=False: True
+        nh.get_intraday_vwap_nh = lambda code: None
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+        bought, _log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                   [{"code": "005930", "name": "삼성전자"}])
+        self.assertEqual(bought, 0)
+        # 손절선(-2.5% 이하)을 밑도는 보유 종목은 VI 미확인과 무관하게 매도돼야 한다
+        nh.get_nh_quote = lambda code: (9_700, 9_700)
+        nh.monitor_positions({"005930": {"qty": 2, "avg_price": 10_000.0}})
+        self.assertTrue(any(side == "sell" and code == "005930" for side, code, _q, _r in self.sold),
+                        f"VI 미확인 차단이 손절 매도까지 막음: {self.sold}")
 
     # ---------------- 트랙 A 반등 확인 우회 버그 ----------------
     def test_bounce_confirmed_pullback_requires_volume_pattern_even_when_price_rises(self):
@@ -3541,6 +3577,7 @@ class NhEtfExclusionTest(unittest.TestCase):
             "entry_strategy_check_nh": nh.entry_strategy_check_nh,
             "get_intraday_vwap_nh": nh.get_intraday_vwap_nh,
             "requests": nh.requests,
+            "check_vi_halt_nh": nh.check_vi_halt_nh,
         }
         self.tmpdir = tempfile.mkdtemp(prefix="nh_etf_")
         nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
@@ -3578,6 +3615,7 @@ class NhEtfExclusionTest(unittest.TestCase):
         nh.is_bounce_confirmed = lambda code, cur, pullback_volume=False: True
         nh.get_intraday_vwap_nh = lambda code: None
         nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+        nh.check_vi_halt_nh = lambda code: {"halted": False, "unknown": False, "note": "정상(테스트 stub)"}
 
     def tearDown(self):
         for k, v in self.orig.items():

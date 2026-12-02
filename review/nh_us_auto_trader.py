@@ -2136,6 +2136,8 @@ def submit_limit_order(side, ticker, qty, limit_price, exchange, *, book: OrderB
     - `live_enabled` 기본값은 모듈 LIVE_ORDERS_ENABLED(False) → 실주문 이중 잠금.
     - `api_call`이 없으면 요청하지 않는다(독립 모듈: nhplug를 import하지 않음).
     - 계좌번호가 없으면 실전 요청을 거부한다(fail-closed).
+    - `book`이 없는데 실거래(`dry_run=False`)면 **아무것도 보내지 않고 거부한다**(fail-closed, 2026-12-02).
+      Write-Ahead(SUBMITTING 선기록)와 중복 주문 잠금을 건너뛰게 되기 때문이다.
     - 실제 전송 시에는 `book`에 SUBMITTING을 먼저 기록한 뒤 보낸다(write-ahead).
     """
     payload = build_limit_order_payload(ticker, qty, limit_price, side, exchange,
@@ -2144,6 +2146,11 @@ def submit_limit_order(side, ticker, qty, limit_price, exchange, *, book: OrderB
     t = payload[US_ORDER_FIELDS["ticker"]]
     dry = DRY_RUN if dry_run is None else bool(dry_run)
     live_ok = LIVE_ORDERS_ENABLED if live_enabled is None else bool(live_enabled)
+    if not dry and book is None:
+        # 챗GPT 지적(2026-12-02): 실거래에서 book=None이면 선기록·중복잠금이 통째로 사라진다.
+        #  재전송·타임아웃 불명 주문을 막을 근거가 없으므로 실주문 자체를 거부한다.
+        return {"sent": False, "error": "order_book_required", "payload": payload,
+                "note": "실거래(dry_run=False)는 Write-Ahead·중복주문 잠금용 OrderBook이 필수입니다."}
     if book is not None and not book.can_submit(t):
         active = book.active_for(t)
         return {"sent": False, "error": "duplicate_order", "state": active.state,
