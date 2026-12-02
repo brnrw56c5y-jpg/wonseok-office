@@ -42,7 +42,7 @@
      절반 익절 매도가 지연 체결로 확정되면 half_sold=True로 바꿔 트레일링 추적으로 넘긴다.
  17) 손절 코인 24시간 재진입 금지(STOP_LOSS_COOLDOWN_SEC=86400): 같은 코인 반복 손절 차단.
  18) 일일 실현 손익은 업비트 왕복 수수료(매수 0.05% + 매도 0.05%)를 차감한 순손익으로 집계.
- 19) 시간청산(60분)은 '고점 미달(+1.0% 미만)'과 '동력 소실(고점 +1.0% 이상 → 현재 +0.5% 미만)'을
+ 19) (2026-12-02 폐지 — 아래 80 참조) 시간청산(60분)은 '고점 미달(+1.0% 미만)'과 '동력 소실(고점 +1.0% 이상 → 현재 +0.5% 미만)'을
      구분해 사유를 로그·주문 사유에 남긴다.
  20) 트레일링 바닥(trail_floor)을 상태 파일(trailing_state[ticker])에 영구 저장 → 재시작 후에도
      청산 기준이 후퇴하지 않는다.
@@ -56,7 +56,7 @@
  24) 먼지 잔고 제외: 평가금액 DUST_MIN_KRW(5,500원) 미만 잔고는 동시 보유 한도(3개)와 보호목록(ignored_tickers)
      계산에서 제외한다. 사용자가 앱에서 봇 보유 코인을 직접 전량 매도해 거래소 잔고가 0이면(미체결 없음)
      재매도 없이 내부 포지션(bot_managed_qty·trailing_state)을 정리하고 [수동청산동기화] 로그를 남긴다.
- 25) 시간청산 기본 조건 명확화: 60분 경과 & 고점 < +1.0% & 현재 < +0.5% 일 때만 청산한다.
+ 25) (2026-12-02 폐지 — 아래 80 참조) 시간청산 기본 조건 명확화: 60분 경과 & 고점 < +1.0% & 현재 < +0.5% 일 때만 청산한다.
      고점 +1.0% 이상 달성 후 동력이 죽은 경우는 '동력소실 관찰' 로그만 남기고 유지한다
      (기존 +1.0% 예외 원칙 보존, TIME_EXIT_MOMENTUM_LOSS_EXIT=False).
  26) 트레일링 청산 기준을 '실제 원화 가격'(trailing_stop_price)으로 저장: 업비트 원화 호가 단위로 내림(floor)
@@ -108,7 +108,7 @@
  48) 3번째 진입 50% 할인은 보유+미체결 매수(count_open_positions) 기준으로 판정하고, 동시위험 초과는
      이 후보만 건너뛰게 continue 처리한다(다른 후보 기회 보존).
 - 수익성+안정성 최종 통합 패치(2026-12-01 사용자 확정: 45분 회전·20위 정예화·VWAP·매도벽/호가깊이·야간반비중):
- 49) 2단계 시간 감쇠 기회비용 회전(Freqtrade minimal_roi 방식): 30분(1,800초) 경과·1차 익절 전·현재 >= +1.5%면
+ 49) (2026-12-02 폐지 — 아래 80 참조) 2단계 시간 감쇠 기회비용 회전(Freqtrade minimal_roi 방식): 30분(1,800초) 경과·1차 익절 전·현재 >= +1.5%면
      `🔄 [기회비용회전-30m]`, 45분(2,700초) 경과·1차 익절 전·현재 >= +0.5%면 `🔄 [기회비용회전-45m]`으로 전량 익절 회전해
      다음 주도 코인 슬롯을 비운다(60분 시간청산은 손실/미약 방어 담당).
  50) 거래대금 상위 20위 정예화: TOP_N_VOLUME 25 → 20(호가가 두껍고 수급이 몰리는 대장 코인만 감시).
@@ -156,7 +156,7 @@
  67) `summarize_exit_log()`: `logs/upbit_exit_log.jsonl`을 종료 사유별(하드손절·트레일링·60분 시간청산·목표익절·1차익절·
      기회비용회전)로 건수·승률·총순손익·평균순손익을 집계한다(테스트 가짜 티커 제외). 일일정산 4장에도 같은 요약을 남긴다.
 - 60분 시간청산 2갈래 개선(2026-12-02 원석님 확정 — 실거래 14건 근거):
- 68) 60분 시간청산이 유일한 손실원(14건·승률 21.4%·-3,049원)이어서 두 갈래로 나눈다.
+ 68) (2026-12-02 폐지 — 아래 80 참조) 60분 시간청산이 유일한 손실원(14건·승률 21.4%·-3,049원)이어서 두 갈래로 나눈다.
      ① 무탄력/약세 정리: 45분 경과 & 고점 < +1.0% & 현재 <= -0.3% & 5분·15분 EMA 아래이면서
         15분 거래대금이 직전 15분의 70% 미만(추세·거래량 모두 죽음)이면 60분을 기다리지 않고 정리한다
         (`시간청산-무탄력정리`). 질질 끌려 내려오는 소폭 손실 누적을 끊는 쪽이다.
@@ -194,6 +194,17 @@
      `pnl_unresolved_block_buys`를 세워 신규 매수를 보류한다(일일 손실 한도 우회 방지). 플래그는 상태 파일에
      보존되고, 당일 손익이 반영되거나 날짜가 바뀌면 해제된다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
+- 청산 규칙 교체(2026-12-02 원석님 확정 — 백테스트 E2 채택, `tmp/backtest_20261202/strategy_search/REPORT2.md`):
+ 80) 청산을 **-1R 손절 / +2R 목표 / 최대 4시간 시간청산** 하나로 바꾸고, 30·45분 기회비용회전·60분 시간청산(무탄력정리·추세유예)·
+     1차(절반) 익절·트레일링 스탑을 청산 경로에서 삭제했다. 같은 42일 50건 백테스트에서 45분 회전 청산은 -38,378원,
+     이 구조는 +169,061원(승률 54.0%·PF 3.56·MDD 1.96%)이었다 — 손실의 주범은 진입이 아니라 '이익을 +0.5%에서 자르고
+     손실을 -2.5%까지 열어 두는 역손익비 청산'이었다.
+     - 손절폭 `r_pct` = 1.0×ATR(14, 1시간봉), 상하한 0.5~10.0%(백테스트 50건의 0.26~14.94% 중 49건 그대로 보존).
+     - 손절폭은 진입 시 `trailing_state[ticker]["r_pct"]`에 고정 저장되고, ATR과 무관하게 재시작 후에도 바뀌지 않는다.
+     - 기존 포지션·ATR 누락 시 자동 계산 마이그레이션(`ensure_exit_plan`): r_pct 없으면 1시간봉 ATR로 계산해 저장하고,
+       이미 4시간을 넘겨 보유 중이던 이관 포지션은 이관 시점부터 4시간을 새로 준다(배포 직후 시장가 투매 방지).
+       ATR을 끝내 못 구하면 기존 손절률 2.5%로 폴백한다.
+     - 진입 로직(`is_uptrend_pullback_ready` 등)은 이번 작업에서 건드리지 않았다.
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
 
@@ -273,31 +284,25 @@ MAX_SPREAD_PCT = 0.20       # 호가 스프레드 상한 (%) 초과 시 제외
 MAX_RECENT_15M_SURGE_PCT = 3.0  # 최근 15분 +3% 초과 급등 시 추격 매수 금지
 BTC_PANIC_1H_PCT = -1.5     # BTC 1시간봉 급락 시 알트코인 신규 진입 제한 (%)
 BTC_PANIC_15M_PCT = -0.7    # BTC 15분봉 급락 시 알트코인 신규 진입 제한 (%)
-TIME_EXIT_SEC = 3600        # 진입 후 60분 경과 시 부진 포지션 시간청산
-TIME_EXIT_MIN_PEAK_PCT = 1.0# 시간청산 예외 고점 기준 (+1.0% 이상 찍었으면 유지)
-TIME_EXIT_PNL_PCT = 0.5     # 시간청산 기본 조건의 '현재 수익률' 기준 (+0.5% 미만 & 고점 +1.0% 미만 → 청산)
-TIME_EXIT_MOMENTUM_LOSS_EXIT = False  # 고점 +1.0% 이상 후 동력소실도 청산할지(기본 False: 관찰 로그만, 기존 예외 원칙 보존)
-# 60분 시간청산 2갈래(2026-12-02 원석님 확정, 실거래 14건 근거) — 위 노트 68
-#  ① 무탄력/약세 조기 정리: 45분이 지나도 고점 < +1.0%·현재 <= -0.3%이고 5분/15분 EMA 아래 + 거래대금 감소면
-#     '질질 끌려 내려오기' 전에 정리한다.
-#  ② 추세 생존 유예: 60분 도달 시 현재 >= -0.3%(본절 부근)이고 5분/15분 EMA 위 또는 거래량 유지면
-#     1회만 유예해 최대 120분까지 슈팅을 기다린다.
-TIME_EXIT_WEAK_START_SEC = 2700          # ① 점검 시작: 45분(기회비용회전 2단계와 같은 시점)
-TIME_EXIT_WEAK_PNL_PCT = -0.3            # ① 현재 수익률 조건(이 이하 = 손실)
-TIME_EXIT_WEAK_VOL_RATIO = 0.7           # ① 거래대금 감소: 최근 확정 15분 < 직전 확정 15분 × 0.7
-TIME_EXIT_GRACE_PNL_PCT = -0.3           # ② 유예 조건: 현재 수익률 >= -0.3%(본절 부근)
-TIME_EXIT_GRACE_MAX_SEC = 7200           # ② 유예 상한: 진입 후 최대 120분
-TIME_EXIT_TREND_VOL_RATIO = 0.7          # ② 거래량 유지 기준(직전 확정 15분 대비 70% 이상)
-TIME_EXIT_TREND_EMA_LEN = 20             # 5분/15분 단기 추세 EMA 기간
-TIME_EXIT_TREND_TTL_SEC = 60             # 추세 스냅샷 캐시 TTL(30초 감시에서 1분 1회만 조회)
-TIME_EXIT_TREND_FN = None                # 테스트 주입용 추세 조회 함수(ticker, cur_price) -> dict|None
-# 기회비용 회전(2026-12-01 프로 기법, 사용자 확정 #24511): Freqtrade minimal_roi식 '2단계 시간 감쇠' 청산.
-#  30분 넘게 1차 익절에 못 닿았는데 +1.5% 이상이면 30분 단계에서, 45분 넘었는데 +0.5% 이상이면 45분 단계에서
-#  전량 익절 회전해 슬롯을 비운다. 60분 시간청산(고점 < +1.0% & 현재 < +0.5% = 손실/미약 방어)과 역할이 다르다.
-ROTATION_STAGE1_SEC = 1800           # 1단계: 30분 경과
-ROTATION_STAGE1_MIN_PNL_PCT = 1.5    # 1단계 최소 수익률(이상이면 회전)
-TIME_ROTATION_SEC = 2700             # 2단계: 45분 경과
-ROTATION_MIN_PNL_PCT = 0.5           # 2단계 최소 수익률(이상이면 회전)
+# =========================================================================
+# 청산 규칙 (2026-12-02 원석님 확정 — 백테스트 E2 채택, tmp/backtest_20261202/strategy_search/REPORT2.md)
+#   손절  : 진입 시 고정한 1.0 × ATR(14, 1시간봉) 손절폭 = -1R
+#   목표  : +2R (진입가 + 2 × 손절폭)
+#   시간  : 최대 4시간(240분) 보유 후 청산
+#   폐지  : 30/45분 기회비용회전 · 60분 시간청산(무탄력정리/추세유예) · 1차(절반) 익절 · 트레일링 스탑
+#           → 같은 진입에 45분 회전을 붙이면 -38,378원, 이 구조를 붙이면 +169,061원(42일 백테스트)
+# =========================================================================
+ATR_1H_PERIOD = 14          # 손절폭 계산용 1시간봉 ATR 기간(E2와 동일)
+ATR_STOP_MULT = 1.0         # 손절폭 = ATR × 1.0 (E2)
+TARGET_R_MULT = 2.0         # 목표 = 손절폭 × 2.0 (E2)
+# ATR 손절폭(%) 상하한: ATR이 0에 가깝거나(호가·수수료에 묻힘) 폭발적으로 커지는 코인을 방어한다.
+#  백테스트 50건의 손절폭은 0.26~14.94%(평균 3.35·중앙 2.21)였고 0.5~10.0% 밖은 1건뿐이라,
+#  이 범위는 E2 결과를 사실상 그대로 보존하면서 단일 손실이 계좌를 흔드는 극단만 자른다.
+R_PCT_MIN = 0.5             # 손절폭 하한(%)
+R_PCT_MAX = 10.0            # 손절폭 상한(%)
+R_PCT_FALLBACK = abs(float(STOP_LOSS_PCT))   # ATR을 못 구하면 기존 손절률(2.5%)로 폴백(1R 기준으로만 사용)
+MAX_HOLD_SEC = 4 * 3600     # 최대 보유 4시간 → 시간청산(E2)
+TIME_EXIT_SEC = MAX_HOLD_SEC   # 하위 호환 별칭(예전 '시간청산 기준' 자리) = 4시간
 # 호가 방어(2026-12-01)
 SELL_WALL_RATIO = 4.5                # 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × 4.5 → 거대 매도벽 회피(신규 진입 스킵)
 #  2026-12-02 원석님 요청: 3.0 → 4.5 완화. 4.5배 미만의 보통 매도 물량은 통과하고, 5배 이상 극단적 매도벽만 회피한다.
@@ -371,13 +376,15 @@ FAKE_EXIT_TICKERS = frozenset({
     "KRW-TF", "KRW-TS", "KRW-TXT", "KRW-U1", "KRW-U2", "KRW-U3", "KRW-X1", "KRW-X2", "KRW-XX",
 })
 # 청산 사유 대분류(위에서부터 먼저 맞는 라벨을 쓴다 — '1차익절'이 '손절'보다 먼저, '트레일링'이 일반 익절보다 먼저).
+# 2026-12-02 청산 규칙 교체 후 새 청산은 '하드손절(-1R)'·'목표익절(+2R)'·'시간청산(4h)' 세 가지뿐이다.
+# 나머지 라벨은 규칙 교체 전에 기록된 과거 로그 행을 사유별로 묶기 위해 남겨 둔다.
 EXIT_REASON_GROUPS = (
-    ("트레일링", ("트레일링",)),
-    ("무탄력 조기정리", ("무탄력정리",)),
-    ("시간청산 유예만료", ("유예만료",)),
-    ("60분 시간청산", ("시간청산",)),
-    ("기회비용회전", ("기회비용회전",)),
-    ("1차익절(절반)", ("1차익절",)),
+    ("트레일링(구)", ("트레일링",)),
+    ("무탄력 조기정리(구)", ("무탄력정리",)),
+    ("시간청산 유예만료(구)", ("유예만료",)),
+    ("시간청산", ("시간청산",)),
+    ("기회비용회전(구)", ("기회비용회전",)),
+    ("1차익절(구)", ("1차익절",)),
     ("목표익절", ("목표익절",)),
     ("하드손절", ("손절",)),
 )
@@ -2455,7 +2462,8 @@ def send_daily_summary(positions: dict):
     lines.append("")
     lines.append("## 3. 오늘 집계")
     lines.append(f"- 매수 {daily_buys}회 / 손절 {daily_stop_losses}회 / 실현 순손익 {daily_realized_pnl_krw:+,.0f}원")
-    lines.append(f"- 1차 익절은 ATR 기반 동적 기준 · 1차 익절 후 본절 잠금 +{BEP_LOCK_PCT}%")
+    lines.append(f"- 청산 규칙: 손절 -1R(1시간봉 ATR×{ATR_STOP_MULT:.1f}) / 목표 +{TARGET_R_MULT:.0f}R / "
+                 f"최대 {MAX_HOLD_SEC // 3600}시간 시간청산 (2026-12-02 교체 — 30/45분 회전·60분 시간청산·1차익절·트레일링 폐지)")
     lines.append("")
     lines.append("## 4. 청산 사유별 성과(오늘)")
     try:
@@ -4104,162 +4112,137 @@ def _resolve_trailing_stop_price(st: dict, avg_price: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# 60분 시간청산 2갈래 판정용 단기 추세 스냅샷 (2026-12-02)
+# 청산 계획: 1시간봉 ATR(14) → -1R 손절 / +2R 목표 / 최대 4시간 (2026-12-02 교체)
 # ---------------------------------------------------------------------------
-_TIME_EXIT_TREND_CACHE = {}
+# 기존 60분 시간청산 2갈래(무탄력정리·추세유예)·기회비용회전·1차 익절·트레일링 청산은 폐지했다.
+# 폐지 근거: 같은 진입신호에 45분 회전 청산을 붙이면 -38,378원, ATR/2R/4시간 구조는 +169,061원
+# (42일·50건·승률 54.0%·PF 3.56·MDD 1.96% — tmp/backtest_20261202/strategy_search/REPORT2.md).
 
 
-def reset_time_exit_trend_cache() -> None:
-    """추세 스냅샷 캐시 초기화(테스트·수동 점검용)."""
-    _TIME_EXIT_TREND_CACHE.clear()
+def compute_atr_1h_pct(ticker: str, ref_price=None, df=None) -> float | None:
+    """1시간봉 ATR(14)을 가격 대비 %로 돌려준다(확정봉만 사용). 못 구하면 None.
 
-
-def _confirmed_values(df, column: str) -> list:
-    """pyupbit OHLCV DataFrame(최신순)에서 형성 중인 마지막 봉을 뺀 확정봉 값을 오래된 순으로."""
-    try:
-        if df is None or len(df) < 2 or column not in df.columns:
-            return []
-        return [float(v) for v in list(df.iloc[:-1][column])]
-    except Exception:
-        return []
-
-
-def fetch_time_exit_trend(ticker: str, cur_price: float = None, now_ts: float = None) -> dict:
-    """시간청산 2갈래(무탄력 정리·추세 생존 유예) 판정용 5분/15분 추세·거래량 스냅샷.
-
-    - ema_alive: 현재가가 5분봉 EMA20 또는 15분봉 EMA20 위 (단기 추세 살아 있음)
-    - volume_ok: 최근 확정 15분 거래대금 >= 직전 확정 15분 거래대금 × TIME_EXIT_TREND_VOL_RATIO
-    - volume_known: 15분 거래대금 비교값(vol_ratio)을 실제로 구했는지 — 못 구하면 ① 정리 근거로 쓰지 않는다
-    - dead: EMA 아래이면서 **거래대금 감소까지 확인된** 경우만 True (volume_known False면 절대 True 아님)
-    - alive: ema_alive 또는 volume_ok (원석님 지시 "5분/15분 EMA 위 또는 거래량 유지")
-    확정봉만 쓰고, TTL(TIME_EXIT_TREND_TTL_SEC) 캐시로 30초 감시에서 API 호출을 1분 1회로 줄인다.
-    실계좌 클라이언트가 없거나(테스트·DRY_RUN) 조회·계산에 실패하면 None → 호출부는 기존 60분 규칙만 쓴다.
+    백테스트 E2와 같은 정의: ATR(14, 1h) / 진입가 × 100.
+    - 진행 중인 마지막 1시간봉은 빼고 '확정봉'만 쓴다(기존 진입 지표 확정봉 규칙과 같은 이유).
+    - ref_price(진입가·평단)가 정상이 아니면 마지막 확정봉 종가를 기준으로 쓴다.
+    - 봉 부족·파싱 실패·ATR 0 은 None → 호출부는 기존 손절률 폴백(R_PCT_FALLBACK)을 쓴다.
     """
-    if not _is_real_upbit_client():
-        return None
-    now_ts = time.time() if now_ts is None else float(now_ts)
-    cached = _TIME_EXIT_TREND_CACHE.get(ticker)
-    if cached and now_ts - float(cached.get("ts", 0.0)) < TIME_EXIT_TREND_TTL_SEC:
-        snap = cached.get("snap")
-        if not snap:
-            return None
-        snap = dict(snap)
-        if cur_price is not None and is_finite_price(cur_price):
-            px = float(cur_price)
-            snap["price"] = px
-            snap["ema_alive"] = bool((snap.get("ema5") and px >= snap["ema5"]) or
-                                     (snap.get("ema15") and px >= snap["ema15"]))
-            snap["alive"] = bool(snap["ema_alive"] or snap.get("volume_ok"))
-            snap["dead"] = bool((not snap["ema_alive"]) and bool(snap.get("volume_known"))
-                                and (not snap.get("volume_ok")))
-        return snap
     try:
-        # 공개 봉 조회는 quote_ohlcv가 PUBLIC_QUOTE_THROTTLE(0.12초)로 간격을 지킨다.
-        # 여기서 계정 API용 API_THROTTLE.wait()까지 타면 같은 요청에 이중 대기가 걸려
-        # 30초 감시 주기의 시간청산 판정이 불필요하게 늦어진다(부이 #426).
-        df5 = quote_ohlcv(ticker, "minute5", TIME_EXIT_TREND_EMA_LEN + 10)
-        df15 = quote_ohlcv(ticker, "minute15", TIME_EXIT_TREND_EMA_LEN + 5)
+        bars_df = df if df is not None else quote_ohlcv(ticker, "minute60", ATR_1H_PERIOD + 6)
     except Exception as e:
-        print(f"[추세스냅샷] {ticker} 5분/15분봉 조회 실패({type(e).__name__}: {e}) → 시간청산은 기존 60분 규칙만 적용")
-        _TIME_EXIT_TREND_CACHE[ticker] = {"ts": now_ts, "snap": None}
+        warn_throttled(f"atr1h:{ticker}", f"[ATR1H경고] {ticker} 1시간봉 조회 실패({type(e).__name__}: {e}) "
+                                          f"→ 이번에는 기존 손절률 폴백")
         return None
-    closes5 = _confirmed_values(df5, "close")
-    closes15 = _confirmed_values(df15, "close")
-    values15 = _confirmed_values(df15, "value")
-    ema5_series = ema_series(closes5, TIME_EXIT_TREND_EMA_LEN)
-    ema15_series = ema_series(closes15, TIME_EXIT_TREND_EMA_LEN)
-    if not ema5_series or not ema15_series:
-        _TIME_EXIT_TREND_CACHE[ticker] = {"ts": now_ts, "snap": None}
+    try:
+        highs = [float(v) for v in list(bars_df["high"])]
+        lows = [float(v) for v in list(bars_df["low"])]
+        closes = [float(v) for v in list(bars_df["close"])]
+    except Exception as e:
+        warn_throttled(f"atr1h-parse:{ticker}", f"[ATR1H경고] {ticker} 1시간봉 해석 실패({type(e).__name__}: {e}) "
+                                                  f"→ 이번에는 기존 손절률 폴백")
         return None
-    ema5 = float(ema5_series[-1])
-    ema15 = float(ema15_series[-1])
-    price = float(cur_price) if is_finite_price(cur_price) else float(closes5[-1])
-    vol_ratio = None
-    if len(values15) >= 2 and values15[-2] > 0:
-        vol_ratio = values15[-1] / values15[-2]
-    volume_known = vol_ratio is not None
-    volume_ok = bool(volume_known and vol_ratio >= TIME_EXIT_TREND_VOL_RATIO)
-    ema_alive = bool(price >= ema5 or price >= ema15)
-    snap = {
-        "ema5": ema5, "ema15": ema15, "price": price, "vol_ratio": vol_ratio,
-        "volume_known": volume_known, "ema_alive": ema_alive, "volume_ok": volume_ok,
-        "alive": bool(ema_alive or volume_ok),
-        "dead": bool((not ema_alive) and volume_known and (not volume_ok)),
-    }
-    _TIME_EXIT_TREND_CACHE[ticker] = {"ts": now_ts, "snap": dict(snap)}
-    return snap
+    if len(closes) < ATR_1H_PERIOD + 2:
+        return None
+    bars = [{"high": h, "low": l, "close": c}
+            for h, l, c in zip(highs[:-1], lows[:-1], closes[:-1])]
+    atr = compute_atr14(bars, ATR_1H_PERIOD)
+    if atr is None or not is_finite_number(atr) or atr <= 0:
+        return None
+    base = float(ref_price) if is_finite_price(ref_price) else float(closes[-2])
+    if not is_finite_price(base):
+        return None
+    pct = (atr / base) * 100.0
+    if not is_finite_number(pct) or pct <= 0:
+        return None
+    return pct
 
 
-def evaluate_time_exit(st: dict, pnl: float, elapsed_sec: float, trend: dict = None) -> dict:
-    """시간청산 판정을 구조화해 돌려준다(지시서 2-4 · 2026-12-02 두 갈래 개선).
+def clamp_r_pct(atr_pct) -> float:
+    """ATR% → 손절폭 R%로 바꾸고 상하한(R_PCT_MIN~R_PCT_MAX)을 적용한다."""
+    try:
+        raw = float(atr_pct) * ATR_STOP_MULT
+    except Exception:
+        return float(R_PCT_FALLBACK)
+    if not is_finite_number(raw) or raw <= 0:
+        return float(R_PCT_FALLBACK)
+    return round(max(float(R_PCT_MIN), min(float(R_PCT_MAX), raw)), 2)
 
-    기본 조건: 60분 경과 & 고점 < +1.0% & 현재 < +0.5% → 청산(고점미달).
-    ① 무탄력/약세 정리: 45분 경과 & 고점 < +1.0% & 현재 <= -0.3% & 추세·거래량 모두 죽음(trend['dead'])이면
-      60분을 기다리지 않고 청산(kind='weak').
-    ② 추세 생존 유예: 60분 도달 시 현재 >= -0.3%이고 추세 또는 거래량이 살아 있으면(trend['alive'])
-      1회 유예(action='grace', 호출부가 st['grace_used']=True로 기록). 유예는 최대 120분까지 유지하고,
-      유예 만료 시 청산(kind='grace_end'). 유예 중에도 ① 규칙과 하드 손절·45분 회전이 먼저 적용된다.
-    trend가 None(데이터 없음·테스트)이면 ①·②를 건너뛰고 기존 60분 규칙만 쓴다(fail-safe).
-    고점 +1.0% 이상을 찍었지만 동력이 죽은 경우는 기본적으로 '관찰 로그'만 남기고 유지한다
-    (기존 +1.0% 예외 원칙 보존). TIME_EXIT_MOMENTUM_LOSS_EXIT=True 로 바꾸면 그 경우도 청산한다.
-    반환: {"action": "hold"|"exit"|"grace", "reason": 사유, "log": 로그문장,
-           "kind": "peak_short"|"momentum"|"weak"|"grace"|"grace_end"}
+
+def build_exit_plan(ticker: str, ref_price=None, df=None) -> dict | None:
+    """진입 시점의 청산 계획(-1R/+2R)을 1시간봉 ATR로 만든다. ATR을 못 구하면 None."""
+    atr_pct = compute_atr_1h_pct(ticker, ref_price, df=df)
+    if atr_pct is None:
+        return None
+    r_pct = clamp_r_pct(atr_pct)
+    return {"r_pct": r_pct, "atr_1h_pct": round(float(atr_pct), 2), "target_r": float(TARGET_R_MULT),
+            "clamped": abs(r_pct - round(float(atr_pct) * ATR_STOP_MULT, 2)) > 1e-9}
+
+
+def ensure_exit_plan(ticker: str, avg_price, st: dict = None, allow_fetch: bool = True) -> dict:
+    """포지션의 청산 계획(r_pct·목표·보유 기준 시각)을 확정한다 — 신규 진입·기존 포지션 마이그레이션 공용.
+
+    - st["r_pct"]가 유효하면 그대로 쓴다(진입 시 1h ATR로 고정한 값 — 재시작해도 후퇴·변경 없음).
+    - 없으면(규칙 교체 전 기존 포지션, 상태 파일에 r_pct 없음) 1시간봉 ATR(14)을 조회해 계산·저장하고
+      `[청산이관]` 로그를 1회 남긴다.
+    - ATR을 끝내 못 구하면 기존 손절률(2.5%)로 폴백한다(1R 기준으로만 사용, 저장하지 않아 다음 순회에 재시도).
+    - 보유 기준 시각(hold_base_ts): 규칙 교체로 이관된 포지션이 이미 4시간을 넘겼으면 이관 시점부터
+      4시간을 다시 준다 — 배포 직후 기존 보유를 곧바로 시장가 청산하지 않기 위한 1회성 장치다.
+    반환: {"r_pct", "target_pct", "source", "atr_pct", "hold_base_ts"}
     """
-    peak = float(st.get("peak_pnl", 0.0) or 0.0)
-    if not math.isfinite(peak):
-        peak = 0.0
-    if not math.isfinite(pnl):
-        return {"action": "hold", "reason": "", "log": "", "kind": ""}
-    # ① 무탄력/약세 조기 정리 — 45분이 지나도 고점 미미 + 손실 + 추세·거래량 모두 죽음
-    #    거래대금 비교값을 못 읽었으면(vol_ratio None) '거래량 감소'를 확인한 것이 아니므로 발동하지 않는다(부이 #418).
-    if (trend is not None and elapsed_sec >= TIME_EXIT_WEAK_START_SEC
-            and peak < TIME_EXIT_MIN_PEAK_PCT and float(pnl) <= TIME_EXIT_WEAK_PNL_PCT
-            and trend.get("vol_ratio") is not None and bool(trend.get("dead"))):
-        ratio = trend.get("vol_ratio")
-        ratio_txt = f"{ratio:.2f}배" if isinstance(ratio, (int, float)) else "확인불가"
-        return {
-            "action": "exit", "kind": "weak",
-            "reason": "시간청산-무탄력정리",
-            "log": (f"🩹 시간청산-무탄력정리 ({TIME_EXIT_WEAK_START_SEC // 60}분 경과, 고점 {peak:+.2f}% < "
-                    f"+{TIME_EXIT_MIN_PEAK_PCT:.1f}%, 현재 {pnl:+.2f}% <= {TIME_EXIT_WEAK_PNL_PCT:.1f}%, "
-                    f"5분/15분 EMA 아래·15분 거래대금 {ratio_txt}) -> 조기 정리"),
-        }
-    if elapsed_sec < TIME_EXIT_SEC:
-        return {"action": "hold", "reason": "", "log": "", "kind": ""}
-    if pnl >= TIME_EXIT_PNL_PCT:
-        return {"action": "hold", "reason": "", "log": "", "kind": ""}
-    if peak < TIME_EXIT_MIN_PEAK_PCT:
-        if st.get("grace_used"):
-            if elapsed_sec >= TIME_EXIT_GRACE_MAX_SEC:
-                return {
-                    "action": "exit", "kind": "grace_end",
-                    "reason": "시간청산-유예만료",
-                    "log": (f"⏱️ 시간청산-유예만료 ({TIME_EXIT_GRACE_MAX_SEC // 60}분 상한 도달, "
-                            f"고점 {peak:+.2f}%, 현재 {pnl:+.2f}%) -> 정리"),
-                }
-            return {"action": "hold", "kind": "grace", "reason": "", "log": ""}
-        if (trend is not None and float(pnl) >= TIME_EXIT_GRACE_PNL_PCT and bool(trend.get("alive"))):
-            ratio = trend.get("vol_ratio")
-            ratio_txt = f"{ratio:.2f}배" if isinstance(ratio, (int, float)) else "확인불가"
-            return {
-                "action": "grace", "kind": "grace",
-                "reason": "시간청산-유예",
-                "log": (f"⏳ 시간청산-유예 (60분 경과·고점 {peak:+.2f}%·현재 {pnl:+.2f}% 본절 부근, "
-                        f"5분/15분 추세 생존·15분 거래대금 {ratio_txt}) -> 최대 "
-                        f"{TIME_EXIT_GRACE_MAX_SEC // 60}분까지 1회 유예"),
-            }
-        return {
-            "action": "exit", "kind": "peak_short",
-            "reason": "시간청산-고점미달",
-            "log": (f"⏱️ 시간청산-고점미달 (60분 경과, 고점 {peak:+.2f}% < "
-                    f"+{TIME_EXIT_MIN_PEAK_PCT:.1f}%, 현재 {pnl:+.2f}%) -> 자금 회전 매도"),
-        }
-    log = (f"⏱️ 시간청산-동력소실 관찰 (60분 경과, 고점 {peak:+.2f}% → 현재 {pnl:+.2f}%, "
-           f"고점 +{TIME_EXIT_MIN_PEAK_PCT:.1f}% 이상 예외로 유지")
-    if TIME_EXIT_MOMENTUM_LOSS_EXIT:
-        return {"action": "exit", "kind": "momentum",
-                "reason": f"시간청산-동력소실 고점{peak:+.2f}%→{pnl:+.2f}%", "log": log}
-    return {"action": "hold", "kind": "momentum", "reason": "", "log": log}
+    st = st if isinstance(st, dict) else {}
+    r_pct = None
+    try:
+        cur_r = float(st.get("r_pct"))
+        if is_finite_number(cur_r) and float(R_PCT_MIN) <= cur_r <= float(R_PCT_MAX):
+            r_pct = cur_r
+    except Exception:
+        r_pct = None
+    # r_pct가 없던 포지션 = 규칙 교체 전 포지션(이관 대상). ATR 계산 성공·폴백과 무관하게
+    # '이관'으로 보고, 이미 4시간을 넘겼으면 새 4시간을 준다(배포 직후 시장가 투매 방지).
+    migrated = r_pct is None
+    atr_pct = st.get("atr_1h_pct") if is_finite_number(st.get("atr_1h_pct")) else None
+    if r_pct is None:
+        plan = build_exit_plan(ticker, avg_price) if allow_fetch else None
+        if plan is not None:
+            r_pct = float(plan["r_pct"])
+            atr_pct = plan["atr_1h_pct"]
+            st["r_pct"] = r_pct
+            st["atr_1h_pct"] = atr_pct
+            st["exit_source"] = "atr"
+            if not st.get("exit_plan_logged"):
+                print(f"[청산이관] {ticker} 기존 포지션 → 1h ATR {atr_pct:.2f}% · 손절 -{r_pct:.2f}% / "
+                      f"목표 +{r_pct * TARGET_R_MULT:.2f}%(+2R) / 최대 {MAX_HOLD_SEC // 3600}시간 시간청산")
+                st["exit_plan_logged"] = True
+        else:
+            r_pct = float(R_PCT_FALLBACK)
+            st["exit_source"] = "fallback"
+            if not st.get("exit_fallback_logged"):
+                print(f"[청산이관] {ticker} 1h ATR 계산 불가 → 기존 손절률 -{r_pct:.2f}%로 임시 적용"
+                      f"(다음 순회에 ATR 재시도)")
+                st["exit_fallback_logged"] = True
+
+    now_ts = time.time()
+    try:
+        entered = float(st.get("entered_at"))
+    except Exception:
+        entered = 0.0
+    if not is_finite_number(entered) or entered <= 0:
+        entered = now_ts
+        st["entered_at"] = now_ts
+    try:
+        hold_base = float(st.get("hold_base_ts"))
+    except Exception:
+        hold_base = 0.0
+    if not is_finite_number(hold_base) or hold_base <= 0:
+        hold_base = entered
+        if migrated and (now_ts - hold_base) >= MAX_HOLD_SEC:
+            hold_base = now_ts
+            print(f"[청산이관] {ticker} 이미 {(now_ts - entered) / 60.0:.0f}분 보유(4시간 초과) → "
+                  f"이관 시점부터 {MAX_HOLD_SEC // 3600}시간 시간청산을 새로 적용")
+        st["hold_base_ts"] = hold_base
+    return {"r_pct": float(r_pct), "target_pct": round(float(r_pct) * TARGET_R_MULT, 2),
+            "target_r": float(TARGET_R_MULT), "source": st.get("exit_source") or "",
+            "atr_pct": atr_pct, "hold_base_ts": float(hold_base)}
 
 
 def monitor_positions(managed_positions: dict):
@@ -4271,13 +4254,13 @@ def monitor_positions(managed_positions: dict):
             cur_raw = quote_current_price(ticker)
         except Exception as e:
             note_quote_failure(ticker, f"시세 예외 {type(e).__name__}")
-            print(f"[시세경고] {ticker} 시세 조회 예외({type(e).__name__}: {e}) → 손절·트레일링 판단 건너뜀"
+            print(f"[시세경고] {ticker} 시세 조회 예외({type(e).__name__}: {e}) → 손절·청산 판단 건너뜀"
                   f"(보유 유지·실패 {consecutive_price_failures}/{MAX_QUOTE_FAILURES})")
             continue
         if not is_finite_price(cur_raw):
             # NaN·inf·0은 비교가 전부 False라 손절이 사라진다 → 판단 건너뛰고 실패 카운터만 올린다
             note_quote_failure(ticker, f"현재가 {cur_raw!r}")
-            print(f"[시세경고] {ticker} 현재가 비정상({cur_raw!r}) → 손절·트레일링 판단 건너뜀"
+            print(f"[시세경고] {ticker} 현재가 비정상({cur_raw!r}) → 손절·청산 판단 건너뜀"
                   f"(보유 유지·실패 {consecutive_price_failures}/{MAX_QUOTE_FAILURES})")
             continue
         note_quote_success()
@@ -4287,7 +4270,7 @@ def monitor_positions(managed_positions: dict):
             continue
         avg = float(pos["avg_price"] or 0)
         if not is_finite_price(avg):
-            print(f"[시세경고] {ticker} 평단가 비정상({pos['avg_price']!r}) → 손절·트레일링 판단 건너뜀(수동 확인 필요)")
+            print(f"[시세경고] {ticker} 평단가 비정상({pos['avg_price']!r}) → 손절·청산 판단 건너뜀(수동 확인 필요)")
             note_quote_failure(ticker, "평단가 비정상")
             continue
         pnl = ((cur - avg) / avg) * 100 if avg > 0 else 0.0
@@ -4302,102 +4285,50 @@ def monitor_positions(managed_positions: dict):
         if pnl > st["peak_pnl"]:
             st["peak_pnl"] = pnl
 
+        plan = ensure_exit_plan(ticker, avg, st)
+        r_pct = float(plan["r_pct"])
+        target_pct = float(plan["target_pct"])
+        elapsed = max(0.0, time.time() - float(plan["hold_base_ts"]))
+
         print(f"[{now_str}] [보유] {ticker} | 평단 {avg:,.1f} | 현재 {cur:,.1f} "
-              f"({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%)")
+              f"({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%) | 손절 -{r_pct:.2f}%(1R) / "
+              f"목표 +{target_pct:.2f}%(2R) | {elapsed / 60.0:.0f}분/{MAX_HOLD_SEC // 60}분")
 
         def _sell(sell_qty: float, why: str, half_tp: bool = False) -> dict:
             return execute_sell(ticker, sell_qty, reason=why, avg_price=avg,
                                 ref_price=float(cur), before_qty=pos["qty"], is_half_tp=half_tp)
 
-        if pnl <= STOP_LOSS_PCT:
-            print(f"🛑 {ticker} 손절({STOP_LOSS_PCT}%) 이탈 -> 전량 매도")
-            res = _sell(qty, f"손절 {pnl:+.2f}%")
+        # ① 손절(-1R): 진입 시 고정한 1시간봉 ATR 손절폭 이탈 → 전량 매도
+        if pnl <= -r_pct:
+            print(f"🛑 {ticker} 손절(-1R -{r_pct:.2f}%) 이탈({pnl:+.2f}%) -> 전량 매도")
+            res = _sell(qty, f"손절 -1R {pnl:+.2f}%")
             # 손절 집계는 execute_sell/confirm_pending_order가 '첫 확인 체결'에서 1회만 한다
             if res["filled_qty"] <= 0 and res.get("accepted"):
                 print(f"[손절지연] {ticker} 손절 주문 미체결 → 잔량 추적하며 첫 체결 시 1회 집계")
             continue
 
-        if pnl >= FINAL_TAKE_PROFIT_PCT:
-            print(f"🚀 {ticker} 최종 목표({FINAL_TAKE_PROFIT_PCT}%) 도달 -> 전량 매도")
-            res = _sell(qty, f"목표익절 {pnl:+.2f}%")
-            # 체결이 확인된 경우에만 30분 재진입 잠금(2026-12-02 제미나이 진단): 주문이 거절·미체결인데
-            # 잠그면 팔지도 못한 코인을 30분간 다시 공략하지 못한다.
+        # ② 목표(+2R): 진입가 + 2×손절폭 → 전량 매도
+        if pnl >= target_pct:
+            print(f"🎯 {ticker} 목표 +2R(+{target_pct:.2f}%) 도달({pnl:+.2f}%) -> 전량 매도")
+            res = _sell(qty, f"목표익절 +2R {pnl:+.2f}%")
+            # 체결이 확인된 경우에만 30분 재진입 잠금: 주문이 거절·미체결인데 잠그면
+            # 팔지도 못한 코인을 30분간 다시 공략하지 못한다.
             if res.get("filled_qty", 0) > 0:
                 note_profit_exit(ticker)
             elif res.get("accepted"):
                 print(f"[목표익절지연] {ticker} 목표익절 주문 미체결 → 잔량 추적(체결 전에는 재진입 잠금 없음)")
             continue
 
-        if not st["half_sold"] and pnl >= _tp1_pct_of(st):
-            tp1_pct = _tp1_pct_of(st)
-            sell_qty = qty * 0.5
-            total_value = qty * cur
-            remain_value = (qty - sell_qty) * cur
-            # 지시서 4-1: 절반 익절 후 잔여가 6,000원 미만인 극소액(총 12,000원 미만)은 분할익절 스킵
-            if (total_value >= MIN_HALF_TP_TOTAL_KRW and remain_value >= MIN_HALF_TP_REMAINDER_KRW
-                    and (sell_qty * cur) >= MIN_UPBIT_ORDER_KRW):
-                print(f"🎯 {ticker} 1차 익절({tp1_pct:.2f}%, ATR 기반) -> 절반 매도")
-                res = _sell(sell_qty, f"1차익절 {pnl:+.2f}%", half_tp=True)
-                if res["filled_qty"] > 0:
-                    st["half_sold"] = True
-                    lock_breakeven_floor(st)
-                    note_profit_exit(ticker)   # 1차 익절도 '익절 마감' → 30분 뒤 재진입 허용
-            else:
-                print(f"🎯 {ticker} 1차 익절 기준 {tp1_pct:.2f}% 도달 (총 {total_value:,.0f}원·잔여 {remain_value:,.0f}원 → "
-                      f"최소 주문금액(총 {MIN_HALF_TP_TOTAL_KRW:,}원/잔여 {MIN_HALF_TP_REMAINDER_KRW:,}원) 보호로 "
-                      f"절반매도 생략, 트레일링 추적 시작)")
-                st["half_sold"] = True
-                lock_breakeven_floor(st)
+        # ③ 시간청산: 최대 4시간 보유 후 청산(E2)
+        if elapsed >= MAX_HOLD_SEC:
+            print(f"⏱️ {ticker} 시간청산(4시간 경과 {elapsed / 60.0:.0f}분, {pnl:+.2f}%) -> 전량 매도")
+            _sell(qty, f"시간청산-4h {pnl:+.2f}%")
             continue
 
-        elapsed = time.time() - float(st["entered_at"])
-        # 2단계 시간 감쇠 회전(프로 기법): 30분 +1.5% / 45분 +0.5% 이상이면 전량 익절 회전
-        rot = evaluate_time_rotation(st, pnl, elapsed)
-        if rot["action"] == "exit":
-            print(f"{ticker} {rot['log']}")
-            res = _sell(qty, rot["reason"])
-            if res.get("filled_qty", 0) > 0:
-                # 회전 청산도 '익절 마감' → 30분 재진입 잠금을 최종익절·트레일링과 동일하게 적용
-                note_profit_exit(ticker)
-            elif res.get("accepted"):
-                print(f"[회전지연] {ticker} 회전 청산 주문 미체결 → 잔량 추적하며 체결 후 30분 잠금 적용"
-                      f"(confirm_pending_order·잔고 대사에서 note_rotation_exit_fill_once로 연결)")
-            continue
-        # 45분 이후에는 5분/15분 추세·15분 거래대금을 함께 본다(읽기 전용, 실패하면 기존 60분 규칙만)
-        trend = None
-        if (not DRY_RUN) and elapsed >= TIME_EXIT_WEAK_START_SEC:
-            fetcher = TIME_EXIT_TREND_FN or fetch_time_exit_trend
-            try:
-                trend = fetcher(ticker, cur)
-            except Exception as e:
-                print(f"[추세스냅샷] {ticker} 추세 판정 예외({type(e).__name__}: {e}) → 기존 60분 규칙만 적용")
-                trend = None
-        te = evaluate_time_exit(st, pnl, elapsed, trend=trend)
-        if not st["half_sold"] and te["action"] == "grace":
-            st["grace_used"] = True   # 유예는 1회만(상태 파일에 저장돼 재시작 후에도 유지)
-            if not st.get("grace_logged"):
-                print(f"{ticker} {te['log']}")
-                st["grace_logged"] = True
-            continue
-        if not st["half_sold"] and te["log"] and not st.get("time_exit_logged"):
-            print(f"{ticker} {te['log']}")
-            st["time_exit_logged"] = True
-        if not st["half_sold"] and te["action"] == "exit":
-            _sell(qty, f"{te['reason']} {pnl:+.2f}%")
-            continue
-
-        trail_floor = _resolve_trail_floor(st)
-        stop_price = _resolve_trailing_stop_price(st, pos["avg_price"])
-        hit = (cur <= stop_price) if stop_price > 0 else (pnl <= trail_floor)
-        if st["half_sold"] and hit:
-            print(f"📉 {ticker} 트레일링 스탑 발동 (고점 {st['peak_pnl']:+.2f}% → {pnl:+.2f}%, "
-                  f"기준 {stop_price:,.2f}원 · {trail_floor:+.2f}% · 현재 {cur:,.2f}원) -> 잔여 전량 매도")
-            res = _sell(qty, f"트레일링 {pnl:+.2f}%")
-            # 최종 목표익절과 동일 기준: 실제 체결이 확인됐을 때만 30분 재진입 잠금을 건다.
-            if res.get("filled_qty", 0) > 0:
-                note_profit_exit(ticker)
-            elif res.get("accepted"):
-                print(f"[트레일링지연] {ticker} 트레일링 매도 주문 미체결 → 잔량 추적(체결 전에는 재진입 잠금 없음)")
+        if not st.get("exit_wait_logged"):
+            print(f"[청산대기] {ticker} -{r_pct:.2f}% 손절 / +{target_pct:.2f}% 목표 / "
+                  f"{MAX_HOLD_SEC // 60}분 시간청산 (보유 {elapsed / 60.0:.0f}분)")
+            st["exit_wait_logged"] = True
 
 
 def is_us_open_volatility_window(now_kst: datetime | None = None) -> bool:
@@ -4799,38 +4730,6 @@ def profit_reentry_blocked(ticker: str, now_ts: float = None) -> bool:
         return False
 
 
-def evaluate_time_rotation(st: dict, pnl: float, elapsed_sec: float,
-                           skip: bool = False) -> dict:
-    """2단계 시간 감쇠 기회비용 회전 판정(Freqtrade minimal_roi 방식, 2026-12-01 사용자 확정).
-
-    - 1단계: 30분(ROTATION_STAGE1_SEC=1,800초) 경과 + 1차 익절 전 + 현재 >= +1.5% → `🔄 [기회비용회전-30m]`
-    - 2단계: 45분(TIME_ROTATION_SEC=2,700초) 경과 + 1차 익절 전 + 현재 >= +0.5% → `🔄 [기회비용회전-45m]`
-    오래 보유할수록 요구 수익률을 낮추는 방식으로, 정체된 자금을 다음 주도주 슬롯으로 돌린다.
-    NH의 15:14~15:18 스윙 유지 대상은 skip=True로 제외한다.
-    반환: {"action": "hold"|"exit", "log": 로그문장, "reason": 사유, "stage": 0|30|45}
-    """
-    hold = {"action": "hold", "log": "", "reason": "", "stage": 0}
-    if skip or bool(st.get("half_sold")) or bool(st.get("trailing_active")):
-        return hold   # 이미 1차 익절·트레일링 추적 중이면 회전 대상 아님
-    if not is_finite_number(pnl) or not is_finite_number(elapsed_sec):
-        return hold
-    if elapsed_sec >= TIME_ROTATION_SEC and float(pnl) >= ROTATION_MIN_PNL_PCT:
-        return {
-            "action": "exit", "stage": 45,
-            "reason": f"기회비용회전-45m {pnl:+.2f}%",
-            "log": (f"🔄 [기회비용회전-45m] {TIME_ROTATION_SEC // 60}분 경과·1차익절 미달·현재 {pnl:+.2f}% "
-                    f"(>= +{ROTATION_MIN_PNL_PCT:.1f}%) → 전량 익절 회전"),
-        }
-    if elapsed_sec >= ROTATION_STAGE1_SEC and float(pnl) >= ROTATION_STAGE1_MIN_PNL_PCT:
-        return {
-            "action": "exit", "stage": 30,
-            "reason": f"기회비용회전-30m {pnl:+.2f}%",
-            "log": (f"🔄 [기회비용회전-30m] {ROTATION_STAGE1_SEC // 60}분 경과·1차익절 미달·현재 {pnl:+.2f}% "
-                    f"(>= +{ROTATION_STAGE1_MIN_PNL_PCT:.1f}%) → 전량 익절 회전"),
-        }
-    return hold
-
-
 def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, tickers=None) -> int:
     """거래대금 상위 코인 RSI 눌림 매수. 매수 직후마다 보유+미체결 예약으로 한도를 다시 센다."""
     global daily_buys
@@ -5018,11 +4917,31 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
         if not ok_entry:
             continue
         st = trailing_state.setdefault(ticker, {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time()})
-        st["tp1_pct"] = float(tp1_pct)
+        st["tp1_pct"] = float(tp1_pct)      # (구) 1차 익절 기준 — 청산 경로에서는 더 이상 쓰지 않음(기록만 유지)
         st["entered_at"] = time.time()
         st["track"] = track                 # A/B 트랙 기록(청산요약·성과 분리용)
         st["entry_krw"] = float(order_budget)   # 동시위험 계산용 실제 진입 금액
-        print(f"[ZLMACD] {ticker} 진입 통과({zl_note}) · 1차 익절 {tp1_pct:.2f}%(ATR) · Track={track}")
+        # 새 포지션은 이전 포지션의 청산 상태를 물려받지 않는다(절반익절·유예·시간청산 로그 플래그 초기화)
+        st["half_sold"] = False
+        st["peak_pnl"] = 0.0
+        st["hold_base_ts"] = st["entered_at"]
+        for stale_key in ("time_exit_logged", "grace_used", "grace_logged", "exit_migrated",
+                          "exit_plan_logged", "exit_fallback_logged", "exit_wait_logged"):
+            st.pop(stale_key, None)
+        # 청산 계획(-1R/+2R): 진입 시점의 1시간봉 ATR(14)로 손절폭을 고정한다.
+        #  못 구하면 여기서는 비워 두고 monitor_positions가 폴백(2.5%)·재시도로 처리한다.
+        exit_plan = build_exit_plan(ticker, est_price)
+        if exit_plan is not None:
+            st["r_pct"] = float(exit_plan["r_pct"])
+            st["atr_1h_pct"] = float(exit_plan["atr_1h_pct"])
+            st["exit_source"] = "atr"
+            st["exit_plan_logged"] = True
+            print(f"[ZLMACD] {ticker} 진입 통과({zl_note}) · 1h ATR {exit_plan['atr_1h_pct']:.2f}% → "
+                  f"손절 -{exit_plan['r_pct']:.2f}% / 목표 +{exit_plan['r_pct'] * TARGET_R_MULT:.2f}%(+2R) / "
+                  f"Track={track}")
+        else:
+            print(f"[ZLMACD] {ticker} 진입 통과({zl_note}) · 1h ATR 계산 불가 → "
+                  f"손절 -{R_PCT_FALLBACK:.2f}% 폴백(다음 순회에 ATR 재시도) · Track={track}")
         res = execute_buy(ticker, order_budget, reason=reason_tag, est_price=est_price,
                           before_qty=float((all_positions.get(ticker) or {}).get("qty", 0) or 0))
         if res["accepted"]:

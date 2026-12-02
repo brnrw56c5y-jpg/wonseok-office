@@ -1060,16 +1060,22 @@ def test_accepted_unfilled_buy_then_fill_counts_once():
 
 
 def test_delayed_half_take_profit_sets_half_sold():
-    """1차(절반) 익절이 미체결로 남았다가 체결되면 half_sold=True로 전환·저장"""
+    """(규칙 교체 전 주문 호환) 남아 있던 1차 익절 주문이 지연 체결되면 half_sold=True로 전환·저장
+
+    2026-12-02 청산 규칙 교체로 봇은 더 이상 절반 익절을 내지 않는다. 다만 배포 전에 나간 1차 익절
+    주문이 미체결로 남아 뒤늦게 체결되는 경우를 위해 그 대사 경로는 그대로 검증한다.
+    """
     reset()
     fake = FakeUpbit(cash=0.0, balances={"H": [100.0, 1000.0]}, price=1040.0)
     fake.sell_behavior = "none"
     up.upbit = fake
-    quotes({"KRW-H": 1040.0})
     up.bot_managed_qty["KRW-H"] = 100.0
-    up.monitor_positions({"KRW-H": {"qty": 100.0, "avg_price": 1000.0}})
+    up.trailing_state["KRW-H"] = {"half_sold": False, "peak_pnl": 4.0, "entered_at": time.time()}
+    res = up.execute_sell("KRW-H", 50.0, reason="1차익절 +4.00%", avg_price=1000.0,
+                          ref_price=1040.0, before_qty=100.0, is_half_tp=True)
+    assert res.get("accepted"), res
     info = up.pending_orders.get("KRW-H")
-    assert info is not None, "1차 익절 주문이 기록되지 않음"
+    assert info is not None, "교체 전 1차 익절 주문이 기록되지 않음"
     assert info["is_half_tp"] is True, f"1차 익절 플래그 미기록: {info}"
     assert up.trailing_state["KRW-H"]["half_sold"] is False, "미체결인데 half_sold가 켜짐"
 
@@ -1077,25 +1083,33 @@ def test_delayed_half_take_profit_sets_half_sold():
     up.reconcile_pending_orders({"KRW-H": {"qty": 100.0, "avg_price": 1000.0}})
     assert up.trailing_state["KRW-H"]["half_sold"] is True, \
         f"지연 체결 1차 익절인데 half_sold 미갱신: {up.trailing_state.get('KRW-H')}"
-    assert "KRW-H" not in up.pending_orders, "자금 체결 후 pending이 남음"
+    assert "KRW-H" not in up.pending_orders, "체결 후 pending이 남음"
     assert read_state()["trailing_state"]["KRW-H"]["half_sold"] is True, "half_sold가 파일에 저장되지 않음"
 
 
-def test_immediate_half_take_profit_sets_half_sold_and_trailing():
-    """즉시 체결 경로도 half_sold=True → 이후 하락 시 트레일링 매도로 넘어간다"""
+def test_no_half_take_profit_holds_until_2r_target_upbit():
+    """청산 교체: 1차(절반) 익절 없음 — +2R 목표에서만 전량 매도
+
+    ATR을 못 구하는 테스트 환경(FakeDF 균일가)은 손절률 2.5% 폴백 → 목표 +5.0%(2R).
+    +4%에서는 아무 매도도 없고, +5%에서 100주 전량이 매도된다(절반이 아니라).
+    """
     reset()
     fake = FakeUpbit(cash=0.0, balances={"T": [100.0, 1000.0]}, price=1040.0)
     up.upbit = fake
     quotes({"KRW-T": 1040.0})
     up.bot_managed_qty["KRW-T"] = 100.0
     up.monitor_positions({"KRW-T": {"qty": 100.0, "avg_price": 1000.0}})
-    assert up.trailing_state["KRW-T"]["half_sold"] is True, "즉시 체결 1차 익절인데 half_sold 미갱신"
-    up.last_order_ts.clear()
-    quotes({"KRW-T": 1020.0})       # 고점 1040 대비 -1.9% → 트레일링(-1.5%) 발동
-    fake.price = 1020.0
-    up.monitor_positions({"KRW-T": {"qty": 50.0, "avg_price": 1000.0}})
-    assert any("트레일링" in str(t) or "SELL" in str(t) for t in up.daily_trades), \
-        f"트레일링 매도로 넘어가지 않음: {up.daily_trades}"
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"+4%에서 매도가 나감(목표 +5%): {fake.account_calls}"
+    assert up.trailing_state["KRW-T"]["half_sold"] is False, "절반 익절 플래그가 켜짐(폐지된 규칙)"
+
+    quotes({"KRW-T": 1050.0})
+    fake.price = 1050.0
+    up.monitor_positions({"KRW-T": {"qty": 100.0, "avg_price": 1000.0}})
+    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert len(sells) == 1 and abs(float(sells[0][2]) - 100.0) < 1e-9, \
+        f"+2R 목표에서 전량 매도가 아님: {sells}"
+    assert any("목표익절 +2R" in str(t) for t in up.daily_trades), up.daily_trades
 
 # =====================================================================
 # ⑩ 2026-12-01 지시서: 손절 24시간 쿨다운 / 수수료 차감 / 시간청산 구분 / 트레일링 바닥 영구 저장
@@ -1152,54 +1166,198 @@ def test_trail_floor_saved_and_never_retreats():
     st2 = {"half_sold": True, "peak_pnl": 6.5, "trail_floor": float(on_disk), "entered_at": time.time()}
     assert abs(up._resolve_trail_floor(st2) - 5.5) < 1e-9, "복원 후 바닥이 후퇴함"
 
-    # 재시작 복원 상태에서도 바닥(5.5%) 이탈 시 트레일링 매도가 난다
+    # 재시작 복원 상태에서도 바닥(5.5%)·고점·본절잠금 값은 그대로 계산·보존된다(헬퍼 계약 유지).
     reset()
-    fake = FakeUpbit(cash=0.0, balances={"G": [10.0, 1000.0]}, price=1050.0)
+    st3 = {"half_sold": True, "peak_pnl": 8.0, "trail_floor": 5.5, "entered_at": time.time()}
+    assert abs(up._resolve_trail_floor(st3) - 5.5) < 1e-9, "복원된 trail_floor 계산이 달라짐"
+    # 청산 규칙 교체(2026-12-02): 트레일링은 청산 경로에서 폐지됐다. 바닥(5.5%) 아래인 +4%에서도
+    # 매도하지 않고 -1R/+2R/4시간 규칙만 적용된다(상태·헬퍼는 과거 포지션 호환용으로 남김).
+    fake = FakeUpbit(cash=0.0, balances={"G": [10.0, 1000.0]}, price=1040.0)
     up.upbit = fake
-    quotes({"KRW-G": 1050.0})
+    quotes({"KRW-G": 1040.0})
     up.bot_managed_qty["KRW-G"] = 10.0
     up.trailing_state["KRW-G"] = {"half_sold": True, "peak_pnl": 8.0, "trail_floor": 5.5,
-                                  "entered_at": time.time()}
+                                  "entered_at": time.time(), "hold_base_ts": time.time()}
     up.monitor_positions({"KRW-G": {"qty": 10.0, "avg_price": 1000.0}})
-    assert any("트레일링" in t for t in up.daily_trades), f"바닥 이탈인데 매도 없음: {up.daily_trades}"
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"트레일링은 폐지됐는데 바닥 이탈로 매도함: {fake.account_calls}"
 
 
-def test_time_exit_distinguishes_peak_failure_and_momentum_loss():
-    """지시서 2-4: 기본 시간청산은 '고점 < +1.0% & 현재 < +0.5%' 일 때만.
-    고점 +1.0% 이상 찍은 뒤 동력소실은 관찰 로그만 남기고 유지한다(기존 예외 원칙 보존).
-    """
-    # (a) 고점 +2.0% → 현재 +0.2%: 관찰 로그만, 매도 없음(유지)
+def test_atr_exit_plan_helpers_upbit():
+    """청산 계획 헬퍼: 1시간봉 ATR(14) → R%, 0.5~10% 클램프, ATR 실패는 None·폴백"""
     reset()
-    up.upbit = FakeUpbit(cash=0.0, price=1002.0)
-    quotes({"KRW-X1": 1002.0})
-    up.bot_managed_qty["KRW-X1"] = 10.0
-    up.trailing_state["KRW-X1"] = {"half_sold": False, "peak_pnl": 2.0,
-                                   "entered_at": time.time() - up.TIME_EXIT_SEC - 10}
-    out = capture_stdout(lambda: up.monitor_positions({"KRW-X1": {"qty": 10.0, "avg_price": 1000.0}}))
-    assert "동력소실" in out, f"동력소실 관찰 로그가 없음: {out}"
-    assert not any("SELL" in str(t) for t in up.daily_trades), \
-        f"고점 +1.0% 이상 예외인데 시간청산 매도가 나감: {up.daily_trades}"
-    assert up.bot_managed_qty.get("KRW-X1") == 10.0, "예외 포지션이 정리됨"
+    assert (up.ATR_1H_PERIOD, up.ATR_STOP_MULT, up.TARGET_R_MULT) == (14, 1.0, 2.0)
+    assert (up.R_PCT_MIN, up.R_PCT_MAX, up.MAX_HOLD_SEC) == (0.5, 10.0, 14_400)
+    # 고저폭 200원(가격 10,000) 1시간봉 20개 → TR=200 → ATR=200 → 2.00%
+    bars = BarsDF([10_000.0] * 20, width=100.0)
+    atr_pct = up.compute_atr_1h_pct("KRW-A", 10_000.0, df=bars)
+    assert atr_pct is not None and abs(atr_pct - 2.0) < 0.05, atr_pct
+    plan = up.build_exit_plan("KRW-A", 10_000.0, df=bars)
+    assert abs(plan["r_pct"] - 2.0) < 0.05 and abs(plan["atr_1h_pct"] - 2.0) < 0.05, plan
+    assert plan["clamped"] is False and plan["target_r"] == 2.0, plan
+    # 진입가를 기준으로 %를 계산한다(같은 ATR도 가격이 높으면 손절폭 %는 작아진다)
+    high_px = up.compute_atr_1h_pct("KRW-A", 20_000.0, df=bars)
+    assert high_px is not None and abs(high_px - 1.0) < 0.05, high_px
+    # 상하한·비정상
+    assert up.clamp_r_pct(0.05) == 0.5, up.clamp_r_pct(0.05)
+    assert up.clamp_r_pct(30.0) == 10.0, up.clamp_r_pct(30.0)
+    assert up.clamp_r_pct(float("nan")) == 2.5, up.clamp_r_pct(float("nan"))
+    assert up.clamp_r_pct(None) == 2.5, up.clamp_r_pct(None)
+    # 봉 부족·변동 0 → None(호출부는 2.5% 폴백)
+    assert up.compute_atr_1h_pct("KRW-A", 10_000.0, df=BarsDF([10_000.0] * 5, width=100.0)) is None
+    assert up.build_exit_plan("KRW-A", 10_000.0, df=BarsDF([10_000.0] * 20, width=0.0)) is None
+    # 1시간봉 조회 예외도 None(예외를 밖으로 던지지 않는다)
+    orig = _pyupbit.get_ohlcv
+    _pyupbit.get_ohlcv = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("network"))
+    try:
+        assert up.compute_atr_1h_pct("KRW-A", 10_000.0) is None
+    finally:
+        _pyupbit.get_ohlcv = orig
 
-    # (b) 고점 +0.3% → 현재 +0.2%: 기본 조건(고점 < +1.0% & 현재 < +0.5%)이라 청산
+
+def test_monitor_atr_stop_and_2r_target_upbit():
+    """monitor: 저장된 r_pct로 -1R 손절 / +2R 목표 전량 매도(그 사이는 유지)"""
+    # ① r_pct 4.0% → 손절 -4.0%
     reset()
-    up.upbit = FakeUpbit(cash=0.0, price=1002.0)
-    quotes({"KRW-X2": 1002.0})
-    up.bot_managed_qty["KRW-X2"] = 10.0
-    up.trailing_state["KRW-X2"] = {"half_sold": False, "peak_pnl": 0.3,
-                                   "entered_at": time.time() - up.TIME_EXIT_SEC - 10}
-    up.monitor_positions({"KRW-X2": {"qty": 10.0, "avg_price": 1000.0}})
-    assert any("고점미달" in t for t in up.daily_trades), f"고점미달 사유가 기록되지 않음: {up.daily_trades}"
+    fake = FakeUpbit(cash=0.0, balances={"S": [100.0, 1000.0]}, price=959.0)
+    up.upbit = fake
+    quotes({"KRW-S": 959.0})
+    up.bot_managed_qty["KRW-S"] = 100.0
+    up.trailing_state["KRW-S"] = {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time(),
+                                  "hold_base_ts": time.time(), "r_pct": 4.0}
+    out = capture_stdout(lambda: up.monitor_positions({"KRW-S": {"qty": 100.0, "avg_price": 1000.0}}))
+    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert sells and abs(float(sells[0][2]) - 100.0) < 1e-9, f"-4.1%(r 4%)인데 전량 손절 없음: {sells}"
+    assert any("손절 -1R" in str(t) for t in up.daily_trades), up.daily_trades
+    assert "손절(-1R -4.00%)" in out, out[-400:]
 
-    # (c) 구조화 함수 자체 검증
-    te = up.evaluate_time_exit({"peak_pnl": 0.4}, 0.1, up.TIME_EXIT_SEC + 1)
-    assert te["action"] == "exit" and te["kind"] == "peak_short", te
-    te2 = up.evaluate_time_exit({"peak_pnl": 3.0}, 0.1, up.TIME_EXIT_SEC + 1)
-    assert te2["action"] == "hold" and te2["kind"] == "momentum", te2
-    te3 = up.evaluate_time_exit({"peak_pnl": 0.1}, 0.1, 10)
-    assert te3["action"] == "hold", te3
-    te4 = up.evaluate_time_exit({"peak_pnl": 0.1}, 1.2, up.TIME_EXIT_SEC + 1)
-    assert te4["action"] == "hold", te4   # 현재 +0.5% 이상이면 시간청산 아님
+    # ② -3.9%는 손절 아님(경계 안쪽)
+    reset()
+    fake2 = FakeUpbit(cash=0.0, balances={"S2": [100.0, 1000.0]}, price=961.0)
+    up.upbit = fake2
+    quotes({"KRW-S2": 961.0})
+    up.bot_managed_qty["KRW-S2"] = 100.0
+    up.trailing_state["KRW-S2"] = {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time(),
+                                   "hold_base_ts": time.time(), "r_pct": 4.0}
+    up.monitor_positions({"KRW-S2": {"qty": 100.0, "avg_price": 1000.0}})
+    assert not [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"-3.9%인데 손절(r 4%): {fake2.account_calls}"
+
+    # ③ r_pct 4.0% → 목표 +8.0%에서 전량 매도
+    reset()
+    fake3 = FakeUpbit(cash=0.0, balances={"T": [100.0, 1000.0]}, price=1079.0)
+    up.upbit = fake3
+    quotes({"KRW-T": 1079.0})
+    up.bot_managed_qty["KRW-T"] = 100.0
+    up.trailing_state["KRW-T"] = {"half_sold": False, "peak_pnl": 7.9, "entered_at": time.time(),
+                                  "hold_base_ts": time.time(), "r_pct": 4.0}
+    up.monitor_positions({"KRW-T": {"qty": 100.0, "avg_price": 1000.0}})
+    assert not [c for c in fake3.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"+7.9%인데 목표(+8%) 전 매도: {fake3.account_calls}"
+    quotes({"KRW-T": 1081.0})
+    fake3.price = 1081.0
+    up.monitor_positions({"KRW-T": {"qty": 100.0, "avg_price": 1000.0}})
+    sells3 = [c for c in fake3.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert sells3 and abs(float(sells3[0][2]) - 100.0) < 1e-9, f"+8.1%에서 2R 목표 전량 매도 없음: {sells3}"
+    assert any("목표익절 +2R" in str(t) for t in up.daily_trades), up.daily_trades
+    # 목표 매도는 체결 시에만 30분 재진입 잠금
+    assert up.profit_reentry_blocked("KRW-T") is True, "목표익절 체결인데 재진입 잠금 없음"
+
+
+def test_monitor_4h_time_exit_upbit():
+    """최대 4시간 보유 → 시간청산(4h). 3시간 50분은 유지하고 60분(구 기준)에도 팔지 않는다"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"H": [100.0, 1000.0]}, price=1003.0)
+    up.upbit = fake
+    quotes({"KRW-H": 1003.0})
+    up.bot_managed_qty["KRW-H"] = 100.0
+    base = time.time() - 61 * 60   # 61분 보유(구 60분 시간청산 구간)
+    up.trailing_state["KRW-H"] = {"half_sold": False, "peak_pnl": 0.2, "entered_at": base,
+                                  "hold_base_ts": base, "r_pct": 2.5}
+    up.monitor_positions({"KRW-H": {"qty": 100.0, "avg_price": 1000.0}})
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"61분에 매도함(구 60분 청산이 남아 있음): {fake.account_calls}"
+
+    # 3시간 50분 → 유지
+    up.trailing_state["KRW-H"] = {"half_sold": False, "peak_pnl": 0.2, "entered_at": base,
+                                  "hold_base_ts": time.time() - 230 * 60, "r_pct": 2.5}
+    up.monitor_positions({"KRW-H": {"qty": 100.0, "avg_price": 1000.0}})
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"3시간 50분에 시간청산함: {fake.account_calls}"
+
+    # 4시간 경과 → 시간청산 전량 매도
+    up.trailing_state["KRW-H"] = {"half_sold": False, "peak_pnl": 0.2, "entered_at": base,
+                                  "hold_base_ts": time.time() - up.MAX_HOLD_SEC - 10, "r_pct": 2.5}
+    out = capture_stdout(lambda: up.monitor_positions({"KRW-H": {"qty": 100.0, "avg_price": 1000.0}}))
+    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert sells and abs(float(sells[0][2]) - 100.0) < 1e-9, f"4시간 경과인데 시간청산 없음: {sells}"
+    assert any("시간청산-4h" in str(t) for t in up.daily_trades), up.daily_trades
+    assert "시간청산(4시간 경과" in out, out[-400:]
+    # 시간청산은 익절 잠금 대상이 아니다(30분 재진입 잠금 없음)
+    assert up.profit_reentry_blocked("KRW-H") is False
+
+
+def test_migration_existing_position_gets_atr_plan_upbit():
+    """기존 포지션(r_pct 없음) → 1h ATR로 손절폭 자동 계산·저장([청산이관] 1회)·재시작 후에도 유지"""
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"M": [10.0, 10_000.0]}, price=10_050.0)
+    up.upbit = fake
+    quotes({"KRW-M": 10_050.0})
+    _pyupbit.get_ohlcv = lambda t, interval="minute60", count=60: BarsDF([10_000.0] * 20, width=100.0)
+    up.bot_managed_qty["KRW-M"] = 10.0
+    up.trailing_state["KRW-M"] = {"half_sold": False, "peak_pnl": 0.5,
+                                  "entered_at": time.time() - 600}
+    out = capture_stdout(lambda: up.monitor_positions({"KRW-M": {"qty": 10.0, "avg_price": 10_000.0}}))
+    st = up.trailing_state["KRW-M"]
+    assert abs(float(st["r_pct"]) - 2.0) < 0.05, f"ATR 2%인데 r_pct {st.get('r_pct')}"
+    assert abs(float(st["atr_1h_pct"]) - 2.0) < 0.05, st
+    assert st["exit_source"] == "atr" and st["exit_plan_logged"] is True, st
+    assert "[청산이관] KRW-M" in out and "손절 -2.00%" in out, out[-500:]
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], "이관만 하고 매도함"
+    # 상태 파일에 고정 저장 → 다음 순회·재시작에서도 ATR을 다시 읽지 않고 같은 값
+    up.save_state(up.today_str_now())
+    saved = read_state()["trailing_state"]["KRW-M"]
+    assert abs(float(saved["r_pct"]) - float(st["r_pct"])) < 1e-9, saved
+    out2 = capture_stdout(lambda: up.monitor_positions({"KRW-M": {"qty": 10.0, "avg_price": 10_000.0}}))
+    assert "[청산이관]" not in out2, f"이관 로그가 반복 출력됨: {out2[-300:]}"
+
+
+def test_migration_old_position_gets_fresh_4h_window_upbit():
+    """이미 4시간 넘게 보유한 기존 포지션은 이관 시점부터 4시간을 새로 받는다(배포 직후 투매 방지)"""
+    # ① ATR 성공 이관
+    reset()
+    fake = FakeUpbit(cash=0.0, balances={"O": [10.0, 10_000.0]}, price=10_050.0)
+    up.upbit = fake
+    quotes({"KRW-O": 10_050.0})
+    _pyupbit.get_ohlcv = lambda t, interval="minute60", count=60: BarsDF([10_000.0] * 20, width=100.0)
+    up.bot_managed_qty["KRW-O"] = 10.0
+    up.trailing_state["KRW-O"] = {"half_sold": False, "peak_pnl": 0.5,
+                                  "entered_at": time.time() - 6 * 3600}
+    out = capture_stdout(lambda: up.monitor_positions({"KRW-O": {"qty": 10.0, "avg_price": 10_000.0}}))
+    st = up.trailing_state["KRW-O"]
+    assert st["hold_base_ts"] > time.time() - 60, f"6시간 보유인데 4시간 기준을 새로 안 줌: {st}"
+    assert "이관 시점부터" in out, out[-500:]
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        "이관 직후 시장가 청산함(4시간 유예 없음)"
+
+    # ② ATR을 못 구해 2.5% 폴백이어도 4시간 유예는 똑같이 준다
+    reset()
+    fake2 = FakeUpbit(cash=0.0, balances={"OF": [10.0, 10_000.0]}, price=9_700.0)
+    up.upbit = fake2
+    quotes({"KRW-OF": 9_700.0})   # -3% (폴백 손절 -2.5%보다 아래)
+    _pyupbit.get_ohlcv = lambda t, interval="minute60", count=60: BarsDF([10_000.0] * 20, width=0.0)
+    up.bot_managed_qty["KRW-OF"] = 10.0
+    up.trailing_state["KRW-OF"] = {"half_sold": False, "peak_pnl": 0.0,
+                                   "entered_at": time.time() - 6 * 3600}
+    out2 = capture_stdout(lambda: up.monitor_positions({"KRW-OF": {"qty": 10.0, "avg_price": 10_000.0}}))
+    st2 = up.trailing_state["KRW-OF"]
+    assert st2["exit_source"] == "fallback" and st2["hold_base_ts"] > time.time() - 60, st2
+    assert "기존 손절률" in out2, out2[-500:]
+    # 폴백 손절선(-2.5%)은 그대로 적용된다 — 손절 규칙이 사라지지는 않는다
+    assert any("손절 -1R" in str(t) for t in up.daily_trades), up.daily_trades
+    # ATR을 못 구한 것은 저장하지 않아 다음 순회에 다시 시도한다
+    assert "r_pct" not in st2, st2
+
 
 
 def test_py_compile():
@@ -1367,25 +1525,24 @@ def test_skip_entry_below_half_exit_minimum():
             setattr(up, n, f)
 
 
-def test_half_take_profit_skips_micro_position():
-    """지시서 4-1: 총 12,000원 미만(잔여 6,000원 미만) 극소액은 절반익절 주문 스킵"""
+def test_no_half_take_profit_micro_position_sells_full_at_2r_upbit():
+    """(교체) 극소액 포지션도 절반익절 하한 없이 +2R에서 전량 매도한다
+
+    절반 익절이 폐지돼 '총 12,000원 미만이면 분할익절 스킵' 규칙도 함께 사라졌다.
+    11,000원(10주×1,100원) 짜리 포지션도 목표(+5%, r 2.5% 폴백)에 닿으면 업비트 최소주문(5,500원)을
+    넘는 전량 매도이므로 정상 청산된다.
+    """
     reset()
-    assert up.MIN_HALF_TP_TOTAL_KRW == 12_000 and up.MIN_HALF_TP_REMAINDER_KRW == 6_000
     up.upbit = FakeUpbit(cash=0.0, balances={"P": [10.0, 1_000.0]}, price=1_100.0)
     quotes({"KRW-P": 1_100.0})
     up.bot_managed_qty["KRW-P"] = 10.0
+    up.trailing_state["KRW-P"] = {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time(),
+                                   "hold_base_ts": time.time(), "r_pct": 2.5}
     up.monitor_positions({"KRW-P": {"qty": 10.0, "avg_price": 1_000.0}})
-    assert up.trailing_state["KRW-P"]["half_sold"] is True, "스킵 후 트레일링 추적으로 넘어가지 않음"
-    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in up.upbit.account_calls), \
-        f"11,000원 극소액인데 절반 익절 주문이 나감: {up.upbit.account_calls}"
-    # 12,000원 이상이면 정상 절반 익절
-    reset()
-    up.upbit = FakeUpbit(cash=0.0, balances={"Q": [12.0, 1_000.0]}, price=1_100.0)
-    quotes({"KRW-Q": 1_100.0})
-    up.bot_managed_qty["KRW-Q"] = 12.0
-    up.monitor_positions({"KRW-Q": {"qty": 12.0, "avg_price": 1_000.0}})
-    assert any(isinstance(c, tuple) and c[0] == "sell" for c in up.upbit.account_calls), \
-        f"13,200원 포지션의 절반 익절이 실행되지 않음: {up.upbit.account_calls}"
+    sells = [c for c in up.upbit.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert sells and abs(float(sells[0][2]) - 10.0) < 1e-9, \
+        f"11,000원 포지션의 +2R 전량 매도가 실행되지 않음: {up.upbit.account_calls}"
+    assert up.trailing_state["KRW-P"].get("half_sold") is False, "절반 익절 플래그가 켜짐(폐지된 규칙)"
 
 
 def test_no_hardcoded_secrets():
@@ -2097,7 +2254,8 @@ def test_atr_tp1_and_zl_macd_helpers():
     assert not ok2, f"과열·모멘텀 꺾임을 통과시킴: {reason2}"
 
 
-def test_scan_entry_filter_passes_and_stores_tp1():
+def test_scan_entry_filter_passes_and_stores_exit_plan():
+    """진입 통과 시 1시간봉 ATR로 손절폭(r_pct)·보유 기준 시각을 함께 고정한다(2R 청산 계획)"""
     reset()
     series = ([100 + i * 1.0 for i in range(50)]
               + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
@@ -2112,6 +2270,12 @@ def test_scan_entry_filter_passes_and_stores_tp1():
     assert bought == 1, f"모멘텀 상향 종목이 진입하지 못함: {fake.account_calls}"
     st = up.trailing_state.get("KRW-MJ") or {}
     assert 2.0 <= float(st.get("tp1_pct", 0)) <= 5.0, f"ATR 1차 익절 기준 저장 실패: {st}"
+    # 15분봉 고저폭 4원(가격 162.5) → 1시간봉 ATR 4원 ≈ 2.46% → 손절폭 2.4~2.5%
+    r_pct = float(st.get("r_pct") or 0)
+    assert 2.0 <= r_pct <= 3.0, f"진입 시 1h ATR 손절폭이 저장되지 않음: {st}"
+    assert abs(float(st.get("atr_1h_pct") or 0) - r_pct) < 0.06, st
+    assert st.get("exit_source") == "atr" and st.get("hold_base_ts") == st.get("entered_at"), st
+    assert st.get("half_sold") is False and float(st.get("peak_pnl", -1)) == 0.0, st
 
 
 def test_scan_entry_filter_blocks_overheated():
@@ -2129,39 +2293,41 @@ def test_scan_entry_filter_blocks_overheated():
     assert not any(isinstance(c, tuple) and c[0] == "buy" for c in fake.account_calls), fake.account_calls
 
 
-def test_monitor_uses_stored_tp1_pct_upbit():
+def test_monitor_uses_stored_r_pct_upbit():
+    """monitor: 상태에 고정된 r_pct를 그대로 쓴다(ATR 재조회 없이 손절 -1R / 목표 +2R)"""
     reset()
     fake = FakeUpbit(cash=0.0, balances={"T": [100.0, 1000.0]}, price=1035.0)
     up.upbit = fake
     quotes({"KRW-T": 1035.0})
     up.bot_managed_qty["KRW-T"] = 100.0
-    up.trailing_state["KRW-T"] = {"half_sold": False, "peak_pnl": 3.0, "entered_at": time.time(), "tp1_pct": 4.5}
+    up.trailing_state["KRW-T"] = {"half_sold": False, "peak_pnl": 3.0, "entered_at": time.time(),
+                                   "hold_base_ts": time.time(), "r_pct": 4.5}
     up.monitor_positions({"KRW-T": {"qty": 100.0, "avg_price": 1000.0}})
-    assert not any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
-        f"tp1(4.5%) 미도달인데 1차 익절: {fake.account_calls}"
-    quotes({"KRW-T": 1047.0})
-    fake.price = 1047.0
-    up.trailing_state["KRW-T"] = {"half_sold": False, "peak_pnl": 3.0, "entered_at": time.time(), "tp1_pct": 4.5}
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"+3.5%(목표 +9%)인데 매도함: {fake.account_calls}"
+    assert float(up.trailing_state["KRW-T"]["r_pct"]) == 4.5, "저장된 r_pct가 바뀜"
+    quotes({"KRW-T": 1091.0})   # +9.1% >= +9.0% (2R)
+    fake.price = 1091.0
     up.monitor_positions({"KRW-T": {"qty": 100.0, "avg_price": 1000.0}})
-    assert any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
-        f"tp1 도달인데 1차 익절 없음: {fake.account_calls}"
-    st = up.trailing_state["KRW-T"]
-    assert st["half_sold"] is True
-    assert float(st.get("trail_floor", -999)) >= up.BEP_LOCK_PCT - 1e-9, f"본절 잠금 미적용: {st}"
+    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
+    assert sells and abs(float(sells[0][2]) - 100.0) < 1e-9, \
+        f"r_pct 4.5%의 2R(+9%)에 전량 매도가 없음: {fake.account_calls}"
 
 
-def test_bep_lock_sells_remaining_above_breakeven_upbit():
+def test_no_trailing_exit_on_legacy_half_sold_position_upbit():
+    """트레일링·본절잠금은 청산 경로에서 폐지 — 예전 half_sold 포지션도 -1R/+2R/4시간만 따른다"""
     reset()
     fake = FakeUpbit(cash=0.0, balances={"B": [50.0, 1000.0]}, price=1002.0)
     up.upbit = fake
     quotes({"KRW-B": 1002.0})
     up.bot_managed_qty["KRW-B"] = 50.0
-    up.trailing_state["KRW-B"] = {"half_sold": True, "peak_pnl": 4.0, "entered_at": time.time(), "trail_floor": 0.3}
+    up.trailing_state["KRW-B"] = {"half_sold": True, "peak_pnl": 4.0, "entered_at": time.time(),
+                                   "hold_base_ts": time.time(), "trail_floor": 0.3, "r_pct": 2.5}
     up.monitor_positions({"KRW-B": {"qty": 50.0, "avg_price": 1000.0}})
-    assert any(isinstance(c, tuple) and c[0] == "sell" for c in fake.account_calls), \
-        f"본절 바닥(+0.3%) 이탈인데 잔여 매도 없음: {fake.account_calls}"
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"본절 바닥(+0.3%) 이탈인데 매도(트레일링 폐지): {fake.account_calls}"
     st = up.trailing_state.get("KRW-B") or {}
-    assert float(st.get("trail_floor", -999)) >= up.BEP_LOCK_PCT - 1e-9
+    assert float(st.get("trail_floor", -999)) == 0.3, "기존 트레일링 상태를 임의로 지우지 않는다"
 
 
 def test_zero_balance_change_keeps_pending_in_confirm_upbit():
@@ -2373,7 +2539,7 @@ def test_exit_summary_has_track_and_net_pnl():
     assert "[청산요약] KRW-S [Track=B]" in out, out[-800:]
     assert "진입 1,000.0 → 청산 970.0" in out, out[-800:]
     assert "보유 10분" in out, out[-800:]
-    assert "사유=손절 -3.00%" in out, out[-800:]
+    assert "사유=손절 -1R -3.00%" in out, out[-800:]
     # 평가 -300원 - 왕복수수료 9.85원 = -309.85원 → -310원 (-3.10%)
     assert "순손익 -310원 (-3.10%)" in out, out[-800:]
     log_path = pathlib.Path(tmp) / "upbit_exit_log.jsonl"
@@ -2863,79 +3029,32 @@ def _rot_state(elapsed_min, half_sold=False):
             "entered_at": time.time() - elapsed_min * 60.0, "tp1_pct": 3.0}
 
 
-def test_time_rotation_exits_stagnant_position_upbit():
-    """2단계 시간 감쇠 회전: 45분 +0.5%↑ 전량 익절·경계 밖은 유지"""
+def test_rotation_and_60m_time_exit_abolished_upbit():
+    """30/45분 기회비용회전·60분 시간청산 폐지: 46분 +1.2%·61분 +0.2% 모두 매도하지 않는다"""
     reset()
-    fake = FakeUpbit(cash=0.0, balances={"R": [100.0, 1_000.0]}, price=1_012.0)   # +1.2%
+    fake = FakeUpbit(cash=0.0, balances={"R": [100.0, 1_000.0]}, price=1_012.0)
     up.upbit = fake
     quotes({"KRW-R": 1_012.0})
     up.bot_managed_qty["KRW-R"] = 100.0
-    up.trailing_state["KRW-R"] = _rot_state(46)
+    up.trailing_state["KRW-R"] = {"half_sold": False, "peak_pnl": 1.2,
+                                   "entered_at": time.time() - 46 * 60,
+                                   "hold_base_ts": time.time() - 46 * 60, "r_pct": 2.5}
     out = capture_stdout(lambda: up.monitor_positions({"KRW-R": {"qty": 100.0, "avg_price": 1_000.0}}))
-    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
-    assert sells, f"46분·+1.2%인데 회전 청산이 없음: {fake.account_calls}"
-    assert "[기회비용회전-45m]" in out, out[-400:]
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"46분 +1.2%인데 매도(회전 폐지): {fake.account_calls}"
+    assert "기회비용회전" not in out, out[-400:]
 
-    # 29분이면 아직 회전 대상 아님 → 매도 없음
-    reset()
-    fake2 = FakeUpbit(cash=0.0, balances={"R2": [100.0, 1_000.0]}, price=1_012.0)
-    up.upbit = fake2
-    quotes({"KRW-R2": 1_012.0})
-    up.bot_managed_qty["KRW-R2"] = 100.0
-    up.trailing_state["KRW-R2"] = _rot_state(29)
-    up.monitor_positions({"KRW-R2": {"qty": 100.0, "avg_price": 1_000.0}})
-    assert not [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
-        f"29분인데 회전 청산함: {fake2.account_calls}"
-
-    # 50분·+0.3%면 2단계 기준(0.5%) 미달 → 유지(60분 시간청산 전)
-    reset()
-    fake3 = FakeUpbit(cash=0.0, balances={"R3": [100.0, 1_000.0]}, price=1_003.0)
-    up.upbit = fake3
-    quotes({"KRW-R3": 1_003.0})
-    up.bot_managed_qty["KRW-R3"] = 100.0
-    up.trailing_state["KRW-R3"] = _rot_state(50)
-    up.monitor_positions({"KRW-R3": {"qty": 100.0, "avg_price": 1_000.0}})
-    assert not [c for c in fake3.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
-        f"+0.3%(45분 기준 미달)를 회전 청산함: {fake3.account_calls}"
-
-
-def test_time_rotation_stage1_30min_takes_1_5pct_upbit():
-    """1단계: 30분 경과 + 현재 >= +1.5%면 [기회비용회전-30m]으로 전량 익절"""
-    reset()
-    st = {"half_sold": False, "peak_pnl": 1.6}
-    assert up.ROTATION_STAGE1_SEC == 1800 and up.ROTATION_STAGE1_MIN_PNL_PCT == 1.5
-    assert up.evaluate_time_rotation(st, 1.5, 1800)["stage"] == 30, "30분 +1.5% 경계가 회전되지 않음"
-    assert up.evaluate_time_rotation(st, 1.49, 1800)["action"] == "hold", "+1.49%를 30분 회전함"
-    assert up.evaluate_time_rotation(st, 2.0, 1799)["action"] == "hold", "30분 미만인데 회전함"
-    assert up.evaluate_time_rotation({"half_sold": True}, 2.0, 1801)["action"] == "hold", \
-        "1차 익절 후 잔여를 30분 회전함"
-    # 45분 경과 후에는 2단계(0.5%) 태그가 붙는다
-    assert up.evaluate_time_rotation(st, 1.6, 45 * 60)["stage"] == 45
-
-    fake = FakeUpbit(cash=0.0, balances={"S1": [100.0, 1_000.0]}, price=1_016.0)   # +1.6%
-    up.upbit = fake
-    quotes({"KRW-S1": 1_016.0})
-    up.bot_managed_qty["KRW-S1"] = 100.0
-    up.trailing_state["KRW-S1"] = _rot_state(31)
-    out = capture_stdout(lambda: up.monitor_positions({"KRW-S1": {"qty": 100.0, "avg_price": 1_000.0}}))
-    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
-    assert sells and abs(float(sells[0][2]) - 100.0) < 1e-9, f"30분 회전이 전량 매도가 아님: {fake.account_calls}"
-    assert "[기회비용회전-30m]" in out, out[-400:]
-
-
-def test_time_rotation_and_time_exit_coexist_upbit():
-    """60분 손실/미약 구간은 기존 시간청산이, 45분 +0.5~+2.0%는 회전이 담당"""
-    reset()
-    st = {"half_sold": False, "peak_pnl": 0.2}
-    rot_low = up.evaluate_time_rotation(st, 0.2, 46 * 60)
-    assert rot_low["action"] == "hold", f"+0.2%는 60분 시간청산 담당인데 회전이 잡음: {rot_low}"
-    te = up.evaluate_time_exit(st, 0.2, 61 * 60)
-    assert te["action"] == "exit" and te["kind"] == "peak_short", f"60분 시간청산이 사라짐: {te}"
-    rot_ok = up.evaluate_time_rotation({"half_sold": False, "peak_pnl": 1.2}, 1.2, 46 * 60)
-    assert rot_ok["action"] == "exit", rot_ok
-    # 이미 1차 익절/트레일링 추적 중이면 회전 대상 아님
-    half = up.evaluate_time_rotation({"half_sold": True, "peak_pnl": 4.0}, 1.5, 90 * 60)
-    assert half["action"] == "hold", f"1차 익절 후 잔여를 회전으로 판 뒤줌: {half}"
+    # 61분·+0.2% (구 60분 시간청산 구간) → 유지
+    quotes({"KRW-R": 1_002.0})
+    up.trailing_state["KRW-R"] = {"half_sold": False, "peak_pnl": 0.2,
+                                   "entered_at": time.time() - 61 * 60,
+                                   "hold_base_ts": time.time() - 61 * 60, "r_pct": 2.5}
+    up.monitor_positions({"KRW-R": {"qty": 100.0, "avg_price": 1_000.0}})
+    assert not [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"], \
+        f"61분 +0.2%인데 매도(60분 청산 폐지): {fake.account_calls}"
+    # 폐지된 판정 함수는 청산 경로에서 사라졌다
+    assert not hasattr(up, "evaluate_time_rotation"), "기회비용회전 판정이 남아 있음"
+    assert not hasattr(up, "evaluate_time_exit"), "60분 시간청산 판정이 남아 있음"
 
 
 def test_top_volume_candidates_limited_to_20_upbit():
@@ -3228,52 +3347,18 @@ def test_risk_per_trade_pct_env_namespace_upbit():
                 _os.environ[k] = v
 
 
-def test_rotation_exit_sets_profit_reentry_cooldown_upbit():
-    """30/45분 기회비용 회전 청산도 익절 마감 → 30분 재진입 잠금 적용"""
-    reset()
-    assert up.profit_reentry_blocked("KRW-RT") is False
-    fake = FakeUpbit(cash=0.0, balances={"RT": [100.0, 1_000.0]}, price=1_012.0)   # +1.2%
-    up.upbit = fake
-    quotes({"KRW-RT": 1_012.0})
-    up.bot_managed_qty["KRW-RT"] = 100.0
-    up.trailing_state["KRW-RT"] = _rot_state(46)
-    out = capture_stdout(lambda: up.monitor_positions({"KRW-RT": {"qty": 100.0, "avg_price": 1_000.0}}))
-    sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
-    assert sells, f"46분 +1.2%인데 회전 청산이 없음: {out[-300:]}"
-    assert up.profit_reentry_blocked("KRW-RT") is True, "회전 청산 후 30분 재진입 잠금이 걸리지 않음"
-    assert up.profit_reentry_blocked("KRW-RT", now_ts=time.time() + 1801) is False, "30분 뒤에도 잠김"
-
-
-def test_rotation_delayed_fill_sets_profit_reentry_cooldown_upbit():
-    """회전 청산이 pending으로 남았다가 (부분) 체결로 확정될 때도 30분 재진입 잠금(셋톡 부이 #361-2)"""
+def test_legacy_rotation_fill_still_sets_profit_lock_upbit():
+    """(호환) 교체 전에 나간 기회비용회전 매도가 지연 체결로 확정되면 30분 재진입 잠금은 그대로 건다"""
     reset()
     assert up.profit_reentry_blocked("KRW-RD") is False
-    fake = FakeUpbit(cash=0.0, balances={"RD": [100.0, 1_000.0]}, price=1_012.0)   # +1.2%
-    fake.sell_behavior = "none"    # 회전 매도가 즉시 체결되지 않는 상황
-    up.upbit = fake
-    quotes({"KRW-RD": 1_012.0})
-    up.bot_managed_qty["KRW-RD"] = 100.0
-    up.trailing_state["KRW-RD"] = _rot_state(46)
-    pos = {"KRW-RD": {"qty": 100.0, "avg_price": 1_000.0}}
-    out = capture_stdout(lambda: up.monitor_positions(pos))
-    info = up.pending_orders.get("KRW-RD")
-    assert info is not None, f"회전 청산 주문이 pending에 남지 않음: {out[-300:]}"
-    assert up.is_rotation_exit_reason(info.get("reason")), f"회전 사유가 아님: {info.get('reason')}"
-    assert up.profit_reentry_blocked("KRW-RD") is False, "아직 미체결인데 잠금이 먼저 걸렸습니다"
-
-    # 부분 체결 → 이후 순회의 주문 대사에서 확정
-    fake.fill_order(info["order_no"], float(info["qty"]) / 2.0)
-    out2 = capture_stdout(lambda: up.reconcile_pending_orders(pos))
-    assert up.profit_reentry_blocked("KRW-RD") is True, \
-        f"지연 체결된 회전 청산에 30분 잠금이 안 걸렸습니다: {out2[-300:]}"
-    assert "회전잠금" in out2, f"잠금 기록 로그가 없음: {out2[-300:]}"
-    ts = up.profit_exit_ts["KRW-RD"]
-    # 같은 주문의 추가 체결로 잠금 시각을 계속 밀지 않는다
+    info = {"side": "sell", "qty": 100.0, "remaining_qty": 50.0, "filled_qty": 50.0,
+            "reason": "기회비용회전-45m +1.20%"}
+    assert up.is_rotation_exit_reason(info["reason"]) is True
+    assert up.note_rotation_exit_fill_once("KRW-RD", info) is True, "교체 전 회전 매도 지연 체결에 잠금이 안 걸림"
+    assert up.profit_reentry_blocked("KRW-RD") is True
     assert up.note_rotation_exit_fill_once("KRW-RD", info) is False, "같은 주문에서 잠금을 반복 기록함"
-    assert up.profit_exit_ts["KRW-RD"] == ts, "부분 체결 반복으로 잠금 시각이 밀렸습니다"
-    # 회전이 아닌 매도(손절 등)에는 잠금을 걸지 않는다
-    assert up.note_rotation_exit_fill_once("KRW-XX", {"side": "sell", "reason": "손절 -3.0%"}) is False
-    assert up.profit_reentry_blocked("KRW-XX") is False, "회전이 아닌 매도에 재진입 잠금이 걸림"
+    # 손절은 회전 잠금 대상이 아니다
+    assert up.note_rotation_exit_fill_once("KRW-XX", {"side": "sell", "reason": "손절 -1R -2.6%"}) is False
 
 
 def test_module_import_survives_non_numeric_common_risk_env_upbit():
@@ -3609,176 +3694,6 @@ def _trend_df(n, close, value=None):
     return _TestDF({"close": [float(close)] * n, "value": vals})
 
 
-def test_time_exit_weak_cleanup_and_grace_two_branches_upbit():
-    """60분 시간청산 2갈래: 45분 무탄력 정리 / 60분 추세 생존 유예(1회·최대 120분) / 데이터 없으면 기존 규칙"""
-    reset()
-    dead = {"ema_alive": False, "volume_ok": False, "alive": False, "dead": True, "vol_ratio": 0.4}
-    alive = {"ema_alive": True, "volume_ok": False, "alive": True, "dead": False, "vol_ratio": 0.4}
-    st = {"half_sold": False, "peak_pnl": 0.3}
-
-    # ① 45분·고점 +0.3%·현재 -0.5% + 추세·거래량 모두 죽음 → 60분 전 조기 정리
-    te = up.evaluate_time_exit(st, -0.5, 46 * 60, trend=dead)
-    assert te["action"] == "exit" and te["kind"] == "weak", te
-    assert "무탄력정리" in te["reason"], te
-    # 같은 손실이라도 추세가 살아 있으면 45분에 자르지 않는다(② 쪽으로 넘긴다)
-    assert up.evaluate_time_exit(st, -0.5, 46 * 60, trend=alive)["action"] == "hold"
-    # 추세 데이터 없음(None) → 기존 60분 규칙만(fail-safe)
-    assert up.evaluate_time_exit(st, -0.5, 46 * 60)["action"] == "hold"
-    # 고점 +1.0% 이상은 ① 대상 아님 / 45분 이전도 대상 아님
-    assert up.evaluate_time_exit({"peak_pnl": 1.2}, -0.5, 46 * 60, trend=dead)["action"] == "hold"
-    assert up.evaluate_time_exit(st, -0.5, 44 * 60, trend=dead)["action"] == "hold"
-    # 경계값: -0.3%는 정리, -0.29%는 유지
-    assert up.evaluate_time_exit(st, -0.3, 46 * 60, trend=dead)["action"] == "exit"
-    assert up.evaluate_time_exit(st, -0.29, 46 * 60, trend=dead)["action"] == "hold"
-    # 15분 거래대금 비교값을 못 읽었으면(vol_ratio None) '거래량 감소'를 확인한 것이 아니므로 ① 발동 금지(부이 #418)
-    dead_unknown_vol = {"ema_alive": False, "volume_ok": False, "alive": False, "dead": True,
-                        "vol_ratio": None, "volume_known": False}
-    assert up.evaluate_time_exit(st, -0.5, 46 * 60, trend=dead_unknown_vol)["action"] == "hold", \
-        "거래대금을 못 읽었는데 무탄력 조기 정리가 발동함(EMA 아래만으로 정리)"
-
-    # ② 60분·고점 +0.4%·현재 -0.1%(본절 부근) + 추세 생존 → 1회 유예
-    st2 = {"half_sold": False, "peak_pnl": 0.4}
-    te2 = up.evaluate_time_exit(st2, -0.1, 61 * 60, trend=alive)
-    assert te2["action"] == "grace" and te2["kind"] == "grace", te2
-    assert "유예" in te2["log"], te2
-    # 유예 기록 후 120분 전에는 유지
-    st2["grace_used"] = True
-    assert up.evaluate_time_exit(st2, -0.1, 119 * 60, trend=alive)["action"] == "hold"
-    # 유예 중 -0.3% 이하로 무너지고 추세도 죽으면 ①이 먼저 정리(손실 확대 차단)
-    assert up.evaluate_time_exit(st2, -0.6, 70 * 60, trend=dead)["kind"] == "weak"
-    # 120분 상한 → 유예만료 청산
-    te3 = up.evaluate_time_exit(st2, -0.1, 120 * 60, trend=alive)
-    assert te3["action"] == "exit" and te3["kind"] == "grace_end", te3
-    assert "유예만료" in te3["reason"], te3
-    # 유예 조건 미달(-0.4%)이면 기존 고점미달 청산 / 데이터 없으면 60분 청산 유지
-    te4 = up.evaluate_time_exit({"half_sold": False, "peak_pnl": 0.4}, -0.4, 61 * 60, trend=alive)
-    assert te4["action"] == "exit" and te4["kind"] == "peak_short", te4
-    te5 = up.evaluate_time_exit({"half_sold": False, "peak_pnl": 0.4}, -0.1, 61 * 60)
-    assert te5["action"] == "exit" and te5["kind"] == "peak_short", te5
-    # 유예 중 +0.5% 이상은 시간청산 대상 아님(기회비용회전이 담당)
-    assert up.evaluate_time_exit(st2, 0.6, 70 * 60, trend=alive)["action"] == "hold"
-
-
-def test_time_exit_trend_snapshot_confirmed_bars_and_cache_upbit():
-    """추세 스냅샷: 확정봉 EMA·15분 거래대금 판정, TTL 캐시, 조회 실패·비실계좌는 None(fail-safe)"""
-    reset()
-    up.reset_time_exit_trend_cache()
-    # 비실계좌(테스트 모의)에서는 API를 부르지 않고 None
-    up.upbit = FakeUpbit()
-    assert up.fetch_time_exit_trend("KRW-A", 1_000.0) is None
-
-    orig_real = up._is_real_upbit_client
-    orig_ohlcv = _pyupbit.get_ohlcv
-    calls = []
-    state = {"vol_mul": 1.5, "raise": False}
-
-    def fake_get_ohlcv(ticker, interval="minute15", count=60):
-        calls.append((ticker, interval))
-        if state["raise"]:
-            raise RuntimeError("network down")
-        if interval == "minute5":
-            # 확정 29봉(모두 1,000) + 형성봉 2,000 → 형성봉을 빼면 EMA20 = 1,000
-            return _trend_df(30, 1_000.0)
-        df = _trend_df(25, 1_000.0)
-        # 오래된 순: …·직전 확정 1,000·마지막 확정 1,000×배수·형성봉 0
-        df._cols["value"] = [1_000.0] * 23 + [1_000.0, 1_000.0 * state["vol_mul"], 0.0]
-        return df
-
-    up._is_real_upbit_client = lambda: True
-    _pyupbit.get_ohlcv = fake_get_ohlcv
-    try:
-        # ① 현재가가 EMA 위 + 거래대금 1.5배 → 추세 살아 있음
-        snap = up.fetch_time_exit_trend("KRW-A", 1_005.0)
-        assert snap and snap["ema_alive"] is True and snap["volume_ok"] is True, snap
-        assert snap["alive"] is True and snap["dead"] is False, snap
-        assert abs(snap["vol_ratio"] - 1.5) < 1e-9, snap
-        # ② TTL 캐시: 30초 안 재호출은 OHLCV를 다시 부르지 않고 현재가만 갱신
-        n_calls = len(calls)
-        snap2 = up.fetch_time_exit_trend("KRW-A", 995.0, now_ts=time.time() + 30)
-        assert len(calls) == n_calls, f"TTL 안인데 봉을 다시 조회함: {calls[n_calls:]}"
-        assert snap2["ema_alive"] is False and snap2["alive"] is True, snap2   # 거래량이 살아 있으면 alive
-        # ③ TTL 만료 후 거래대금 0.5배 → 거래량 미달
-        up.reset_time_exit_trend_cache()
-        state["vol_mul"] = 0.5
-        snap3 = up.fetch_time_exit_trend("KRW-A", 995.0, now_ts=time.time() + 120)
-        assert snap3["volume_ok"] is False and snap3["dead"] is True, snap3
-        # ④ 조회 예외 → None(기존 60분 규칙으로 폴백) + 실패도 TTL 캐시
-        up.reset_time_exit_trend_cache()
-        state["raise"] = True
-        before = len(calls)
-        assert up.fetch_time_exit_trend("KRW-B", 1_000.0) is None
-        assert up.fetch_time_exit_trend("KRW-B", 1_000.0) is None
-        assert len(calls) == before + 1, f"실패 캐시가 없어 매번 조회함: {calls[before:]}"
-        # ⑤ 15분봉에 거래대금(value)이 없으면 volume_known=False → EMA 아래여도 dead=True가 아니다(부이 #418)
-        up.reset_time_exit_trend_cache()
-        state["raise"] = False
-        _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: (
-            _TestDF({"close": [1_000.0] * 25}) if interval == "minute15" else _trend_df(30, 1_000.0))
-        snap4 = up.fetch_time_exit_trend("KRW-C", 995.0)
-        assert snap4 and snap4["vol_ratio"] is None and snap4["volume_known"] is False, snap4
-        assert snap4["ema_alive"] is False and snap4["dead"] is False, \
-            f"거래대금 미확인인데 dead=True(EMA 아래만으로 정리 근거가 생김): {snap4}"
-    finally:
-        up._is_real_upbit_client = orig_real
-        _pyupbit.get_ohlcv = orig_ohlcv
-        up.reset_time_exit_trend_cache()
-
-
-def test_monitor_time_exit_two_branches_upbit():
-    """monitor_positions: 45분 무탄력이면 매도, 60분 본절+추세 생존이면 유예(매도 없음)"""
-    reset()
-    up.TIME_EXIT_TREND_FN = lambda tk, px=None: {
-        "ema_alive": False, "volume_ok": False, "alive": False, "dead": True, "vol_ratio": 0.3}
-    try:
-        # ① 47분·-0.6%·고점 +0.2% + 추세·거래량 죽음 → 무탄력 정리 매도
-        fake = FakeUpbit(cash=0.0, balances={"W": [100.0, 1_000.0]}, price=994.0)
-        up.upbit = fake
-        quotes({"KRW-W": 994.0})
-        up.bot_managed_qty["KRW-W"] = 100.0
-        up.trailing_state["KRW-W"] = {"half_sold": False, "peak_pnl": 0.2,
-                                      "entered_at": time.time() - 47 * 60}
-        out = capture_stdout(lambda: up.monitor_positions({"KRW-W": {"qty": 100.0, "avg_price": 1_000.0}}))
-        sells = [c for c in fake.account_calls if isinstance(c, tuple) and c[0] == "sell"]
-        assert sells, f"무탄력(47분·-0.6%·추세죽음)인데 정리 매도가 없음: {fake.account_calls}"
-        assert "무탄력정리" in out or any("무탄력정리" in str(t) for t in up.daily_trades), out[-400:]
-    finally:
-        up.TIME_EXIT_TREND_FN = None
-
-    # ② 61분·-0.1%·고점 +0.3% + 추세 생존 → 매도 없이 1회 유예
-    reset()
-    up.TIME_EXIT_TREND_FN = lambda tk, px=None: {
-        "ema_alive": True, "volume_ok": False, "alive": True, "dead": False, "vol_ratio": 0.8}
-    try:
-        fake2 = FakeUpbit(cash=0.0, balances={"G": [100.0, 1_000.0]}, price=999.0)
-        up.upbit = fake2
-        quotes({"KRW-G": 999.0})
-        up.bot_managed_qty["KRW-G"] = 100.0
-        up.trailing_state["KRW-G"] = {"half_sold": False, "peak_pnl": 0.3,
-                                      "entered_at": time.time() - 61 * 60}
-        out2 = capture_stdout(lambda: up.monitor_positions({"KRW-G": {"qty": 100.0, "avg_price": 1_000.0}}))
-        sells2 = [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "sell"]
-        assert not sells2, f"추세 생존 유예 대상인데 60분에 매도함: {fake2.account_calls}"
-        assert up.trailing_state["KRW-G"].get("grace_used") is True, up.trailing_state["KRW-G"]
-        assert "유예" in out2, out2[-400:]
-    finally:
-        up.TIME_EXIT_TREND_FN = None
-    up.reset_time_exit_trend_cache()
-
-
-def test_time_exit_weak_skips_when_volume_unknown_upbit():
-    """부이 #418: 15분 거래대금을 못 읽었으면 '거래량 감소' 미확인이므로 EMA 아래만으로 조기 정리 금지"""
-    reset()
-    st = {"half_sold": False, "peak_pnl": 0.2}
-    unknown = {"ema_alive": False, "volume_ok": False, "alive": False, "dead": True,
-               "vol_ratio": None, "volume_known": False}
-    ok = up.evaluate_time_exit(st, -0.5, 46 * 60, trend=unknown)
-    assert ok["action"] == "hold", f"거래대금 미확인 상태에서 무탄력 정리 발동: {ok}"
-    known = {"ema_alive": False, "volume_ok": False, "alive": False, "dead": True,
-             "vol_ratio": 0.4, "volume_known": True}
-    fired = up.evaluate_time_exit(st, -0.5, 46 * 60, trend=known)
-    assert fired["action"] == "exit" and fired["kind"] == "weak", fired
-
-
 def test_query_order_by_intent_retries_transient_parse_error_upbit():
     """pyupbit 주문조회 JSONDecodeError 같은 일시 오류는 재시도해 주문을 찾아낸다"""
     reset()
@@ -3830,9 +3745,9 @@ def test_exit_reason_summary_upbit():
     assert abs(stats["avg_net_krw"] - 1913.0 / 5) < 1e-6, stats
     assert stats["skipped_fake"] == 3, stats
     labels = {g["reason"]: g for g in stats["by_reason"]}
-    assert set(labels) == {"트레일링", "하드손절", "60분 시간청산", "기회비용회전", "목표익절"}, labels
+    assert set(labels) == {"트레일링(구)", "하드손절", "시간청산", "기회비용회전(구)", "목표익절"}, labels
     assert labels["하드손절"]["count"] == 1 and labels["하드손절"]["wins"] == 0, labels["하드손절"]
-    assert abs(labels["트레일링"]["net_krw"] - 1500.0) < 1e-9, labels["트레일링"]
+    assert abs(labels["트레일링(구)"]["net_krw"] - 1500.0) < 1e-9, labels["트레일링(구)"]
     # since 필터(문자열 비교, KST 표기)
     only_later = up.summarize_exit_log(entries=entries, since="2026-12-02 04:00:00")
     assert only_later["total"] == 2, only_later
@@ -3880,7 +3795,7 @@ def test_daily_summary_includes_exit_reason_section_upbit():
         up.DRY_RUN = old_dry
     assert "## 4. 청산 사유별 성과(오늘)" in body, body[-500:]
     assert "총 2건" in body and "승률 50.0%" in body, body[-500:]
-    assert "트레일링: 1건" in body and "하드손절: 1건" in body, body[-500:]
+    assert "트레일링(구): 1건" in body and "하드손절: 1건" in body, body[-500:]
     assert "8,888" not in body, "테스트 가짜 티커 수익이 일일정산에 섞임"
     assert "[일일정산]" in out, out[-300:]
 
@@ -4101,7 +4016,7 @@ def test_warn_manual_reconcile_prints_kst_time_upbit():
 
 
 def test_note_profit_exit_only_on_confirmed_fill_upbit():
-    """최종 목표익절·트레일링도 실제 체결이 확인된 경우에만 30분 재진입 잠금"""
+    """목표익절(+2R)만 실제 체결이 확인된 경우 30분 재진입 잠금 / 손절·시간청산은 잠그지 않는다"""
     reset()
     orig_sell = up.execute_sell
 
@@ -4114,32 +4029,34 @@ def test_note_profit_exit_only_on_confirmed_fill_upbit():
                                 "pending_qty": 0.0, "order_no": "u-2"}
 
     try:
-        # ① 최종 목표익절: 접수만 되고 미체결 → 잠금 없음
-        quotes({"KRW-F": 1_160.0})   # +16% (최종 목표 15%)
+        # ① 목표익절(+2R, r 2.5% → +5%): 접수만 되고 미체결 → 잠금 없음
+        quotes({"KRW-F": 1_160.0})   # +16% ≥ +5%(2R)
         up.execute_sell = _accepted_unfilled
         up.monitor_positions({"KRW-F": {"qty": 10.0, "avg_price": 1_000.0}})
         assert "KRW-F" not in up.profit_exit_ts, "미체결 목표익절인데 30분 재진입 잠금이 걸림"
 
-        # ② 최종 목표익절: 체결 확인 → 잠금
+        # ② 목표익절: 체결 확인 → 잠금
         up.trailing_state.clear()
         up.pending_orders.clear()
         up.execute_sell = _filled()
         up.monitor_positions({"KRW-F": {"qty": 10.0, "avg_price": 1_000.0}})
         assert "KRW-F" in up.profit_exit_ts, "체결됐는데 30분 재진입 잠금이 없음"
 
-        # ③ 트레일링: 미체결 → 잠금 없음 / 체결 → 잠금
-        for filled in (False, True):
-            up.profit_exit_ts.clear()
-            up.pending_orders.clear()
-            up.trailing_state["KRW-T"] = {"half_sold": True, "peak_pnl": 1.0,
-                                          "entered_at": time.time(), "trail_floor": -999.0}
-            quotes({"KRW-T": 9_990.0})   # -0.1% ≤ 본절잠금 +0.3% → 트레일링 발동(기준 10,000원)
-            up.execute_sell = _filled() if filled else _accepted_unfilled
-            up.monitor_positions({"KRW-T": {"qty": 10.0, "avg_price": 10_000.0}})
-            if filled:
-                assert "KRW-T" in up.profit_exit_ts, "트레일링 체결인데 잠금이 없음"
-            else:
-                assert "KRW-T" not in up.profit_exit_ts, "미체결 트레일링인데 잠금이 걸림"
+        # ③ 손절·시간청산은 체결돼도 익절 잠금 대상이 아니다
+        up.profit_exit_ts.clear()
+        up.pending_orders.clear()
+        up.execute_sell = _filled()
+        up.trailing_state["KRW-SL2"] = {"half_sold": False, "peak_pnl": 0.0, "entered_at": time.time(),
+                                        "hold_base_ts": time.time(), "r_pct": 2.5}
+        quotes({"KRW-SL2": 970.0})   # -3% ≤ -2.5%(1R)
+        up.monitor_positions({"KRW-SL2": {"qty": 10.0, "avg_price": 1_000.0}})
+        assert "KRW-SL2" not in up.profit_exit_ts, "손절 체결에 익절 재진입 잠금이 걸림"
+        up.trailing_state["KRW-TX"] = {"half_sold": False, "peak_pnl": 0.1,
+                                        "entered_at": time.time() - up.MAX_HOLD_SEC - 5,
+                                        "hold_base_ts": time.time() - up.MAX_HOLD_SEC - 5, "r_pct": 2.5}
+        quotes({"KRW-TX": 1_001.0})
+        up.monitor_positions({"KRW-TX": {"qty": 10.0, "avg_price": 1_000.0}})
+        assert "KRW-TX" not in up.profit_exit_ts, "시간청산 체결에 익절 재진입 잠금이 걸림"
     finally:
         up.execute_sell = orig_sell
 
@@ -4185,42 +4102,6 @@ def _assert_rsi_fail_closed(pd):
              volume=pd.Series([1.0] * 40))
     assert up.is_downtrend_bounce_ready(df, None) is False, "RSI None인데 트랙 B 비교로 들어감"
     assert up.is_uptrend_pullback_ready(df, None) == (False, 0.0), "RSI None인데 트랙 A 판정 통과"
-
-
-def test_time_exit_trend_no_double_throttle_upbit():
-    """fetch_time_exit_trend는 계정용 API_THROTTLE을 타지 않고 공개 시세 스로틀(quote_ohlcv)만 쓴다(부이 #426)"""
-    reset()
-    up.reset_time_exit_trend_cache()
-    orig_real = up._is_real_upbit_client
-    orig_ohlcv = _pyupbit.get_ohlcv
-    orig_api_throttle = up.API_THROTTLE
-    orig_pub_throttle = up.PUBLIC_QUOTE_THROTTLE
-
-    class _Boom:
-        def wait(self):
-            raise AssertionError("공개 봉 조회에서 계정 API_THROTTLE.wait()을 탔다(이중 대기)")
-
-    waits = {"n": 0}
-
-    class _Pub:
-        def wait(self):
-            waits["n"] += 1
-            return 0.0
-
-    up._is_real_upbit_client = lambda: True
-    _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: _trend_df(30, 1_000.0)
-    up.API_THROTTLE = _Boom()
-    up.PUBLIC_QUOTE_THROTTLE = _Pub()
-    try:
-        snap = up.fetch_time_exit_trend("KRW-TT", 1_000.0)
-        assert snap is not None, "공개 시세 경로인데 스냅샷 계산이 실패"
-        assert waits["n"] == 2, f"공개 봉 조회 2회에 공개 스로틀 대기가 {waits['n']}회"
-    finally:
-        up._is_real_upbit_client = orig_real
-        _pyupbit.get_ohlcv = orig_ohlcv
-        up.API_THROTTLE = orig_api_throttle
-        up.PUBLIC_QUOTE_THROTTLE = orig_pub_throttle
-        up.reset_time_exit_trend_cache()
 
 
 def test_public_quote_get_counts_second_429_cooldown_upbit():
@@ -4578,18 +4459,22 @@ if __name__ == "__main__":
         ("⑨ 지연 매수 체결 → daily_buys 1회", test_delayed_buy_fill_counts_daily_buy_once),
         ("⑨ 접수 후 지연 체결 → daily_buys 중복 없음", test_accepted_unfilled_buy_then_fill_counts_once),
         ("⑨ 지연 1차 익절 → half_sold=True", test_delayed_half_take_profit_sets_half_sold),
-        ("⑨ 즉시 1차 익절 → half_sold·트레일링", test_immediate_half_take_profit_sets_half_sold_and_trailing),
+        ("⑨ 1차 익절 폐지 → +2R까지 유지·전량 매도", test_no_half_take_profit_holds_until_2r_target_upbit),
         ("⑩ 손절 24시간 쿨다운·재진입 차단", test_stop_loss_cooldown_is_24h_and_blocks_reentry),
         ("⑩ 일일 실현손익 왕복 수수료 차감", test_daily_realized_pnl_deducts_round_trip_fee),
         ("⑩ 트레일링 바닥 영구 저장·후퇴 방지", test_trail_floor_saved_and_never_retreats),
-        ("⑩ 시간청산 고점미달/동력소실 구분", test_time_exit_distinguishes_peak_failure_and_momentum_loss),
+        ("⑩ ATR 손절폭(1h)·2R·클램프 헬퍼", test_atr_exit_plan_helpers_upbit),
+        ("⑩ monitor -1R 손절·+2R 목표 전량 매도", test_monitor_atr_stop_and_2r_target_upbit),
+        ("⑩ 4시간 시간청산(61분·3h50m 유지)", test_monitor_4h_time_exit_upbit),
+        ("⑩ 기존 포지션 1h ATR 이관·상태 저장", test_migration_existing_position_gets_atr_plan_upbit),
+        ("⑩ 이관 포지션 4시간 유예·ATR 폴백", test_migration_old_position_gets_fresh_4h_window_upbit),
         ("⑪ KST(Asia/Seoul) 날짜 기준 통일", test_today_kst_uses_asia_seoul),
         ("⑪ flock 단일 인스턴스 중복 실행 차단", test_single_instance_lock_blocks_duplicate_run),
         ("⑪ 손절 전송 중 신규 매수 잠정 차단", test_pending_stop_loss_blocks_new_buy_immediately),
         ("⑪ 먼지 잔고 한도 제외", test_dust_position_excluded_from_holdings_limit),
         ("⑪ 수동 청산 동기화(잔고 0 → 내부 정리)", test_manual_liquidation_sync_clears_internal_position),
         ("⑪ 원화 trailing_stop_price 호가 내림·후퇴 방지", test_trailing_stop_price_is_krw_floored_and_never_retreats),
-        ("⑪ 절반익절 극소액(12,000원) 하한", test_half_take_profit_skips_micro_position),
+        ("⑪ 극소액 포지션도 +2R 전량 매도(절반익절 폐지)", test_no_half_take_profit_micro_position_sells_full_at_2r_upbit),
         ("⑪ 최소 진입금액(12,000원) 미달 스킵", test_skip_entry_below_half_exit_minimum),
         ("⑫ 로그 디렉터리 Path·학습 로그 기록", test_log_dir_is_path_and_learning_log_written),
         ("⑫ NaN/inf 시세 판단 스킵·실패 카운터", test_nan_or_inf_price_skips_judgement_and_counts_failure),
@@ -4614,10 +4499,10 @@ if __name__ == "__main__":
         ("⑬ confirm 잔고 대조 경로도 수량 상한", test_confirm_pending_balance_overflow_capped),
         ("⑬ 잔고 대사 손절 집계 1회(중복 없음)", test_balance_reconcile_counts_stop_loss_once),
         ("⑮ ATR 1차익절·Zero Lag MACD 헬퍼", test_atr_tp1_and_zl_macd_helpers),
-        ("⑮ 스캔: 모멘텀 통과 + ATR 1차익절 저장", test_scan_entry_filter_passes_and_stores_tp1),
+        ("⑮ 스캔: 모멘텀 통과 + 진입 시 1h ATR 손절폭 고정", test_scan_entry_filter_passes_and_stores_exit_plan),
         ("⑮ 스캔: 과열·모멘텀 꺾임 진입 차단", test_scan_entry_filter_blocks_overheated),
-        ("⑮ 모니터: 진입 시 고정한 tp1_pct로 1차 익절", test_monitor_uses_stored_tp1_pct_upbit),
-        ("⑮ 모니터: 1차 익절 후 본절 잠금(+0.3%) 청산", test_bep_lock_sells_remaining_above_breakeven_upbit),
+        ("⑮ 모니터: 저장된 r_pct로 -1R/+2R 적용", test_monitor_uses_stored_r_pct_upbit),
+        ("⑮ 예전 half_sold 포지션도 트레일링 청산 없음", test_no_trailing_exit_on_legacy_half_sold_position_upbit),
         ("⑮ 잔고 무변화 0 → 종료 확정 금지·pending 보존(confirm)", test_zero_balance_change_keeps_pending_in_confirm_upbit),
         ("⑮ 주문 수량 상한 미상 → fail-closed", test_cap_balance_fill_fail_closed_unknown_qty_upbit),
         ("⑮ 활성 pending 덮어쓰기 차단 가드", test_guard_pending_overwrite_blocks_active_order_upbit),
@@ -4640,9 +4525,7 @@ if __name__ == "__main__":
         ("⑳ #336/#337 bid 매수 미체결 슬롯·동시위험 포함", test_bid_pending_counts_slot_and_risk_upbit),
         ("⑳ #336 비-dict 잔고 행 → 완전 스냅샷 아님", test_non_dict_balance_rows_mark_snapshot_incomplete_upbit),
         ("⑳ #337 동시위험 초과는 continue(다른 후보 계속)", test_concurrent_risk_excess_continues_to_next_candidate_upbit),
-        ("㉑ 45분 기회비용 회전 청산(경계값 포함)", test_time_rotation_exits_stagnant_position_upbit),
-        ("㉑ 30분 +1.5% 1단계 회전(2단계 감쇠)", test_time_rotation_stage1_30min_takes_1_5pct_upbit),
-        ("㉑ 회전과 60분 시간청산 역할 분리", test_time_rotation_and_time_exit_coexist_upbit),
+        ("㉑ 회전·60분 시간청산 폐지(46분·61분 유지)", test_rotation_and_60m_time_exit_abolished_upbit),
         ("㉑ 거래대금 상위 20위 정예화", test_top_volume_candidates_limited_to_20_upbit),
         ("㉑ 매도벽(극단 불균형) 회피", test_sell_wall_blocks_entry_and_metrics_parsed_upbit),
         ("㉗ 매도벽 배수 4.5 완화·4.5배 초과만 회피", test_sell_wall_ratio_relaxed_to_4_5_upbit),
@@ -4652,8 +4535,7 @@ if __name__ == "__main__":
         ("㉑ KST 02~07시 야간 반비중", test_night_defense_halves_entry_upbit),
         ("㉒ 1시간봉 추세·변동성 확정봉 기준", test_analyze_1h_regime_uses_confirmed_bars_only_upbit),
         ("㉒ RISK_PER_TRADE_PCT 네임스페이스 분리", test_risk_per_trade_pct_env_namespace_upbit),
-        ("㉒ 회전 청산 후 30분 재진입 잠금", test_rotation_exit_sets_profit_reentry_cooldown_upbit),
-        ("㉓ 회전 청산 지연·부분 체결도 30분 잠금", test_rotation_delayed_fill_sets_profit_reentry_cooldown_upbit),
+        ("㉓ (호환) 교체 전 회전 매도 지연 체결 30분 잠금", test_legacy_rotation_fill_still_sets_profit_lock_upbit),
         ("㉓ 공용 RISK_PER_TRADE_PCT 비숫자 import 폴백", test_module_import_survives_non_numeric_common_risk_env_upbit),
         ("㉒ 호가 5호가 미만 불완전 응답 거부", test_orderbook_requires_five_units_upbit),
         ("㉒ VWAP NaN 현재가 진입 보류", test_vwap_nan_current_price_blocks_entry_upbit),
@@ -4672,11 +4554,6 @@ if __name__ == "__main__":
         ("㉔ 일일정산 4장 청산 사유별 성과", test_daily_summary_includes_exit_reason_section_upbit),
         ("㉔ pyupbit 계정 호출 스로틀·재시도", test_pyupbit_account_call_retries_and_throttles_upbit),
         ("㉔ 주문조회 예외 → 서명 GET uuid 폴백", test_query_upbit_order_falls_back_to_signed_get_upbit),
-        ("㉕ 60분 시간청산 2갈래(무탄력 정리·추세 유예 120분)",
-         test_time_exit_weak_cleanup_and_grace_two_branches_upbit),
-        ("㉕ 추세 스냅샷 확정봉·TTL 캐시·실패 폴백", test_time_exit_trend_snapshot_confirmed_bars_and_cache_upbit),
-        ("㉕ monitor 무탄력 정리·유예 반영", test_monitor_time_exit_two_branches_upbit),
-        ("㉖ 부이#418 거래대금 미확인 시 조기정리 금지", test_time_exit_weak_skips_when_volume_unknown_upbit),
         ("㉗ 매수 미체결 중 trailing_state 보존", test_trailing_state_kept_while_buy_pending_upbit),
         ("㉗ 공개 시세 스로틀·세션 재사용", test_public_quote_throttle_and_session_reuse_upbit),
         ("㉗ pyupbit 공개 시세도 스로틀 경유", test_quote_wrappers_throttle_pyupbit_calls_upbit),
@@ -4685,7 +4562,6 @@ if __name__ == "__main__":
          test_note_profit_exit_only_on_confirmed_fill_upbit),
         ("㉗ RSI NaN → None(fail-closed)", test_calc_wilder_rsi_fails_closed_on_nan_upbit),
         ("㉘ 하루 매수 한도 50회(손절·손실 한도 불변)", test_max_daily_buys_is_50_and_blocks_scan_upbit),
-        ("㉙ 시간청산 추세 스냅샷 스로틀 이중 대기 제거", test_time_exit_trend_no_double_throttle_upbit),
         ("㉙ 공개시세 2차 429도 쿨다운 누적", test_public_quote_get_counts_second_429_cooldown_upbit),
         ("㉙ 목표익절·트레일링 지연 체결도 30분 재진입 잠금",
          test_delayed_target_or_trailing_fill_sets_profit_lock_upbit),
