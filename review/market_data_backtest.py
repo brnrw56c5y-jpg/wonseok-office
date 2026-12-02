@@ -362,7 +362,8 @@ def simulate_portfolio(frames, *, label, cost_roundtrip, slippage_roundtrip,
     pnls = tr["net_pnl"].tolist() if not tr.empty else []
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p < 0]
-    recent_cut = pd.Timestamp(all_dates[-1]) - pd.Timedelta(days=90)
+    recent_dates = all_dates[-60:] if len(all_dates) >= 60 else all_dates
+    recent_cut = pd.Timestamp(recent_dates[0])
     recent = tr[pd.to_datetime(tr["exit_date"]) >= recent_cut] if not tr.empty else tr
     recent_pnl = recent["net_pnl"].tolist() if not recent.empty else []
     gross_win = sum(wins)
@@ -379,9 +380,10 @@ def simulate_portfolio(frames, *, label, cost_roundtrip, slippage_roundtrip,
         "win_rate_pct": round(100 * len(wins) / len(pnls), 2) if pnls else 0,
         "expectancy_krw": round(float(np.mean(pnls)), 2) if pnls else 0,
         "max_drawdown_pct": round(float(dd.min()) * 100, 3),
-        "recent_90d_trades": len(recent_pnl),
-        "recent_90d_net_pnl": round(sum(recent_pnl), 2),
-        "recent_90d_expectancy_krw": round(float(np.mean(recent_pnl)), 2) if recent_pnl else 0,
+        "recent_60_sessions_start": str(recent_cut.date()),
+        "recent_60_sessions_trades": len(recent_pnl),
+        "recent_60_sessions_net_pnl": round(sum(recent_pnl), 2),
+        "recent_60_sessions_expectancy_krw": round(float(np.mean(recent_pnl)), 2) if recent_pnl else 0,
         "cost_roundtrip_including_slippage": cost,
     }, trades, curve
 
@@ -532,6 +534,7 @@ def run():
             "upbit_daily_symbols": len(upbit_daily),
             "upbit_5m_symbols": len(upbit_intraday),
             "recent_window_start": recent_start,
+            "recent_window_definition": "last 60 KRX trading sessions for KRX; last 60 daily candles for Upbit",
         }
     }
     (OUT / "market_backtest_report.json").write_text(
