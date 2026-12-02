@@ -112,8 +112,8 @@
      `🔄 [기회비용회전-30m]`, 45분(2,700초) 경과·1차 익절 전·현재 >= +0.5%면 `🔄 [기회비용회전-45m]`으로 전량 익절 회전해
      다음 주도 코인 슬롯을 비운다(60분 시간청산은 손실/미약 방어 담당).
  50) 거래대금 상위 20위 정예화: TOP_N_VOLUME 25 → 20(호가가 두껍고 수급이 몰리는 대장 코인만 감시).
- 51) 트랙 A VWAP 위 진입: 최근 24시간 15분봉 확정봉(96봉) VWAP = sum(typical×volume)/sum(volume)을
-     구해 현재가 >= VWAP일 때만 트랙 A 진입을 허용한다(계산 불가 시 안전 패스 + [VWAP스킵] 로그).
+ 51) 트랙 A VWAP 위 진입: 최근 24시간 15분봉 확정봉(96봉 요청·진행봉 제외 최대 95봉) VWAP = sum(typical×volume)/sum(volume)을
+     구해 현재가 >= VWAP일 때만 트랙 A 진입을 허용한다(계산 불가 시 진입 보류 + [VWAP스킵] 로그 — 아래 63).
  52) 거대 매도벽 회피: 매도 1~5호가 잔량 > 매수 1~5호가 잔량 × 3.0 이면 [매도벽회피]로 신규 진입 스킵.
  53) 호가 깊이 3배 슬리피지 방어: 매도 1~3호가 원화 잔량 합 >= 주문 예정 금액 × 3.0 일 때만 진입([호가깊이부족]).
  54) 익절 30분 뒤 재눌림 허용: 1차/최종/트레일링 익절로 마감한 코인은 profit_exit_ts에 시각을 남기고
@@ -137,6 +137,22 @@
      완전한 스냅샷의 기준은 **유효한 `KRW` 행 존재**이다. 업비트는 전량 매도된 코인을 응답에서 아예 빼므로
      '추적 코인이 빠졌다'를 오류로 막으면 수동 청산 후 영원히 보유로 오인한다 → 정상 0개 정리는 종전 누락 연속 로직을 그대로 탄다.
      `exchange_holding_qty`도 필드가 비정상인 행은 0이 아니라 None(알 수 없음)으로 돌려 대사 확정을 막는다.
+- 알짜 개선 4종(2026-12-02 사용자 선택: ChatGPT 분석·제미나이 레퍼런스·셋톡 큐#392·부이#389):
+ 63) VWAP 계산 불가(None)는 '기존 필터로 진행(안전 패스)'이 아니라 **트랙 A 진입 보류(fail-closed)**로 바꾼다.
+     봉 부족·거래량 0처럼 평단을 모르는 상태에서 'VWAP 위'를 단정할 수 없기 때문이다([VWAP스킵] 로그).
+     `compute_vwap_15m()`의 계산 범위를 독스트링에 명시한다(최근 24시간·확정봉만, 함수명은 호환 유지).
+ 64) 업비트 원화 10단계+ 정밀 호가단위 유틸 `get_krw_tick_size()`·`round_krw_price()` 추가(2025-07-31 개편 이후 현행 표).
+     지정가 주문·가격 표시용 정밀 내림/올림/반올림을 Decimal로 계산한다(기존 트레일링의 보수적 `upbit_tick_size`는 유지 — 65 참고).
+ 65) `upbit_tick_size()`는 트레일링 청산가 계산에 쓰는 **보수적(굵은) 표**로 그대로 둔다: 굵은 단위로 내림해도 항상 유효한
+     호가이고, 실주문은 전부 시장가라 호가 검증(invalid_price_*)에 걸리지 않는다. 정밀 표는 지정가·표시용으로 분리해
+     기존 청산 트리거 동작을 바꾸지 않는다.
+ 66) 계정 API 호출 스로틀러(ApiThrottle): 서명 REST 호출 사이 최소 간격(기본 0.12초 ≈ 8회/초)을 두고, 429를 받으면
+     Retry-After(또는 기본 쿨다운)만큼 전역 대기한다. 조회(GET)는 429·5xx·네트워크 오류·본문 파싱 실패를 짧은 백오프로
+     재시도(멱등)하고, 주문(POST)/취소(DELETE)는 429(거래소가 거절한 응답)일 때만 재시도한다. 타임아웃·연결 끊김은
+     접수 여부 불명이므로 재전송하지 않고 기존 uncertain 잠금 경로로 넘긴다(중복 주문 방지·fail-closed 유지).
+     `query_order_by_intent()`도 `JSONDecodeError` 등 일시 오류를 백오프 재시도한 뒤 identifier 단건 조회로 넘어간다.
+ 67) `summarize_exit_log()`: `logs/upbit_exit_log.jsonl`을 종료 사유별(하드손절·트레일링·60분 시간청산·목표익절·1차익절·
+     기회비용회전)로 건수·승률·총순손익·평균순손익을 집계한다(테스트 가짜 티커 제외). 일일정산 4장에도 같은 요약을 남긴다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -150,8 +166,9 @@ import pathlib
 import re
 import time
 import smtplib
+import threading
 import uuid
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_HALF_UP
 from email.header import Header
 from email.mime.text import MIMEText
 from datetime import datetime, timedelta, timezone
@@ -285,6 +302,25 @@ DRY_RUN_START_KRW = 300_000.0
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 로그 디렉터리(학습·손절 로그). BASE_DIR는 문자열이므로 Path로 감싸서 쓴다(문자열 / 문자열 TypeError 방지).
 LOG_DIR = pathlib.Path(BASE_DIR) / "logs"
+EXIT_LOG_NAME = "upbit_exit_log.jsonl"   # 전량 청산 1줄 요약 로그(사유별 성과 집계 원본)
+# 테스트·모의 실행이 남긴 가짜 티커(원화 마켓에 없는 코드). 사유별 집계에서 제외한다.
+#  - 길이 2자 이상이지만 사람이 지어낸 코드(KRW-RT·KRW-X2·KRW-D1 등)만 명시한다. 실제 2자 마켓(KRW-LA)은 살린다.
+FAKE_EXIT_TICKERS = frozenset({
+    "KRW-BAD", "KRW-BB", "KRW-BID", "KRW-C00", "KRW-C1", "KRW-C20", "KRW-D1", "KRW-DUP",
+    "KRW-EB", "KRW-K1", "KRW-K3", "KRW-K4", "KRW-K5", "KRW-MISS", "KRW-MJ", "KRW-N2",
+    "KRW-NAN", "KRW-NEG", "KRW-OB", "KRW-OK", "KRW-OV", "KRW-P1", "KRW-P2", "KRW-R2",
+    "KRW-R3", "KRW-RD", "KRW-RT", "KRW-S1", "KRW-S2", "KRW-SL", "KRW-TA1", "KRW-TA2",
+    "KRW-TF", "KRW-TS", "KRW-TXT", "KRW-U1", "KRW-U2", "KRW-U3", "KRW-X1", "KRW-X2", "KRW-XX",
+})
+# 청산 사유 대분류(위에서부터 먼저 맞는 라벨을 쓴다 — '1차익절'이 '손절'보다 먼저, '트레일링'이 일반 익절보다 먼저).
+EXIT_REASON_GROUPS = (
+    ("트레일링", ("트레일링",)),
+    ("60분 시간청산", ("시간청산",)),
+    ("기회비용회전", ("기회비용회전",)),
+    ("1차익절(절반)", ("1차익절",)),
+    ("목표익절", ("목표익절",)),
+    ("하드손절", ("손절",)),
+)
 # LIVE/DRY_RUN 상태 파일 분리: 모드를 바꿔 실행해도 다른 모드의 미결 주문 잠금을 건드리지 않는다.
 STATE_FILE_LIVE = os.path.join(BASE_DIR, "bot_state_upbit.json")
 STATE_FILE_DRY = os.path.join(BASE_DIR, "bot_state_upbit_dry.json")
@@ -298,6 +334,14 @@ LOCK_FILE = os.path.join(LOCK_DIR, "upbit_bot.lock")
 UPBIT_API_BASE = "https://api.upbit.com"
 API_REQUEST_TIMEOUT = 10
 API_CALL_TRANSPORT = None   # 테스트 주입용: fn(method, path, params) -> dict/list
+# 계정 API 스로틀·재시도(429 예방·일시 응답 파싱 실패 보강)
+API_MIN_INTERVAL_SEC = float(os.getenv("UPBIT_API_MIN_INTERVAL_SEC", "0.12") or 0.12)  # 호출 간 최소 간격(≈8회/초)
+API_MAX_RETRIES = 2                      # 일시 오류 재시도 횟수(총 시도 3회)
+API_BACKOFF_BASE_SEC = 0.4               # 재시도 백오프(0.4초 → 1.2초)
+API_RETRY_MAX_SLEEP_SEC = 5.0            # 한 번에 쉬는 최대 시간
+API_RATE_LIMIT_COOLDOWN_SEC = 1.0        # 429 수신 시 전역 쿨다운(Retry-After가 더 길면 그 값)
+ORDER_QUERY_RETRIES = 2                  # identifier 단건 조회 일시 오류 재시도 횟수
+API_SLEEP_FN = time.sleep               # 테스트에서 실제 대기를 생략하도록 주입 가능
 
 # DRY_RUN에서는 실계좌 클라이언트를 아예 만들지 않는다(계좌 접근 차단)
 if DRY_RUN:
@@ -524,6 +568,77 @@ def upbit_tick_size(price: float) -> float:
 def floor_to_upbit_tick(price: float) -> float:
     """업비트 호가 단위 내림(트레일링 청산가 계산용)."""
     return floor_to_tick(price, upbit_tick_size(price))
+
+
+# =========================================================================
+# 원화(KRW) 마켓 정밀 호가 단위 (2025-07-31 개편 이후 현행 정책)
+#   근거: https://docs.upbit.com/kr/docs/krw-market-info (2026-12-02 확인)
+#   가격 구간별 호가 단위가 정해져 있고, 그 단위의 배수가 아닌 지정가는
+#   invalid_price_bid / invalid_price_ask 로 거절된다.
+# =========================================================================
+KRW_TICK_TABLE = (
+    # (가격 하한, 호가 단위) — 위에서부터 내려쓰는 순서(내림차순)
+    (2_000_000.0, Decimal("1000")),
+    (1_000_000.0, Decimal("1000")),
+    (500_000.0, Decimal("500")),
+    (100_000.0, Decimal("100")),
+    (50_000.0, Decimal("50")),
+    (10_000.0, Decimal("10")),
+    (5_000.0, Decimal("5")),
+    (1_000.0, Decimal("1")),
+    (100.0, Decimal("1")),
+    (10.0, Decimal("0.1")),
+    (1.0, Decimal("0.01")),
+    (0.1, Decimal("0.001")),
+    (0.01, Decimal("0.0001")),
+    (0.001, Decimal("0.00001")),
+    (0.0001, Decimal("0.000001")),
+    (0.00001, Decimal("0.0000001")),
+)
+KRW_TICK_FLOOR = Decimal("0.00000001")   # 0.00001원 미만 구간의 호가 단위
+
+
+def get_krw_tick_size(price: float) -> float:
+    """원화 마켓 호가 단위(원)를 가격 구간으로 정확히 판정한다.
+
+    예) 15원 → 0.1 / 550원 → 1 / 1,055원 → 1 / 1,234,567원 → 1,000
+    비정상 값(NaN·inf·0 이하)은 가장 촘촘한 단위(0.00000001원)을 돌려준다(fail-safe: 더 촘촘해도 유효한 호가).
+    """
+    try:
+        p = Decimal(str(float(price)))
+    except Exception:
+        return float(KRW_TICK_FLOOR)
+    if not p.is_finite() or p <= 0:
+        return float(KRW_TICK_FLOOR)
+    for lower, tick in KRW_TICK_TABLE:
+        if p >= Decimal(str(lower)):
+            return float(tick)
+    return float(KRW_TICK_FLOOR)
+
+
+def round_krw_price(price: float, up: bool = False) -> float:
+    """가격을 원화 호가 단위의 배수로 맞춘다(Decimal 계산으로 부동소수 오차 방지).
+
+    up=False: 가장 가까운 호가 단위로 반올림(지정가 후보·가격 표시용)
+    up=True : 호가 단위로 올림(매수 상한가·손절 라인 보수적 계산용)
+    지정가로 그대로 보내도 invalid_price_* 오류가 나지 않는 값이 된다.
+    0·NaN·inf는 0.0(주문 불가)을 돌려준다.
+    """
+    try:
+        p = Decimal(str(float(price)))
+    except Exception:
+        return 0.0
+    if not p.is_finite() or p <= 0:
+        return 0.0
+    tick = Decimal(str(get_krw_tick_size(float(p))))
+    if tick <= 0:
+        return float(p)
+    steps = p / tick
+    steps = steps.to_integral_value(rounding=ROUND_CEILING if up else ROUND_HALF_UP)
+    try:
+        return float(steps * tick)
+    except Exception:
+        return 0.0
 
 
 # =========================================================================
@@ -1334,11 +1449,27 @@ def order_row_volume(row: dict) -> tuple:
     return _f("volume"), _f("remaining_volume"), _f("executed_volume")
 
 
+def _is_transient_query_error(e) -> bool:
+    """주문조회 일시 오류(응답 파싱 실패·네트워크) 인지 — 재시도할 가치가 있는 오류인지 판단한다.
+
+    pyupbit은 응답 본문이 잘린 경우 requests.JSONDecodeError(=ValueError)를 올리고,
+    일시적 연결 끊김은 OSError(requests 예외 기반)로 온다. 이 둘은 다음 시도에서 성공할 수 있다.
+    """
+    if isinstance(e, REQUEST_EXCEPTIONS):
+        return True
+    if isinstance(e, ValueError):   # json.JSONDecodeError·requests.JSONDecodeError 포함
+        return True
+    name = type(e).__name__.lower()
+    return any(k in name for k in ("jsondecode", "connection", "timeout", "incompleteread"))
+
+
 def query_order_by_intent(intent_id: str):
     """고유 intent_id(identifier)로 주문 1건 조회. 라이브러리가 identifier를 지원하지 않으면 None.
 
     Upbit 개별 주문 조회(GET /v1/order)는 uuid 또는 identifier 둘 다 받으므로,
     identifier를 실제로 보낸 주문이면 전체/미체결 어떤 상태든 식별자로 정확히 찾을 수 있다.
+    일시적 응답 파싱 실패·네트워크 오류는 짧은 백오프로 다시 시도하고(ORDER_QUERY_RETRIES),
+    그래도 실패하면 다음 경로(다른 메서드 → 서명 REST 단건 조회)로 넘어간다.
     """
     if not account_access_allowed() or not upbit or not intent_id:
         return None
@@ -1355,12 +1486,26 @@ def query_order_by_intent(intent_id: str):
     if orders_fn is not None:
         calls.append(lambda: orders_fn(identifiers=[intent_id]))
     for call in calls:
-        try:
-            res = call()
-        except TypeError:
-            continue
-        except Exception as e:
-            print(f"[identifier조회] {intent_id} 조회 불가: {type(e).__name__}: {e}")
+        res = None
+        skip_call = False
+        for attempt in range(ORDER_QUERY_RETRIES + 1):
+            if attempt > 0:
+                _api_sleep(min(API_RETRY_MAX_SLEEP_SEC, API_BACKOFF_BASE_SEC * (2 ** (attempt - 1))))
+            try:
+                res = call()
+                break
+            except TypeError:
+                skip_call = True   # 이 클라이언트는 해당 인자를 받지 않는다 → 다음 경로
+                break
+            except Exception as e:
+                if _is_transient_query_error(e) and attempt < ORDER_QUERY_RETRIES:
+                    print(f"[identifier조회] {intent_id} 일시 오류({type(e).__name__}: {e}) → "
+                          f"재시도 {attempt + 1}/{ORDER_QUERY_RETRIES}")
+                    continue
+                print(f"[identifier조회] {intent_id} 조회 불가: {type(e).__name__}: {e}")
+                res = None
+                break
+        if skip_call:
             continue
         if isinstance(res, dict) and str(res.get("uuid", "") or ""):
             if str(res.get("identifier") or "") == intent_id:
@@ -1660,10 +1805,139 @@ def _write_exit_log(entry: dict) -> None:
     """청산 요약을 logs/upbit_exit_log.jsonl에 1줄 추가(부이·키링 분석용). 실패는 거래를 막지 않는다."""
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with open(LOG_DIR / "upbit_exit_log.jsonl", "a", encoding="utf-8") as lf:
+        with open(LOG_DIR / EXIT_LOG_NAME, "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         pass
+
+
+def read_exit_log(path=None) -> list:
+    """logs/upbit_exit_log.jsonl을 읽어 dict 행 목록으로 돌려준다(손상 줄은 건너뜀).
+
+    파일이 없으면 빈 목록(첫 운용일), 읽기 권한·인코딩 오류는 경고만 남기고 빈 목록이다.
+    """
+    p = pathlib.Path(path) if path else (pathlib.Path(LOG_DIR) / EXIT_LOG_NAME)
+    rows = []
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        print(f"[청산로그읽기오류] {p}: {type(e).__name__}: {e}")
+        return []
+    return rows
+
+
+def is_fake_exit_ticker(ticker) -> bool:
+    """테스트·모의 실행이 남긴 가짜 티커인지(사유별 집계에서 제외).
+
+    실제 원화 마켓 코드는 'KRW-' + 2~15자 영숫자다. 테스트는 KRW-S·KRW-Z·KRW-X2·KRW-RT 처럼
+    한 글자이거나 사람이 지어낸 짧은 코드를 쓰므로, 길이·형식·명시 목록으로 걸러낸다.
+    """
+    t = str(ticker or "").strip().upper()
+    if not t.startswith("KRW-"):
+        return True
+    sym = t[4:]
+    if len(sym) < 2 or not re.fullmatch(r"[A-Z0-9]{2,15}", sym):
+        return True
+    return t in FAKE_EXIT_TICKERS
+
+
+def classify_exit_reason(reason) -> str:
+    """청산 사유 문자열을 집계용 대분류로 정규화한다(손익률·수치가 붙은 사유를 하나로 묶는다)."""
+    txt = str(reason or "")
+    for label, keys in EXIT_REASON_GROUPS:
+        if any(k in txt for k in keys):
+            return label
+    return "기타"
+
+
+def summarize_exit_log(entries=None, since=None, include_fake=False, path=None) -> dict:
+    """upbit_exit_log.jsonl을 종료 사유별로 집계한다(건수·승률·총손익·평균손익).
+
+    entries: 직접 넘길 행 목록(테스트·분석용). 생략하면 path(기본 logs/upbit_exit_log.jsonl)를 읽는다.
+    since: 'YYYY-MM-DD' 또는 'YYYY-MM-DD HH:MM:SS' — 이 시각 이후(문자열 비교, ts는 KST 표기)만 집계.
+    include_fake: 테스트 가짜 티커도 포함할지(기본 False — 로그에 섞인 모의 실행 기록 제외).
+    반환: {total, wins, win_rate, net_krw, avg_net_krw, avg_net_pct, by_reason[{...}], skipped_fake, skipped_invalid}
+    """
+    rows = read_exit_log(path) if entries is None else list(entries)
+    stats = {"total": 0, "wins": 0, "win_rate": 0.0, "net_krw": 0.0, "avg_net_krw": 0.0,
+             "avg_net_pct": 0.0, "by_reason": [], "skipped_fake": 0, "skipped_invalid": 0}
+    groups = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            stats["skipped_invalid"] += 1
+            continue
+        ticker = str(row.get("ticker") or "")
+        if not include_fake and is_fake_exit_ticker(ticker):
+            stats["skipped_fake"] += 1
+            continue
+        if since and str(row.get("ts") or "") < str(since):
+            continue
+        try:
+            net = float(row.get("net_krw"))
+        except Exception:
+            stats["skipped_invalid"] += 1
+            continue
+        if not math.isfinite(net):
+            stats["skipped_invalid"] += 1
+            continue
+        try:
+            pct = float(row.get("net_pct") if row.get("net_pct") is not None else 0.0)
+        except Exception:
+            pct = 0.0
+        if not math.isfinite(pct):
+            pct = 0.0
+        key = classify_exit_reason(row.get("reason"))
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"reason": key, "count": 0, "wins": 0, "net_krw": 0.0, "net_pct_sum": 0.0}
+        g["count"] += 1
+        if net > 0:
+            g["wins"] += 1
+            stats["wins"] += 1
+        g["net_krw"] += net
+        g["net_pct_sum"] += pct
+    stats["total"] = sum(g["count"] for g in groups.values())
+    stats["net_krw"] = sum(g["net_krw"] for g in groups.values())
+    if stats["total"] > 0:
+        stats["win_rate"] = stats["wins"] / stats["total"] * 100.0
+        stats["avg_net_krw"] = stats["net_krw"] / stats["total"]
+        stats["avg_net_pct"] = sum(g["net_pct_sum"] for g in groups.values()) / stats["total"]
+    for g in sorted(groups.values(), key=lambda x: (-x["count"], x["reason"])):
+        n = g["count"]
+        stats["by_reason"].append({
+            "reason": g["reason"],
+            "count": n,
+            "wins": g["wins"],
+            "win_rate": (g["wins"] / n * 100.0) if n else 0.0,
+            "net_krw": g["net_krw"],
+            "avg_net_krw": g["net_krw"] / n if n else 0.0,
+            "avg_net_pct": g["net_pct_sum"] / n if n else 0.0,
+        })
+    return stats
+
+
+def format_exit_reason_summary(stats: dict) -> list:
+    """summarize_exit_log() 결과를 로그·일일정산에 붙일 줄 목록으로 만든다."""
+    if not isinstance(stats, dict) or not stats.get("total"):
+        return ["- 청산 기록 없음(오늘 전량 청산 0건)"]
+    lines = [f"- 총 {stats['total']}건 · 승률 {stats['win_rate']:.1f}% · 순손익 {stats['net_krw']:+,.0f}원 "
+             f"(평균 {stats['avg_net_krw']:+,.0f}원 / {stats['avg_net_pct']:+.2f}%)"]
+    for g in stats.get("by_reason", []):
+        lines.append(f"  · {g['reason']}: {g['count']}건 · 승률 {g['win_rate']:.1f}% · "
+                     f"순 {g['net_krw']:+,.0f}원 (평균 {g['avg_net_krw']:+,.0f}원 / {g['avg_net_pct']:+.2f}%)")
+    return lines
 
 
 def log_exit_summary(ticker: str, reason: str, exit_price, qty, avg_price) -> str:
@@ -1993,6 +2267,13 @@ def send_daily_summary(positions: dict):
     lines.append("## 3. 오늘 집계")
     lines.append(f"- 매수 {daily_buys}회 / 손절 {daily_stop_losses}회 / 실현 순손익 {daily_realized_pnl_krw:+,.0f}원")
     lines.append(f"- 1차 익절은 ATR 기반 동적 기준 · 1차 익절 후 본절 잠금 +{BEP_LOCK_PCT}%")
+    lines.append("")
+    lines.append("## 4. 청산 사유별 성과(오늘)")
+    try:
+        exit_stats = summarize_exit_log(since=today_str)
+        lines.extend(format_exit_reason_summary(exit_stats))
+    except Exception as e:
+        lines.append(f"- 청산 사유 집계 실패: {type(e).__name__}: {e}")
 
     body = "\n".join(lines)
     path = daily_summary_path(today_str)
@@ -2332,6 +2613,7 @@ DEFINITE_REJECTION_CODES = {
     "invalid_price_bid", "invalid_price_ask",
     "market_does_not_exist",
     "jwt_verification", "expired_access_key", "no_authorization_i_p", "out_of_scope",
+    "too_many_requests",   # 429 = 거래소가 요청을 거절해 주문이 생성되지 않음 → 잠금 대신 다음 순회 재시도
 }
 
 
@@ -2415,32 +2697,162 @@ def _signed_headers(params: dict) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def upbit_api_call(method: str, path: str, params: dict = None):
-    """업비트 REST를 JWT 서명으로 직접 호출 (identifier 전송·조회 경로). 실패 시 예외.
+def _request_exceptions() -> tuple:
+    """requests 예외 클래스들을 안전하게 모은다(테스트 스텁 requests에는 없을 수 있음)."""
+    excs = [OSError]   # 요청 라이브러리 예외는 대개 IOError(OSError)를 상속한다
+    for name in ("RequestException", "Timeout", "ConnectionError"):
+        cls = getattr(requests, name, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException) and cls not in excs:
+            excs.append(cls)
+    return tuple(excs)
 
-    pyupbit은 identifier를 주문에 실을 수 없고 내부에서 예외를 삼키므로,
-    주문·식별자 조회는 이 경로로 호출해 실제 요청에 identifier가 포함되게 한다.
+
+REQUEST_EXCEPTIONS = _request_exceptions()
+
+
+def _api_sleep(seconds: float) -> None:
+    """스로틀·백오프 대기. 테스트에서는 API_SLEEP_FN 교체로 실제 대기를 생략한다."""
+    try:
+        API_SLEEP_FN(max(0.0, float(seconds)))
+    except Exception:
+        pass
+
+
+class ApiThrottle:
+    """업비트 계정 API 호출 간격 제한 + 429 쿨다운(간단 스로틀러).
+
+    업비트는 계정 API 호출을 초당 기준으로 제한하고 넘으면 429(too_many_requests)를 돌려준다.
+    주문·조회가 한 순회에 몰려 나가므로 호출 사이 최소 간격(기본 0.12초 ≈ 8회/초)을 두고,
+    429를 받으면 Retry-After(있으면) 또는 API_RATE_LIMIT_COOLDOWN_SEC 만큼 모든 호출을 쉰다.
+    """
+
+    def __init__(self, min_interval: float = None):
+        self.min_interval = max(0.0, float(API_MIN_INTERVAL_SEC if min_interval is None else min_interval))
+        self._last = 0.0
+        self._cooldown_until = 0.0
+        self._lock = threading.Lock()
+
+    def wait(self) -> float:
+        """다음 호출까지 필요한 시간을 기다리고, 기다린 시간을 돌려준다."""
+        with self._lock:
+            now = time.monotonic()
+            target = max(self._last + self.min_interval, self._cooldown_until)
+            delay = max(0.0, target - now)
+            self._last = now + delay
+        if delay > 0:
+            _api_sleep(delay)
+        return delay
+
+    def note_rate_limited(self, retry_after=None) -> float:
+        """429 응답 후 전역 쿨다운을 건다. 실제로 쉬게 될 시간(초)을 돌려준다."""
+        delay = float(API_RATE_LIMIT_COOLDOWN_SEC)
+        try:
+            if retry_after not in (None, ""):
+                delay = max(delay, min(float(API_RETRY_MAX_SLEEP_SEC), float(retry_after)))
+        except Exception:
+            pass
+        with self._lock:
+            self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+        return delay
+
+    def reset(self) -> None:
+        """테스트·수동 복구용 상태 초기화."""
+        with self._lock:
+            self._last = 0.0
+            self._cooldown_until = 0.0
+
+
+API_THROTTLE = ApiThrottle()
+
+
+def _api_error_body(name: str, message: str) -> dict:
+    """업비트 오류 응답과 같은 모양의 dict(호출부가 error.name으로 분기한다)."""
+    return {"error": {"name": name, "message": message}}
+
+
+def _response_status(resp) -> int:
+    try:
+        return int(getattr(resp, "status_code", 200) or 200)
+    except Exception:
+        return 200
+
+
+def _retry_after_header(resp):
+    headers = getattr(resp, "headers", None)
+    try:
+        return headers.get("Retry-After") if headers else None
+    except Exception:
+        return None
+
+
+def upbit_api_call(method: str, path: str, params: dict = None):
+    """업비트 REST를 JWT 서명으로 직접 호출 (identifier 전송·조회 경로).
+
+    - 호출 전 API_THROTTLE로 최소 간격을 지켜 429를 예방한다.
+    - 조회(GET)는 429·5xx·네트워크 오류·본문 파싱 실패를 짧은 백오프로 재시도한다(멱등).
+    - 주문(POST)·취소(DELETE)는 429(거래소가 요청을 거절한 응답)일 때만 재시도한다.
+      타임아웃·연결 끊김은 '접수 여부 불명'이므로 재전송하지 않고 예외로 올려 uncertain 잠금을 타게 한다.
+    - pyupbit은 identifier를 주문에 실을 수 없고 내부에서 예외를 삼키므로 주문·식별자 조회는 이 경로를 쓴다.
     """
     params = {k: v for k, v in (params or {}).items() if v is not None}
     if API_CALL_TRANSPORT is not None:   # 테스트/모의 주입
         return API_CALL_TRANSPORT(str(method).lower(), path, dict(params))
     if not (ACCESS_KEY and SECRET_KEY):
         raise RuntimeError("업비트 API 키(UPBIT_ACCESS_KEY/UPBIT_SECRET_KEY)가 없어 직접 호출할 수 없습니다")
-    headers = _signed_headers(params)
-    headers.setdefault("Accept", "application/json")
-    url = f"{UPBIT_API_BASE}{path}"
     method = str(method).lower()
-    if method == "get":
-        resp = requests.get(url, params=params, headers=headers, timeout=API_REQUEST_TIMEOUT)
-    elif method == "delete":
-        resp = requests.delete(url, params=params, headers=headers, timeout=API_REQUEST_TIMEOUT)
-    else:
-        headers.setdefault("Content-Type", "application/json")
-        resp = requests.post(url, data=json.dumps(params), headers=headers, timeout=API_REQUEST_TIMEOUT)
-    try:
-        return resp.json()
-    except Exception:
-        return {}
+    idempotent = method == "get"
+    attempts = API_MAX_RETRIES + 1
+    url = f"{UPBIT_API_BASE}{path}"
+    for attempt in range(attempts):
+        if attempt > 0:
+            _api_sleep(min(API_RETRY_MAX_SLEEP_SEC, API_BACKOFF_BASE_SEC * (2 ** (attempt - 1))))
+        API_THROTTLE.wait()
+        headers = _signed_headers(params)   # 요청마다 새 nonce 서명
+        headers.setdefault("Accept", "application/json")
+        try:
+            if method == "get":
+                resp = requests.get(url, params=params, headers=headers, timeout=API_REQUEST_TIMEOUT)
+            elif method == "delete":
+                resp = requests.delete(url, params=params, headers=headers, timeout=API_REQUEST_TIMEOUT)
+            else:
+                headers.setdefault("Content-Type", "application/json")
+                resp = requests.post(url, data=json.dumps(params), headers=headers, timeout=API_REQUEST_TIMEOUT)
+        except REQUEST_EXCEPTIONS as e:
+            if idempotent and attempt < attempts - 1:
+                print(f"[API재시도] {method.upper()} {path} 네트워크 오류({type(e).__name__}: {e}) → "
+                      f"재시도 {attempt + 1}/{API_MAX_RETRIES}")
+                continue
+            raise
+        status = _response_status(resp)
+        if status == 429:
+            delay = API_THROTTLE.note_rate_limited(_retry_after_header(resp))
+            if attempt < attempts - 1:
+                print(f"[API제한] {method.upper()} {path} 429(호출 제한) → {delay:.2f}초 대기 후 재시도 "
+                      f"{attempt + 1}/{API_MAX_RETRIES}")
+                continue
+            print(f"[API제한] {method.upper()} {path} 429 재시도 한도 초과 → 요청 거절로 처리(중복 전송 없음)")
+            return _api_error_body("too_many_requests", "업비트 호출 제한(429) — 재시도 한도 초과")
+        if status >= 500:
+            if idempotent and attempt < attempts - 1:
+                print(f"[API재시도] {method.upper()} {path} 서버오류 {status} → 재시도 {attempt + 1}/{API_MAX_RETRIES}")
+                continue
+            # 5xx는 주문이 살아 있을 수 있다(접수 여부 불명) → 예외로 올려 uncertain 잠금 경로로 보낸다
+            raise RuntimeError(f"업비트 서버 오류 {status}: {path}")
+        try:
+            body = resp.json()
+        except Exception as e:
+            if idempotent and attempt < attempts - 1:
+                print(f"[API재시도] {method.upper()} {path} 응답 파싱 실패({type(e).__name__}) → "
+                      f"재시도 {attempt + 1}/{API_MAX_RETRIES}")
+                continue
+            print(f"[API파싱오류] {method.upper()} {path} 응답을 JSON으로 해석할 수 없음({type(e).__name__}: {e})")
+            return {}
+        if isinstance(body, dict) and body.get("error"):
+            err = body.get("error")
+            name = str(err.get("name") or "") if isinstance(err, dict) else str(err)
+            print(f"[API오류] {method.upper()} {path} status={status} error={name}")
+        return body
+    return {}
 
 
 def _client_accepts_kwarg(method_name: str, kwarg: str) -> bool:
@@ -3775,10 +4187,14 @@ def has_depth_for_order(metrics: dict | None, order_krw: float,
 
 
 def compute_vwap_15m(df) -> float | None:
-    """확정 15분봉 기준 VWAP(원) = sum(typical_price × volume) / sum(volume).
+    """최근 24시간 15분봉의 '확정봉' 기준 VWAP(원) = sum(대표가 × 거래량) / sum(거래량).
 
-    typical_price = (고가 + 저가 + 종가) / 3. 마지막 봉(형성 중)은 제외한다.
-    봉이 부족하거나 거래량 합이 0이면 None → 호출부는 '계산 불가 시 안전 패스'로 처리한다.
+    - 대표가(typical_price) = (고가 + 저가 + 종가) / 3, 거래량은 그 15분봉의 volume.
+    - 계산 범위: OHLCV_15M_COUNT(96봉 = 24시간) 요청분 중 **마지막(형성 중) 봉을 뺀 확정봉**만 쓴다
+      → 실제로는 최대 95봉(최대 23시간 45분) 구간이다. '당일' VWAP이 아니라 '최근 24시간' VWAP이다.
+    - 함수명은 과거 '당일 VWAP' 이름을 그대로 둔다(기존 호출·테스트 호환). 실제 범위는 위와 같다.
+    - 확정봉이 VWAP_MIN_BARS+1개 미만이거나 거래량 합이 0·비정상이면 None.
+      호출부(트랙 A)는 None을 '진입 보류(fail-closed)'로 처리한다 — 평단을 모르면 'VWAP 위'를 단정하지 않는다.
     """
     try:
         highs = [float(v) for v in list(df["high"])]
@@ -3804,6 +4220,10 @@ def compute_vwap_15m(df) -> float | None:
         return None
     vwap = pv / vv
     return vwap if is_finite_price(vwap) else None
+
+
+# 명칭 명확화용 별칭(계산 범위는 '최근 24시간' — 함수 본문은 위와 동일)
+compute_vwap_24h = compute_vwap_15m
 
 
 def is_night_defense_window(now: datetime | None = None) -> bool:
@@ -3995,7 +4415,9 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
             vwap = compute_vwap_15m(df)
             cur_now = float(df["close"].iloc[-1]) if len(df) else 0.0
             if vwap is None:
-                print(f"[VWAP스킵] {ticker} VWAP 계산 불가(확정봉 부족·거래량 0) → 기존 필터로 진행")
+                # 평단(VWAP)을 모르는 상태에서 'VWAP 위'를 단정할 수 없다 → 트랙 A 진입 보류(fail-closed)
+                print(f"[VWAP스킵] {ticker} VWAP 계산 불가(확정봉 부족·거래량 0) → 트랙 A 진입 보류")
+                continue
             elif not is_finite_price(cur_now):
                 # NaN·0 현재가는 모든 비교가 False라 'VWAP 위'로 통과된다 → 트랙 A 진입 보류(fail-closed)
                 print(f"[시세비정상] {ticker} 현재가 {cur_now!r} → VWAP 비교 불가로 트랙 A 진입 보류")

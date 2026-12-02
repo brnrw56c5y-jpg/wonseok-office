@@ -3295,6 +3295,336 @@ def test_vwap_nan_current_price_blocks_entry_upbit():
     assert "[시세비정상]" in out, out[-400:]
 
 
+def test_vwap_none_blocks_track_a_entry_upbit():
+    """VWAP 계산 불가(None·거래량 0)는 '안전 패스'가 아니라 트랙 A 진입 보류(fail-closed)"""
+    reset()
+    series = ([100 + i * 1.0 for i in range(50)]
+              + [150.0, 147.0, 146.0, 149.0, 152.0, 155.0, 158.0, 160.0, 161.5, 162.5])
+    price = series[-1]
+    # ① 대조군: 같은 봉에서 거래량이 정상이면 VWAP이 계산돼 [VWAP위]까지 간다
+    fake = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake
+    restore = _scan_stubs("KRW-VN", series, price)
+    try:
+        control = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-VN"]))
+    finally:
+        restore()
+    assert "[VWAP위]" in control, f"대조군이 VWAP 판단까지 가지 못함: {control[-400:]}"
+
+    # ② 거래량 0 → VWAP None → 진입 보류(매수 없음)
+    reset()
+    zero_vol = BarsDF(series)
+    zero_vol["volume"] = FakeClose([0.0] * len(series))
+    fake2 = FakeUpbit(cash=1_000_000.0, price=price)
+    up.upbit = fake2
+    restore = _scan_stubs("KRW-VN", series, price)
+    _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: zero_vol
+    try:
+        out = capture_stdout(lambda: up.scan_and_buy({}, {}, 1_000_000, tickers=["KRW-VN"]))
+    finally:
+        restore()
+    assert not [c for c in fake2.account_calls if isinstance(c, tuple) and c[0] == "buy"], \
+        f"VWAP 계산 불가인데 트랙 A 매수함: {fake2.account_calls}"
+    assert "[VWAP스킵]" in out and "[VWAP위]" not in out, out[-400:]
+    assert "진입 보류" in out, out[-400:]
+    # 계산 범위 명칭 명확화용 별칭은 같은 함수여야 한다(기존 이름 호환 유지)
+    assert up.compute_vwap_24h is up.compute_vwap_15m, "compute_vwap_24h 별칭이 원본과 다름"
+
+
+def test_krw_tick_size_and_rounding_upbit():
+    """원화 호가 단위(2025-07-31 현행 표)와 반올림/올림이 업비트 규격과 일치하는지"""
+    reset()
+    cases = [
+        (2_500_000, 1_000.0), (2_000_000, 1_000.0), (1_000_000, 1_000.0), (999_999, 500.0),
+        (500_000, 500.0), (100_000, 100.0), (99_999, 50.0), (50_000, 50.0), (10_000, 10.0),
+        (9_999, 5.0), (5_000, 5.0), (4_999, 1.0), (1_000, 1.0), (550, 1.0), (100, 1.0),
+        (99.9, 0.1), (15, 0.1), (10, 0.1), (9.99, 0.01), (1, 0.01), (0.5, 0.001),
+        (0.05, 0.0001), (0.005, 0.00001), (0.0005, 0.000001), (0.00005, 0.0000001),
+    ]
+    for price, want in cases:
+        got = up.get_krw_tick_size(price)
+        assert abs(got - want) < 1e-12, f"{price:,}원 호가 단위 {got} (기대 {want})"
+    # 0·음수·NaN은 가장 촘촘한 단위(유효 호가 보장)
+    for bad in (0, -1, float("nan"), float("inf")):
+        assert up.get_krw_tick_size(bad) == 1e-08, f"비정상 가격 {bad!r} 호가 단위"
+
+    # 반올림(기본) / 올림(up=True)
+    assert up.round_krw_price(15.04) == 15.0, up.round_krw_price(15.04)
+    assert up.round_krw_price(15.06) == 15.1, up.round_krw_price(15.06)
+    assert up.round_krw_price(15.01, up=True) == 15.1, up.round_krw_price(15.01, up=True)
+    assert up.round_krw_price(550.5) == 551.0, up.round_krw_price(550.5)
+    assert up.round_krw_price(1_234_567) == 1_235_000.0, up.round_krw_price(1_234_567)
+    assert up.round_krw_price(1_234_100) == 1_234_000.0, up.round_krw_price(1_234_100)
+    assert up.round_krw_price(1_234_100, up=True) == 1_235_000.0, up.round_krw_price(1_234_100, up=True)
+    assert up.round_krw_price(0) == 0.0 and up.round_krw_price(float("nan")) == 0.0
+    # 결과는 항상 그 가격대 호가 단위의 배수(지정가 invalid_price_* 회귀 방지)
+    for price in (15.03, 550.7, 1_055.5, 12_345.6, 123_456.7, 987_654.3, 0.0432, 0.0000432):
+        for up_flag in (False, True):
+            r = up.round_krw_price(price, up=up_flag)
+            tick = up.get_krw_tick_size(price)
+            assert abs((r / tick) - round(r / tick)) < 1e-6, f"{price} → {r} (tick {tick}) 배수 아님"
+    # 기존 트레일링용 보수적 내림은 그대로(청산 트리거 동작 불변)
+    assert up.floor_to_upbit_tick(1_055.0) == 1_050.0, up.floor_to_upbit_tick(1_055.0)
+    assert up.floor_to_upbit_tick(1_234_567.0) == 1_230_000.0, up.floor_to_upbit_tick(1_234_567.0)
+
+
+class _HttpResp:
+    """requests.Response 최소 흉내(상태·본문·Retry-After)"""
+
+    def __init__(self, status=200, body=None, headers=None, json_error=None):
+        self.status_code = status
+        self._body = body
+        self.headers = headers or {}
+        self._json_error = json_error
+
+    def json(self):
+        if self._json_error is not None:
+            raise self._json_error
+        return self._body
+
+
+class _FakeHttp:
+    """requests 모듈 대체(호출 순서대로 응답·예외를 돌려준다)"""
+
+    class RequestException(Exception):
+        pass
+
+    def __init__(self, seq):
+        self.seq = list(seq)
+        self.calls = []
+
+    def _next(self, method, params):
+        self.calls.append((method, dict(params or {})))
+        item = self.seq.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        return self._next("get", params)
+
+    def post(self, url, data=None, headers=None, timeout=None):
+        return self._next("post", json.loads(data or "{}"))
+
+    def delete(self, url, params=None, headers=None, timeout=None):
+        return self._next("delete", params)
+
+
+def _api_test_env(fake_http):
+    """upbit_api_call 테스트용 환경(실제 대기·서명·네트워크 없음). 반환값은 restore 함수."""
+    old = {"requests": up.requests, "signed": up._signed_headers, "sleep": up.API_SLEEP_FN,
+           "throttle": up.API_THROTTLE, "ak": up.ACCESS_KEY, "sk": up.SECRET_KEY}
+    delays = []
+    up.requests = fake_http
+    up._signed_headers = lambda params: {}
+    up.API_SLEEP_FN = lambda s: delays.append(float(s))
+    up.API_THROTTLE = up.ApiThrottle(0.0)
+    up.ACCESS_KEY = "test-access"
+    up.SECRET_KEY = "test-secret"
+
+    def restore():
+        up.requests = old["requests"]
+        up._signed_headers = old["signed"]
+        up.API_SLEEP_FN = old["sleep"]
+        up.API_THROTTLE = old["throttle"]
+        up.ACCESS_KEY = old["ak"]
+        up.SECRET_KEY = old["sk"]
+    return restore, delays
+
+
+def test_api_throttle_interval_and_429_cooldown_upbit():
+    """스로틀러: 호출 간 최소 간격을 지키고 429 쿨다운을 건다"""
+    reset()
+    old_sleep = up.API_SLEEP_FN
+    delays = []
+    up.API_SLEEP_FN = lambda s: delays.append(float(s))
+    try:
+        th = up.ApiThrottle(0.12)
+        assert th.wait() == 0.0, "첫 호출인데 대기함"
+        assert th.wait() > 0.0, "연속 호출인데 최소 간격을 지키지 않음"
+        assert delays and abs(delays[-1] - 0.12) < 0.05, delays
+        th.reset()
+        cooldown = th.note_rate_limited("0.5")
+        assert cooldown >= 0.5, cooldown
+        assert th.wait() > 0.0, "429 쿨다운이 다음 호출에 적용되지 않음"
+        th2 = up.ApiThrottle(0.0)
+        assert th2.note_rate_limited("9999") <= up.API_RETRY_MAX_SLEEP_SEC, "Retry-After 상한 미적용"
+    finally:
+        up.API_SLEEP_FN = old_sleep
+
+
+def test_upbit_api_call_retries_transient_and_never_resends_timeout_order_upbit():
+    """GET는 429·파싱 실패를 백오프 재시도, POST는 429만 재시도하고 타임아웃은 재전송하지 않는다"""
+    reset()
+    # ① GET 429 → 재시도 → 성공
+    http = _FakeHttp([
+        _HttpResp(429, {"error": {"name": "too_many_requests"}}, headers={"Retry-After": "0"}),
+        _HttpResp(200, {"uuid": "u-1", "state": "wait"}),
+    ])
+    restore, delays = _api_test_env(http)
+    try:
+        body = up.upbit_api_call("get", "/v1/order", {"identifier": "SUB-B-1"})
+    finally:
+        restore()
+    assert body.get("uuid") == "u-1", body
+    assert len(http.calls) == 2, f"429 후 재시도하지 않음: {http.calls}"
+    assert delays, "429 백오프·쿨다운 대기가 없음"
+
+    # ② GET 응답 본문 파싱 실패 → 재시도 → 성공
+    http = _FakeHttp([
+        _HttpResp(200, None, json_error=ValueError("Expecting value")),
+        _HttpResp(200, {"uuid": "u-2"}),
+    ])
+    restore, _ = _api_test_env(http)
+    try:
+        body = up.upbit_api_call("get", "/v1/orders/open")
+    finally:
+        restore()
+    assert body.get("uuid") == "u-2", body
+    assert len(http.calls) == 2, http.calls
+
+    # ③ POST 429(거래소 거절)는 재시도하되, 한도를 넘으면 명시적 거절명을 돌려준다
+    http = _FakeHttp([_HttpResp(429, {"error": {"name": "too_many_requests"}}) for _ in range(3)])
+    restore, _ = _api_test_env(http)
+    try:
+        body = up.upbit_api_call("post", "/v1/orders", {"market": "KRW-BTC"})
+    finally:
+        restore()
+    assert body["error"]["name"] == "too_many_requests", body
+    assert len(http.calls) == 1 + up.API_MAX_RETRIES, http.calls
+    assert up.is_definite_order_rejection(body) is True, "429를 명시적 거절로 보지 않음(불필요한 잠금 위험)"
+
+    # ④ POST 타임아웃 = 접수 여부 불명 → 재전송 금지(중복 주문 방지)
+    http = _FakeHttp([OSError("read timeout")])
+    restore, _ = _api_test_env(http)
+    try:
+        raised = False
+        try:
+            up.upbit_api_call("post", "/v1/orders", {"market": "KRW-BTC"})
+        except OSError:
+            raised = True
+        assert raised, "POST 타임아웃을 빈 응답으로 삼킴"
+    finally:
+        restore()
+    assert len(http.calls) == 1, f"타임아웃 주문을 재전송함: {len(http.calls)}회"
+
+    # ⑤ POST 응답 파싱 실패는 재시도 없이 {} (호출부 uncertain 잠금 경로)
+    http = _FakeHttp([_HttpResp(200, None, json_error=ValueError("bad json"))])
+    restore, _ = _api_test_env(http)
+    try:
+        body = up.upbit_api_call("post", "/v1/orders", {"market": "KRW-BTC"})
+    finally:
+        restore()
+    assert body == {}, body
+    assert len(http.calls) == 1, http.calls
+
+
+def test_query_order_by_intent_retries_transient_parse_error_upbit():
+    """pyupbit 주문조회 JSONDecodeError 같은 일시 오류는 재시도해 주문을 찾아낸다"""
+    reset()
+    calls = {"n": 0}
+
+    class FlakyClient:
+        def get_order(self, identifier=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ValueError("Expecting value: line 1 column 1 (char 0)")
+            return {"uuid": "u-flaky", "identifier": identifier, "state": "wait",
+                    "volume": "10", "executed_volume": "0", "remaining_volume": "10"}
+
+    old_sleep = up.API_SLEEP_FN
+    up.API_SLEEP_FN = lambda s: None
+    up.upbit = FlakyClient()
+    try:
+        row = up.query_order_by_intent("SUB-B-KRW-BTC-1")
+    finally:
+        up.API_SLEEP_FN = old_sleep
+    assert row and row.get("uuid") == "u-flaky", f"일시 오류 재시도로 주문을 찾지 못함: {row}"
+    assert calls["n"] == 2, calls
+
+
+def test_exit_reason_summary_upbit():
+    """청산 로그를 사유별 건수·승률·순손익으로 집계하고 가짜 티커는 제외한다"""
+    reset()
+    entries = [
+        {"ticker": "KRW-BTC", "reason": "트레일링 +3.20%", "net_krw": 1500.0, "net_pct": 3.2,
+         "ts": "2026-12-02 01:00:00"},
+        {"ticker": "KRW-XRP", "reason": "손절 -2.50%", "net_krw": -500.0, "net_pct": -2.5,
+         "ts": "2026-12-02 02:00:00"},
+        {"ticker": "KRW-SOL", "reason": "시간청산-고점미달 -0.30%", "net_krw": -30.0, "net_pct": -0.3,
+         "ts": "2026-12-02 03:00:00"},
+        {"ticker": "KRW-VANA", "reason": "기회비용회전-45m +0.56%", "net_krw": 143.0, "net_pct": 0.56,
+         "ts": "2026-12-02 04:00:00"},
+        {"ticker": "KRW-ENSO", "reason": "목표익절 +5.00%", "net_krw": 800.0, "net_pct": 5.0,
+         "ts": "2026-12-02 05:00:00"},
+        # 테스트·모의 실행이 남긴 가짜 티커 → 제외
+        {"ticker": "KRW-X2", "reason": "트레일링 +2.00%", "net_krw": 9999.0, "net_pct": 2.0},
+        {"ticker": "KRW-S", "reason": "손절 -3.00%", "net_krw": -310.0, "net_pct": -3.0},
+        {"ticker": "KRW-MISS", "reason": "손절", "net_krw": -1.0},
+    ]
+    stats = up.summarize_exit_log(entries=entries)
+    assert stats["total"] == 5, stats
+    assert stats["wins"] == 3, stats
+    assert abs(stats["win_rate"] - 60.0) < 1e-9, stats
+    assert abs(stats["net_krw"] - 1913.0) < 1e-6, stats
+    assert abs(stats["avg_net_krw"] - 1913.0 / 5) < 1e-6, stats
+    assert stats["skipped_fake"] == 3, stats
+    labels = {g["reason"]: g for g in stats["by_reason"]}
+    assert set(labels) == {"트레일링", "하드손절", "60분 시간청산", "기회비용회전", "목표익절"}, labels
+    assert labels["하드손절"]["count"] == 1 and labels["하드손절"]["wins"] == 0, labels["하드손절"]
+    assert abs(labels["트레일링"]["net_krw"] - 1500.0) < 1e-9, labels["트레일링"]
+    # since 필터(문자열 비교, KST 표기)
+    only_later = up.summarize_exit_log(entries=entries, since="2026-12-02 04:00:00")
+    assert only_later["total"] == 2, only_later
+    # include_fake=True면 가짜 티커도 포함
+    assert up.summarize_exit_log(entries=entries, include_fake=True)["total"] == 8
+    # 손익이 비정상(NaN·문자)인 행은 건너뛴다
+    broken = up.summarize_exit_log(entries=[{"ticker": "KRW-BTC", "reason": "트레일링", "net_krw": "nan"},
+                                            {"ticker": "KRW-BTC", "reason": "트레일링", "net_krw": "x"}])
+    assert broken["total"] == 0 and broken["skipped_invalid"] == 2, broken
+    # 빈 로그·사유 분류
+    assert up.summarize_exit_log(entries=[]) == {
+        "total": 0, "wins": 0, "win_rate": 0.0, "net_krw": 0.0, "avg_net_krw": 0.0,
+        "avg_net_pct": 0.0, "by_reason": [], "skipped_fake": 0, "skipped_invalid": 0}
+    assert up.classify_exit_reason("하드손절? 아니고 손절 -2.5%") == "하드손절"
+    assert up.classify_exit_reason("") == "기타"
+    lines = up.format_exit_reason_summary(stats)
+    assert any("트레일링" in ln for ln in lines), lines
+    assert "청산 기록 없음" in up.format_exit_reason_summary(up.summarize_exit_log(entries=[]))[0]
+
+
+def test_daily_summary_includes_exit_reason_section_upbit():
+    """일일정산 파일 4장에 오늘의 청산 사유별 성과가 들어간다"""
+    reset()
+    tmp = tempfile.mkdtemp(prefix="upbit_daily_exit_")
+    old_log = up.LOG_DIR
+    old_dry = up.DRY_RUN
+    up.LOG_DIR = pathlib.Path(tmp)
+    up.DRY_RUN = True
+    today = up.now_kst().strftime("%Y-%m-%d")
+    try:
+        with open(pathlib.Path(tmp) / "upbit_exit_log.jsonl", "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": f"{today} 01:10:00", "ticker": "KRW-VANA",
+                                "reason": "트레일링 +3.10%", "net_krw": 120.0, "net_pct": 3.1},
+                               ensure_ascii=False) + "\n")
+            f.write(json.dumps({"ts": f"{today} 02:10:00", "ticker": "KRW-ENSO",
+                                "reason": "손절 -2.50%", "net_krw": -410.0, "net_pct": -2.5},
+                               ensure_ascii=False) + "\n")
+            f.write(json.dumps({"ts": f"{today} 03:10:00", "ticker": "KRW-X2",
+                                "reason": "트레일링 +9.99%", "net_krw": 8888.0, "net_pct": 9.99},
+                               ensure_ascii=False) + "\n")
+        out = capture_stdout(lambda: up.send_daily_summary({}))
+        body = up.daily_summary_path(today).read_text(encoding="utf-8")
+    finally:
+        up.LOG_DIR = old_log
+        up.DRY_RUN = old_dry
+    assert "## 4. 청산 사유별 성과(오늘)" in body, body[-500:]
+    assert "총 2건" in body and "승률 50.0%" in body, body[-500:]
+    assert "트레일링: 1건" in body and "하드손절: 1건" in body, body[-500:]
+    assert "8,888" not in body, "테스트 가짜 티커 수익이 일일정산에 섞임"
+    assert "[일일정산]" in out, out[-300:]
+
+
 if __name__ == "__main__":
     tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
         ("⑬ cancel_wait을 잔량 0으로 보지 않음", test_cancel_wait_is_not_zero_remaining),
@@ -3426,6 +3756,14 @@ if __name__ == "__main__":
         ("㉓ KRW 행 누락 → 완전 스냅샷 아님", test_balance_missing_krw_row_marks_snapshot_incomplete_upbit),
         ("㉓ KRW만 있는 정상 응답은 잔고 0 정리 유지", test_balance_krw_only_response_still_clears_sold_coin_upbit),
         ("㉓ 잔고 대사 필드 비정상 → None(알 수 없음)", test_exchange_holding_qty_rejects_invalid_row_fields_upbit),
+        ("㉔ VWAP 계산 불가 → 트랙 A 진입 보류(fail-closed)", test_vwap_none_blocks_track_a_entry_upbit),
+        ("㉔ 원화 호가 단위·정밀 반올림/올림", test_krw_tick_size_and_rounding_upbit),
+        ("㉔ API 스로틀 간격·429 쿨다운", test_api_throttle_interval_and_429_cooldown_upbit),
+        ("㉔ API 재시도: GET만 백오프·POST 타임아웃 미재전송",
+         test_upbit_api_call_retries_transient_and_never_resends_timeout_order_upbit),
+        ("㉔ identifier 조회 일시 파싱 오류 재시도", test_query_order_by_intent_retries_transient_parse_error_upbit),
+        ("㉔ 청산 사유별 건수·승률·순손익 집계(가짜 티커 제외)", test_exit_reason_summary_upbit),
+        ("㉔ 일일정산 4장 청산 사유별 성과", test_daily_summary_includes_exit_reason_section_upbit),
     ]
     for name, fn in tests:
         check(name, fn)
