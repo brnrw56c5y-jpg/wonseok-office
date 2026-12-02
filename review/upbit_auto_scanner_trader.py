@@ -3883,7 +3883,10 @@ def fetch_time_exit_trend(ticker: str, cur_price: float = None, now_ts: float = 
             snap["dead"] = bool((not snap["ema_alive"]) and (not snap.get("volume_ok")))
         return snap
     try:
+        # 공용 스로틀을 경유해 분당 6회 수준의 공개 봉 조회도 429 예방 간격을 지킨다(안전장치 일관성)
+        API_THROTTLE.wait()
         df5 = pyupbit.get_ohlcv(ticker, interval="minute5", count=TIME_EXIT_TREND_EMA_LEN + 10)
+        API_THROTTLE.wait()
         df15 = pyupbit.get_ohlcv(ticker, interval="minute15", count=TIME_EXIT_TREND_EMA_LEN + 5)
     except Exception as e:
         print(f"[추세스냅샷] {ticker} 5분/15분봉 조회 실패({type(e).__name__}: {e}) → 시간청산은 기존 60분 규칙만 적용")
