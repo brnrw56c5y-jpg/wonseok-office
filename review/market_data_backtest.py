@@ -518,7 +518,7 @@ def run_intraday_grid(frames):
 def run():
     DATA.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
-    errors, results, coverage = [], [], {}
+    errors, results, coverage, swing_grids = [], [], {}, {}
     try:
         end = latest_krx_date()
     except Exception as exc:
@@ -549,7 +549,7 @@ def run():
                 min_turnover=3_000_000_000
             )
             results.append(s)
-            pd.DataFrame(t).to_csv(OUT / "krx_swing_trades.csv", index=False)
+            swing_grids["KRX_DAILY_SWING"] = run_swing_grid(\n                krx_frames, "KRX_DAILY_SWING", 0.0040, 0.0015,\n                min_turnover=3_000_000_000\n            )\n            pd.DataFrame(t).to_csv(OUT / "krx_swing_trades.csv", index=False)
             pd.DataFrame(e).to_csv(OUT / "krx_swing_equity.csv", index=False)
         coverage["krx_daily_symbols"] = len(krx_frames)
     except Exception as exc:
@@ -577,23 +577,20 @@ def run():
                 daily_frames, "UPBIT_DAILY_SWING", 0.0030, 0.0015
             )
             results.append(s)
-            pd.DataFrame(t).to_csv(OUT / "upbit_swing_trades.csv", index=False)
+            swing_grids["UPBIT_DAILY_SWING"] = run_swing_grid(\n                daily_frames, "UPBIT_DAILY_SWING", 0.0030, 0.0015\n            )\n            pd.DataFrame(t).to_csv(OUT / "upbit_swing_trades.csv", index=False)
             pd.DataFrame(e).to_csv(OUT / "upbit_swing_equity.csv", index=False)
-        intraday = run_upbit_intraday(intraday_frames)
-        coverage["upbit_daily_symbols"] = len(daily_frames)
+        intraday = run_upbit_intraday(intraday_frames)\n        intraday_grid = run_intraday_grid(intraday_frames) if intraday_frames else {}\n        coverage["upbit_daily_symbols"] = len(daily_frames)
         coverage["upbit_5m_symbols"] = len(intraday_frames)
     except Exception as exc:
         errors.append(f"UPBIT:{type(exc).__name__}:{exc}")
-        intraday = {}
-        coverage["upbit_daily_symbols"] = 0
+        intraday = {}\n        intraday_grid = {}\n        coverage["upbit_daily_symbols"] = 0
         coverage["upbit_5m_symbols"] = 0
 
     report = {
         "generated_at_kst": datetime.now(KST).isoformat(),
         "latest_krx_session": end,
         "daily_swing": results,
-        "upbit_5m_intraday": intraday,
-        "data_coverage": coverage,
+        "upbit_5m_intraday": intraday,\n        "swing_parameter_search": swing_grids,\n        "upbit_5m_parameter_search": intraday_grid,\n        "data_coverage": coverage,
         "errors": errors,
         "methodology": {
             "history": "up to 1,100 calendar days; current top-12 market-cap stocks per KOSPI/KOSDAQ and top-8 Upbit KRW pairs",
