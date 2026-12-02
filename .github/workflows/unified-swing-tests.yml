@@ -24,17 +24,22 @@ jobs:
         working-directory: review
         run: python -m unittest -v test_unified_swing_core.py test_market_data_backtest.py
       - name: Run existing NH safety regression suite
+        if: always()
         working-directory: review
         run: python test_bot_safety.py
       - name: Run existing NH hardening regression suite
+        if: always()
         working-directory: review
         run: python test_nh_hardening.py
       - name: Run existing Upbit hardening regression suite
+        if: always()
         working-directory: review
         run: python test_upbit_hardening.py
       - name: Run existing NXT isolated regression suite
+        if: always()
         working-directory: review
         run: python -m unittest -v test_nh_nxt_afterhours.py
       - name: Run existing Upbit lead-lag regression suite
+        if: always()
         working-directory: review
         run: python -m unittest -v test_upbit_lead_lag_scalper.py
