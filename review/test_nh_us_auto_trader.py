@@ -452,21 +452,34 @@ class TestEntryDecision(unittest.TestCase):
         self.assertEqual(d.reason, us.REJECT_MAX_POS)
 
     def test_halted_state_blocks(self):
-        st = us.RiskState()
+        # 같은 ET 거래일의 중단 상태는 그대로 차단되어야 한다(일일 초기화는 날짜가 바뀔 때만).
+        st = us.RiskState(trade_date=us.trade_date_et(self.NOW))
         st.halt("테스트 중단")
         d = self.evaluate(state=st)
         self.assertEqual(d.reason, us.REJECT_HALT)
 
     def test_daily_entry_limit(self):
-        st = us.RiskState()
+        st = us.RiskState(trade_date=us.trade_date_et(self.NOW))
         st.entries = us.MAX_DAILY_BUYS
         self.assertEqual(self.evaluate(state=st).reason, us.REJECT_HALT)
 
     def test_quote_failures_block(self):
-        st = us.RiskState()
+        st = us.RiskState(trade_date=us.trade_date_et(self.NOW))
         for _ in range(us.MAX_QUOTE_FAILURES):
             st.register_quote_failure()
         self.assertEqual(self.evaluate(state=st).reason, us.REJECT_HALT)
+
+    def test_new_et_day_rolls_state_before_entry(self):
+        """전날 halt·진입 횟수가 새 ET 거래일 진입을 막지 않아야 한다(키링 지적 #1)."""
+        prev = us.trade_date_et(datetime(2026, 12, 1, 10, 0, tzinfo=ET))
+        st = us.RiskState(trade_date=prev, entries=us.MAX_DAILY_BUYS, stop_losses=2)
+        st.halt("전날 손절 2회")
+        d = self.evaluate(state=st)
+        self.assertTrue(d.ok, d.detail)
+        self.assertEqual(st.trade_date, us.trade_date_et(self.NOW))
+        self.assertFalse(st.halted)
+        self.assertEqual(st.entries, 0)
+        self.assertEqual(st.stop_losses, 0)
 
     def test_reject_labels_complete(self):
         for code in (us.REJECT_SESSION, us.REJECT_HALT, us.REJECT_MAX_POS,
@@ -878,6 +891,39 @@ class TestOrderPayloadAndSubmit(unittest.TestCase):
             self.assertTrue(r["uncertain"], repr(res))
             self.assertEqual(r["state"], us.STATE_SUBMITTING)
 
+    def test_parse_error_code_with_output_is_rejected(self):
+        """Output_0가 있어도 rsp_cd가 성공 코드가 아니면 거절(키링 지적 #2)."""
+        r = us.parse_order_response({"rsp_cd": "99999", "rsp_msg": "주문 거부",
+                                     "Output_0": {"mkt_orr_no": "12345"}})
+        self.assertTrue(r["rejected"])
+        self.assertFalse(r["accepted"])
+        self.assertFalse(r["uncertain"])
+        self.assertEqual(r["state"], us.STATE_REJECTED)
+
+    def test_parse_error_message_with_output_is_rejected(self):
+        for msg in ("주문 불가", "잔고 부족", "처리 실패", "오류 발생"):
+            r = us.parse_order_response({"rsp_cd": "00000", "rsp_msg": msg,
+                                         "Output_0": {"mkt_orr_no": "12345"}})
+            self.assertTrue(r["rejected"], msg)
+            self.assertFalse(r["accepted"], msg)
+            self.assertEqual(r["state"], us.STATE_REJECTED)
+
+    def test_parse_output_without_order_no_is_uncertain(self):
+        """Output_0가 있어도 주문번호가 비면 accepted가 아니라 불명(잠금 유지)."""
+        for o0 in ({}, {"mkt_orr_no": "   "}, {"unknown_field": "x"}, []):
+            r = us.parse_order_response({"rsp_cd": "00000", "rsp_msg": "정상", "Output_0": o0})
+            self.assertFalse(r["accepted"], repr(o0))
+            self.assertTrue(r["uncertain"], repr(o0))
+            self.assertFalse(r["rejected"], repr(o0))
+            self.assertEqual(r["state"], us.STATE_SUBMITTING)
+
+    def test_parse_order_no_fallback_fields(self):
+        for field in ("itg_orr_no", "ovrs_orr_no", "order_no"):
+            r = us.parse_order_response({"rsp_cd": "00000",
+                                         "Output_0": {field: " O-77 "}})
+            self.assertTrue(r["accepted"], field)
+            self.assertEqual(r["order_no"], "O-77")
+
     def test_submit_dry_run_by_default(self):
         calls = []
         r = us.submit_limit_order("buy", "AAPL", 3, Decimal("20.01"), "NAS",
@@ -956,6 +1002,31 @@ class TestOrderPayloadAndSubmit(unittest.TestCase):
                                   live_enabled=True, account_no="TEST-ACCOUNT", now_ts=1000.0)
         self.assertTrue(r["rejected"])
         self.assertTrue(book.can_submit("AAPL"))
+
+    def test_submit_error_cd_with_output_frees_ticker(self):
+        """Output_0가 와도 오류 코드면 거절로 처리해 같은 종목 재주문을 막지 않는다."""
+        book = us.OrderBook()
+        r = us.submit_limit_order("buy", "AAPL", 3, Decimal("20.01"), "NAS",
+                                  book=book, dry_run=False, live_enabled=True,
+                                  account_no="TEST-ACCOUNT", now_ts=1000.0,
+                                  api_call=lambda ep, p: {"rsp_cd": "99999", "rsp_msg": "주문 거부",
+                                                          "Output_0": {"mkt_orr_no": "O-1"}})
+        self.assertTrue(r["rejected"])
+        self.assertTrue(book.can_submit("AAPL"))
+
+    def test_submit_output_without_order_no_keeps_lock(self):
+        """주문번호가 비면 accepted가 아니라 불명 → 종목 잠금 유지(중복 주문 금지)."""
+        book = us.OrderBook()
+        r = us.submit_limit_order("buy", "AAPL", 3, Decimal("20.01"), "NAS",
+                                  book=book, dry_run=False, live_enabled=True,
+                                  account_no="TEST-ACCOUNT", now_ts=1000.0,
+                                  api_call=lambda ep, p: {"rsp_cd": "00000", "rsp_msg": "정상",
+                                                          "Output_0": {}})
+        self.assertTrue(r["uncertain"])
+        self.assertFalse(r["accepted"])
+        rec = book.get(r["order_id"])
+        self.assertEqual(rec.state, us.STATE_SUBMITTING)
+        self.assertFalse(book.can_submit("AAPL"))
 
     def test_submit_validates_before_duplicate(self):
         book = us.OrderBook()
@@ -1587,6 +1658,18 @@ def fake_nh_api(calls):
     return api
 
 
+def recovery_api(rows=None, holdings=None, usd_cash="50.25"):
+    """복구 훅 테스트용 NH 스텁 — 미체결·잔고 응답을 지정한 값으로 돌려준다."""
+    def api(path, params):
+        if path == us.US_UNFILLED_ENDPOINT:
+            return {"rsp_cd": "00000", "Output_0": rows if rows is not None else []}
+        if path == us.US_BALANCE_ENDPOINT:
+            return {"Output_0": {"usd_cash": usd_cash},
+                    "Output_1": holdings if holdings is not None else []}
+        raise AssertionError(f"unexpected path: {path}")
+    return api
+
+
 class TestAdapter(unittest.TestCase):
     def test_requires_api_call(self):
         with self.assertRaises(ValueError):
@@ -1668,6 +1751,110 @@ class TestAdapter(unittest.TestCase):
         r = guard.recover()
         self.assertFalse(r["ok"])
         self.assertTrue(guard.blocked)
+
+    # ---- 복구 대사(키링 지적 #3): 응답 형식만 보지 않고 OrderBook과 실제 대사한다 ----
+
+    def _recover(self, api, *, book=None, expected_holdings=None):
+        guard = us.ApiFailSafe(1)
+        guard.record_failure("api down")
+        adapter = us.NHNamuhPlugAdapter(api, account_no="TEST-ACCOUNT", failsafe=guard)
+        us.register_recovery_hooks(guard, adapter, book=book,
+                                   expected_holdings=expected_holdings)
+        return guard, guard.recover()
+
+    def test_recovery_passes_when_orders_match(self):
+        book = us.OrderBook()
+        rec = book.new_order("AAPL", "buy", 3, Decimal("20.01"), "NAS", now_ts=1000.0)
+        book.mark_ack(rec.order_id, "O-1")
+        guard, r = self._recover(recovery_api(
+            rows=[{"mkt_orr_no": "O-1", "iem_cd": "AAPL", "nccs_qty": "3"}]), book=book)
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(guard.blocked)
+        self.assertTrue(guard.can_enter())
+
+    def test_recovery_blocks_unknown_broker_order(self):
+        book = us.OrderBook()
+        guard, r = self._recover(recovery_api(
+            rows=[{"mkt_orr_no": "O-9", "iem_cd": "AAPL", "nccs_qty": "1"}]), book=book)
+        self.assertFalse(r["ok"], r)
+        self.assertTrue(guard.blocked)
+        self.assertIn("불명 주문", r["results"][0]["detail"])
+        self.assertEqual(r["results"][0]["result"]["unknown_orders"], ["O-9"])
+
+    def test_recovery_blocks_local_order_missing_at_broker(self):
+        book = us.OrderBook()
+        rec = book.new_order("AAPL", "buy", 3, Decimal("20.01"), "NAS", now_ts=1000.0)
+        book.mark_ack(rec.order_id, "O-1")
+        guard, r = self._recover(recovery_api(rows=[]), book=book)
+        self.assertFalse(r["ok"])
+        self.assertTrue(guard.blocked)
+        self.assertIn("브로커 미체결에 없음", r["results"][0]["detail"])
+        self.assertEqual(r["results"][0]["result"]["unresolved_orders"], [rec.order_id])
+
+    def test_recovery_blocks_submitting_order_without_order_no(self):
+        book = us.OrderBook()
+        rec = book.new_order("AAPL", "buy", 3, Decimal("20.01"), "NAS", now_ts=1000.0)
+        self.assertTrue(rec.is_active)
+        guard, r = self._recover(recovery_api(rows=[]), book=book)
+        self.assertFalse(r["ok"])
+        self.assertIn("주문번호 미확인", r["results"][0]["detail"])
+
+    def test_recovery_blocks_quantity_mismatch(self):
+        book = us.OrderBook()
+        rec = book.new_order("AAPL", "buy", 3, Decimal("20.01"), "NAS", now_ts=1000.0)
+        book.mark_ack(rec.order_id, "O-1")
+        guard, r = self._recover(recovery_api(
+            rows=[{"mkt_orr_no": "O-1", "iem_cd": "AAPL", "nccs_qty": "2"}]), book=book)
+        self.assertFalse(r["ok"])
+        self.assertIn("미체결 수량 불일치", r["results"][0]["detail"])
+
+    def test_recovery_blocks_ticker_mismatch(self):
+        book = us.OrderBook()
+        rec = book.new_order("AAPL", "buy", 3, Decimal("20.01"), "NAS", now_ts=1000.0)
+        book.mark_ack(rec.order_id, "O-1")
+        guard, r = self._recover(recovery_api(
+            rows=[{"mkt_orr_no": "O-1", "iem_cd": "TSLA", "nccs_qty": "3"}]), book=book)
+        self.assertFalse(r["ok"])
+        self.assertIn("종목 불일치", r["results"][0]["detail"])
+
+    def test_recovery_blocks_unreadable_row(self):
+        for row in ({"iem_cd": "AAPL", "nccs_qty": "1"},        # 주문번호 없음
+                    {"mkt_orr_no": "O-1", "nccs_qty": "1"},     # 종목 없음
+                    "not a dict"):
+            guard, r = self._recover(recovery_api(rows=[row]), book=us.OrderBook())
+            self.assertFalse(r["ok"], repr(row))
+            self.assertIn("판독 실패", r["results"][0]["detail"])
+
+    def test_recovery_blocks_when_book_absent_but_orders_open(self):
+        guard, r = self._recover(recovery_api(
+            rows=[{"mkt_orr_no": "O-1", "iem_cd": "AAPL", "nccs_qty": "1"}]), book=None)
+        self.assertFalse(r["ok"])
+        self.assertIn("대사 불가", r["results"][0]["detail"])
+
+    def test_recovery_blocks_expected_holdings_mismatch(self):
+        book = us.OrderBook()
+        guard, r = self._recover(recovery_api(
+            rows=[], holdings=[{"ticker": "AAPL", "qty": 2, "avg_price": 20}]),
+            book=book, expected_holdings={"AAPL": 3})
+        self.assertFalse(r["ok"])
+        self.assertTrue(guard.blocked)
+        detail = r["results"][1]["detail"]
+        self.assertIn("보유 불일치", detail)
+
+    def test_recovery_blocks_untracked_holding(self):
+        guard, r = self._recover(recovery_api(
+            rows=[], holdings=[{"ticker": "AAPL", "qty": 2, "avg_price": 20}]),
+            book=us.OrderBook(), expected_holdings={})
+        self.assertFalse(r["ok"])
+        self.assertIn("기대에 없는 보유", r["results"][1]["detail"])
+
+    def test_recovery_passes_with_matching_holdings(self):
+        book = us.OrderBook()
+        guard, r = self._recover(recovery_api(
+            rows=[], holdings=[{"ticker": "AAPL", "qty": 3, "avg_price": 20}]),
+            book=book, expected_holdings={"AAPL": 3})
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["results"][1]["result"]["holdings_checked"])
 
     def test_api_change_date_documented(self):
         self.assertEqual(us.NH_OVERSEAS_API_CHANGE_DATE, "2026-12-06")

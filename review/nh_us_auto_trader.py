@@ -1044,6 +1044,8 @@ def evaluate_entry(quote: Quote | None, now: datetime | None = None, *,
     if not session.entry_allowed:
         return reject(REJECT_SESSION, f"{session.reason} → 신규 매수 금지")
     if state is not None:
+        # 새 ET 거래일이면 전날 halt·진입 횟수를 먼저 초기화한다(자정 이후에도 어제 중단이 남지 않게).
+        state.roll_day(session.now_et)
         allowed, why = state.can_open(open_positions)
         if not allowed:
             return reject(why, state.halt_reason or "당일 매매 중단 조건 충족")
@@ -1862,8 +1864,12 @@ class ApiFailSafe:
             for name, hook in self._hooks:
                 res = hook()
                 ok = res is True or (isinstance(res, dict) and bool(res.get("ok")))
+                detail = res
+                if isinstance(res, dict) and res.get("detail"):
+                    detail = res.get("detail")
                 results.append({"hook": name, "ok": ok,
-                                "detail": res if not ok else "ok"})
+                                "detail": detail if not ok else "ok",
+                                "result": res if isinstance(res, dict) else None})
                 if not ok:
                     with self._lock:
                         self.blocked = True
@@ -2064,8 +2070,31 @@ def build_limit_order_payload(ticker, qty, limit_price, side, exchange, *,
     }
 
 
+# 주문 응답 판정용 상수 — 오류 코드/문구는 Output_0 유무와 관계없이 '거절'로 본다.
+RSP_SUCCESS_CODES = ("00000", "0", "200", "00166")
+RSP_ERROR_WORDS = ("오류", "실패", "거부", "불가", "부족", "에러")
+ORDER_NO_FIELDS = ("mkt_orr_no", "itg_orr_no", "ovrs_orr_no", "odno", "ord_no", "order_no")
+
+
+def rsp_is_error_code(cd) -> bool:
+    """rsp_cd가 성공 코드가 아니면 True(빈 문자열은 이 함수로 판정하지 않는다)."""
+    c = str(cd or "").strip()
+    return bool(c) and c not in RSP_SUCCESS_CODES
+
+
+def rsp_is_error_message(msg) -> bool:
+    """응답 문구에 명시적 실패 표현이 있으면 True."""
+    m = str(msg or "")
+    return any(w in m for w in RSP_ERROR_WORDS)
+
+
 def parse_order_response(res) -> dict:
-    """주문 응답을 판정한다. 성공/거절이 확실하지 않으면 SUBMITTING(재주문 금지)."""
+    """주문 응답을 판정한다(fail-closed).
+
+    - 명시적 오류 코드·문구는 `Output_0`이 있어도 **거절**로 본다(부분 접수로 착각해 재주문하지 않게).
+    - `Output_0`이 없거나 주문번호가 비어 있으면 **불명(SUBMITTING)** → 재주문 금지·잠금 유지.
+    - 성공 코드·주문번호가 모두 확인된 경우에만 accepted(PENDING).
+    """
     out = {"accepted": False, "uncertain": False, "rejected": False,
            "order_no": "", "rsp_cd": "", "rsp_msg": "", "state": STATE_SUBMITTING}
     if not isinstance(res, dict):
@@ -2074,19 +2103,24 @@ def parse_order_response(res) -> dict:
     cd = str(res.get("rsp_cd") or res.get("rsp_code") or "").strip()
     msg = str(res.get("rsp_msg") or res.get("rsp_message") or "").strip()
     o0 = res.get("Output_0")
-    has_output = bool(o0)
     out.update(rsp_cd=cd, rsp_msg=msg)
-    bad_words = ("오류", "실패", "거부", "불가", "부족")
-    if not has_output and ((cd and cd not in ("00000", "0", "200", "00166")) or any(w in msg for w in bad_words)):
+    if rsp_is_error_code(cd) or rsp_is_error_message(msg):
         out.update(rejected=True, state=STATE_REJECTED)
         return out
-    if not has_output:
+    if not o0:
         out.update(uncertain=True, rsp_msg=msg or "주문번호 없음 → 접수 여부 불명")
         return out
     o0 = o0 if isinstance(o0, dict) else {}
-    out.update(accepted=True, state=STATE_PENDING,
-               order_no=str(o0.get("mkt_orr_no") or o0.get("itg_orr_no")
-                            or o0.get("ovrs_orr_no") or o0.get("order_no") or "").strip())
+    order_no = ""
+    for field in ORDER_NO_FIELDS:
+        order_no = str(o0.get(field) or "").strip()
+        if order_no:
+            break
+    if not order_no:
+        # Output_0가 있어도 주문번호가 없으면 접수 확정이 아니다 → 불명(잠금 유지).
+        out.update(uncertain=True, rsp_msg=msg or "주문번호 빈 값 → 접수 여부 불명")
+        return out
+    out.update(accepted=True, state=STATE_PENDING, order_no=order_no)
     return out
 
 
@@ -2297,27 +2331,201 @@ class NHNamuhPlugAdapter(NHOverseasAdapter):
         return self.failsafe.recover()
 
 
-def register_recovery_hooks(failsafe: ApiFailSafe, adapter: NHOverseasAdapter, *,
-                            book: OrderBook | None = None) -> None:
-    """재연결 후 REST 주문(미체결)·잔고 재조회 복원 훅을 등록한다.
+# 미체결 조회 응답 필드 후보(해외주식 스펙 미검증 → 넓게 받아 읽히는 것만 쓴다).
+UNFILLED_ORDER_NO_FIELDS = ("mkt_orr_no", "ovrs_orr_no", "itg_orr_no", "odno", "ord_no",
+                            "order_no", "orr_no")
+UNFILLED_TICKER_FIELDS = ("iem_cd", "ovrs_pdno", "pdno", "ticker", "symb", "symbol")
+UNFILLED_REMAIN_FIELDS = ("nccs_qty", "rmn_qty", "remain_qty", "unfilled_qty", "nccs",
+                          "ord_remn_qty")
+UNFILLED_TOTAL_FIELDS = ("orr_qty", "ord_qty", "order_qty", "ft_ord_qty", "tot_ord_qty")
+UNFILLED_FILLED_FIELDS = ("exec_qty", "ccld_qty", "tot_ccld_qty", "filled_qty",
+                          "tot_exec_qty")
+UNFILLED_SIDE_FIELDS = ("sll_buy_dvsn_cd", "side", "sell_buy_dvsn_cd", "sll_buy_dvsn")
 
-    - 주문: 미체결 조회가 정상 응답(Output_0 배열)이어야 통과한다.
-    - 잔고: 잔고 스냅샷 검증(`parse_balance_response`)을 통과해야 한다.
-    - 응답 필드가 아직 미검증이라 종목별 대사까지는 하지 않는다. 필드가 확인되면
-      `book.active_tickers()`와 미체결 행을 비교하는 검사를 여기에 추가한다.
+
+def _qty_int(value) -> int | None:
+    """수량 필드를 0 이상의 정수로. '1,000'·'3.0' 허용, 음수·NaN·문자는 None."""
+    v = _num(value)
+    if v is None or not math.isfinite(v) or v < 0 or v != int(v):
+        return None
+    return int(v)
+
+
+def _unfilled_side(value) -> str:
+    """매도·매수 구분 코드를 'buy'/'sell'/''로. 01=매도, 02=매수(NH 국장 규격)."""
+    s = str(value or "").strip().lower()
+    if s in ("02", "2", "buy", "b", "매수"):
+        return "buy"
+    if s in ("01", "1", "sell", "s", "매도"):
+        return "sell"
+    return ""
+
+
+def parse_unfilled_order_row(row) -> dict:
+    """브로커 미체결 응답 1행을 표준화한다. 주문번호·종목을 읽을 수 없으면 ValueError(fail-closed)."""
+    if not isinstance(row, dict):
+        raise ValueError("미체결 행이 객체가 아님")
+    order_no = str(_first_raw(row, UNFILLED_ORDER_NO_FIELDS) or "").strip()
+    if not order_no:
+        raise ValueError("미체결 행에 주문번호가 없음")
+    ticker = normalize_ticker(_first_raw(row, UNFILLED_TICKER_FIELDS))
+    if ticker is None:
+        raise ValueError(f"{order_no}: 종목 코드를 읽을 수 없음")
+    remaining = _qty_int(_first_raw(row, UNFILLED_REMAIN_FIELDS))
+    filled = _qty_int(_first_raw(row, UNFILLED_FILLED_FIELDS))
+    total = _qty_int(_first_raw(row, UNFILLED_TOTAL_FIELDS))
+    if remaining is None and total is not None:
+        remaining = max(0, total - int(filled or 0))
+    if filled is not None and total is not None and filled > total:
+        raise ValueError(f"{order_no}: 체결 수량 {filled} > 주문 수량 {total}")
+    return {"order_no": order_no, "ticker": ticker, "remaining": remaining,
+            "filled": filled, "total": total,
+            "side": _unfilled_side(_first_raw(row, UNFILLED_SIDE_FIELDS))}
+
+
+def reconcile_order_book(book: "OrderBook | None", broker_rows) -> dict:
+    """브로커 미체결과 `OrderBook`을 실제 대사한다.
+
+    다음이 하나라도 남으면 `ok=False` — 복구 훅이 실패해 API 차단이 유지된다.
+    - 행을 읽을 수 없음(주문번호·종목 없음, 수량 모순)
+    - 브로커에는 있는데 장부에 없는 주문(불명 주문)
+    - 장부에는 살아 있는데 브로커 미체결에 없는 주문(체결/취소 확인 필요)
+    - 같은 주문번호의 종목·수량·매매구분 불일치, 주문번호 중복
+
+    수량 필드가 응답에 아예 없으면 종목·주문번호만 대사하고 `qty_checked=False`로 남긴다.
     """
+    if not isinstance(broker_rows, list):
+        return {"ok": False, "reason": "미체결 응답이 배열이 아님", "unknown_orders": [],
+                "unresolved_orders": []}
+    parsed = []
+    for row in broker_rows:
+        try:
+            parsed.append(parse_unfilled_order_row(row))
+        except ValueError as e:
+            return {"ok": False, "reason": f"미체결 행 판독 실패: {e}",
+                    "unknown_orders": [], "unresolved_orders": []}
+    local_active = ([rec for rec in book.records.values() if rec.is_active]
+                    if book is not None else [])
+    local_by_no = {str(rec.order_no).strip(): rec for rec in local_active if rec.order_no}
+    problems = []
+    unknown, unresolved = [], []
+
+    counts: dict[str, int] = {}
+    for o in parsed:
+        counts[o["order_no"]] = counts.get(o["order_no"], 0) + 1
+    for no, n in counts.items():
+        if n > 1:
+            problems.append(f"주문번호 중복({no}) {n}건")
+
+    for o in parsed:
+        rec = local_by_no.get(o["order_no"])
+        if rec is None:
+            unknown.append(o["order_no"])
+            problems.append(f"불명 주문 {o['order_no']}({o['ticker']}) — 장부에 없음")
+            continue
+        if o["ticker"] != rec.ticker:
+            problems.append(f"{o['order_no']}: 종목 불일치(브로커 {o['ticker']} / 장부 {rec.ticker})")
+        if o["side"] and o["side"] != str(rec.side).lower():
+            problems.append(f"{o['order_no']}: 매수·매도 불일치(브로커 {o['side']} / 장부 {rec.side})")
+        if o["remaining"] is not None and int(o["remaining"]) != int(rec.remaining_qty):
+            problems.append(f"{o['order_no']}: 미체결 수량 불일치"
+                            f"(브로커 {o['remaining']} / 장부 {rec.remaining_qty})")
+
+    for rec in local_active:
+        no = str(rec.order_no).strip()
+        if not no:
+            unresolved.append(rec.order_id)
+            problems.append(f"장부 {rec.order_id}({rec.ticker}): 주문번호 미확인(접수 여부 불명)")
+            continue
+        if no not in counts:
+            unresolved.append(rec.order_id)
+            problems.append(f"장부 {rec.order_id}({rec.ticker} {no}): 브로커 미체결에 없음"
+                            " — 체결/취소 확인 필요")
+
+    qty_checked = any(o["remaining"] is not None for o in parsed)
+    return {"ok": not problems, "problems": problems,
+            "unknown_orders": unknown, "unresolved_orders": unresolved,
+            "broker_open": len(parsed), "local_open": len(local_active),
+            "qty_checked": qty_checked,
+            "detail": "불일치·불명 주문 없음" if not problems else "; ".join(problems)}
+
+
+def reconcile_holdings(book: "OrderBook | None", snapshot: "BalanceSnapshot | None", *,
+                       expected_holdings: dict | None = None) -> dict:
+    """브로커 보유와 `OrderBook`·기대 보유를 대사한다.
+
+    - `expected_holdings`(봇이 들고 있어야 하는 종목별 수량)가 주어지면 정확히 일치해야 한다.
+    - 살아 있는 매수 주문 중 이미 체결된 수량은 보유에 반영돼 있어야 한다.
+    - `expected_holdings`가 없으면 보유는 보고만 하고 `holdings_checked=False`로 남긴다
+      (봇 보유의 기준값은 호출자만 알고 있으므로 임의 추정하지 않는다).
+    """
+    if snapshot is None:
+        return {"ok": False, "reason": "잔고 스냅샷 없음", "holdings_checked": False}
+    holdings = {str(k).upper(): int(v.get("qty") or 0) if isinstance(v, dict) else int(v or 0)
+                for k, v in (snapshot.holdings or {}).items()}
+    problems = []
+    local_active = ([rec for rec in book.records.values() if rec.is_active]
+                    if book is not None else [])
+    for rec in local_active:
+        if str(rec.side).lower() == "buy" and int(rec.filled_qty) > 0:
+            if holdings.get(rec.ticker, 0) < int(rec.filled_qty):
+                problems.append(f"{rec.ticker}: 부분체결 {rec.filled_qty}주가 보유에 없음")
+    checked = expected_holdings is not None
+    if checked:
+        if not isinstance(expected_holdings, dict):
+            return {"ok": False, "reason": "expected_holdings 형식 오류", "holdings_checked": False}
+        for raw_ticker, raw_qty in expected_holdings.items():
+            ticker = normalize_ticker(raw_ticker)
+            want = _qty_int(raw_qty)
+            if ticker is None or want is None:
+                return {"ok": False, "reason": f"기대 보유 형식 오류({raw_ticker!r}: {raw_qty!r})",
+                        "holdings_checked": False}
+            have = int(holdings.get(ticker, 0))
+            if have != want:
+                problems.append(f"{ticker}: 보유 불일치(브로커 {have} / 기대 {want})")
+        for ticker, have in holdings.items():
+            if ticker not in {normalize_ticker(k) for k in expected_holdings} and int(have) > 0:
+                problems.append(f"{ticker}: 기대에 없는 보유 {have}주")
+    return {"ok": not problems, "problems": problems, "holdings_checked": checked,
+            "holdings": holdings,
+            "detail": "보유 불일치 없음" if not problems else "; ".join(problems)}
+
+
+def register_recovery_hooks(failsafe: ApiFailSafe, adapter: NHOverseasAdapter, *,
+                            book: OrderBook | None = None,
+                            expected_holdings: dict | None = None) -> None:
+    """재연결 후 REST 주문(미체결)·잔고 재조회 복구 훅을 등록한다.
+
+    - 주문: 미체결 응답을 `OrderBook`과 **실제 대사**한다(`reconcile_order_book`).
+      불명 주문·장부에만 있는 주문·수량/종목 불일치가 남으면 훅이 실패해 차단이 유지된다.
+    - 잔고: 스냅샷 검증(`parse_balance_response`)을 통과해야 하고,
+      `expected_holdings`가 주어지면 보유 수량까지 대사한다(`reconcile_holdings`).
+    - 두 훅 중 하나라도 실패하면 `ApiFailSafe.recover()`는 차단을 풀지 않는다.
+    """
+    context: dict = {}
+
     def reconcile_orders():
         res = adapter.unfilled()
         rows = res.get("Output_0") if isinstance(res, dict) else None
         if not isinstance(rows, list):
             return {"ok": False, "detail": "미체결 응답이 배열이 아님"}
-        active = book.active_tickers() if book is not None else set()
-        return {"ok": True, "unfilled_rows": len(rows), "active_orders": len(active)}
+        if book is None and rows:
+            return {"ok": False, "detail": f"OrderBook 없이 미체결 {len(rows)}건 — 대사 불가"}
+        context["rows"] = rows
+        out = reconcile_order_book(book, rows)
+        return {"ok": bool(out.get("ok")), "detail": out.get("detail") or out.get("reason"),
+                "unknown_orders": out.get("unknown_orders"),
+                "unresolved_orders": out.get("unresolved_orders"),
+                "broker_open": out.get("broker_open"), "local_open": out.get("local_open"),
+                "qty_checked": out.get("qty_checked")}
 
     def reconcile_balance():
         snap = adapter.balance()
-        return {"ok": True, "usd_cash": snap.usd_cash, "krw_cash": snap.krw_cash,
-                "holdings": len(snap.holdings)}
+        out = reconcile_holdings(book, snap, expected_holdings=expected_holdings)
+        return {"ok": bool(out.get("ok")), "detail": out.get("detail") or out.get("reason"),
+                "usd_cash": snap.usd_cash, "krw_cash": snap.krw_cash,
+                "holdings": len(snap.holdings),
+                "holdings_checked": out.get("holdings_checked")}
 
     failsafe.add_recovery_hook("unfilled_orders", reconcile_orders)
     failsafe.add_recovery_hook("balance", reconcile_balance)

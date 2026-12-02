@@ -1596,6 +1596,34 @@ def guarded_call(api_call, endpoint, payload, limiter: CallLimiter | None = None
     return res if isinstance(res, dict) else {"raw": res}
 
 
+_DEFAULT_CALL_LIMITER: "CallLimiter | None" = None
+
+
+def default_call_limiter() -> "CallLimiter":
+    """모듈 기본 호출 제한기(전역 싱글턴 — 모듈 전체가 공유).
+
+    주문·취소 전송은 `limiter`를 생략해도 반드시 이 인스턴스를 거쳐 NH 초당 호출 한도(3회/초)를 지킨다.
+    실제 전송 경로이므로 필요할 때는 `time.sleep`으로 자동 대기하고, 429·호출제한 응답이 오면 60초 쿨다운을 건다.
+    주문은 달리면 곧바로 나가지 않고 제한될 수 있다는 뜻이므로, 재시도는 호출자가 한다.
+    """
+    global _DEFAULT_CALL_LIMITER
+    if _DEFAULT_CALL_LIMITER is None:
+        _DEFAULT_CALL_LIMITER = CallLimiter(sleep_fn=time.sleep)
+    return _DEFAULT_CALL_LIMITER
+
+
+def _send_via_limiter(api_call, endpoint, payload, *, limiter: "CallLimiter | None",
+                     now=None) -> dict:
+    """주문·취소 전송을 `guarded_call`(CallLimiter)로만 내보내는 공통 경로.
+
+    반환: {"blocked": True} 이면 **아무 요청도 나가지 않음**(재시도 가능),
+          {"exception": True} 이면 요청이 나갔을 수 있음(접수 불명 → 잠금 유지),
+          그 밖은 브로커 응답 dict.
+    """
+    lim = limiter if limiter is not None else default_call_limiter()
+    return guarded_call(api_call, endpoint, payload, limiter=lim, now=now)
+
+
 LIVE_CHECKLIST: tuple[tuple[str, str, str], ...] = (
     ("시세 거래소 코드",
      "장외 시간에 /krstock/quote/v1/currentPrice의 market_cd를 'NXT'(또는 'UNT')로 조회했을 때 "
@@ -1695,9 +1723,31 @@ def build_limit_order_payload(code, qty, price, side, *, account_no: str | None 
     }
 
 
+# 주문 응답 판정용 상수 — 오류 코드/문구는 Output_0 유무와 관계없이 '거절'로 본다.
+RSP_SUCCESS_CODES = ("00000", "0", "200", "00166")
+RSP_ERROR_WORDS = ("오류", "실패", "거부", "불가", "부족", "에러")
+
+
+def rsp_is_error_code(cd) -> bool:
+    """rsp_cd가 성공 코드가 아니면 True(빈 문자열은 이 함수로 판정하지 않는다)."""
+    c = str(cd or "").strip()
+    return bool(c) and c not in RSP_SUCCESS_CODES
+
+
+def rsp_is_error_message(msg) -> bool:
+    """응답 문구에 명시적 실패 표현이 있으면 True."""
+    m = str(msg or "")
+    return any(w in m for w in RSP_ERROR_WORDS)
+
+
 def parse_order_response(res) -> dict:
-    """주문 응답 판정. 성공/거절이 확실하지 않으면 uncertain(재주문 금지)."""
-    out = {"accepted": False, "uncertain": False, "order_no": "", "rsp_cd": "", "rsp_msg": ""}
+    """주문 응답 판정(fail-closed). 성공/거절이 확실하지 않으면 uncertain(재주문 금지).
+
+    - 명시적 오류 코드·문구는 `Output_0`이 있어도 **거절**로 본다.
+    - `Output_0`이 없거나 주문번호가 비어 있으면 **불명(uncertain)** → 잠금 유지.
+    """
+    out = {"accepted": False, "uncertain": False, "rejected": False,
+           "order_no": "", "rsp_cd": "", "rsp_msg": ""}
     if not isinstance(res, dict):
         out["uncertain"] = True
         out["rsp_msg"] = "응답 형식 이상"
@@ -1705,31 +1755,41 @@ def parse_order_response(res) -> dict:
     cd = str(res.get("rsp_cd") or res.get("rsp_code") or "").strip()
     msg = str(res.get("rsp_msg") or res.get("rsp_message") or "").strip()
     o0 = res.get("Output_0")
-    has_output = bool(o0)
     out.update(rsp_cd=cd, rsp_msg=msg)
-    bad_words = ("오류", "실패", "거부", "불가", "부족")
-    if not has_output and ((cd and cd not in ("00000", "0", "200", "00166")) or any(w in msg for w in bad_words)):
+    if rsp_is_error_code(cd) or rsp_is_error_message(msg):
+        out["rejected"] = True
         return out           # 명시적 거절
-    if not has_output:
+    if not o0:
         out["uncertain"] = True
         out["rsp_msg"] = msg or "주문번호 없음 → 접수 여부 불명"
         return out
     o0 = o0 if isinstance(o0, dict) else {}
+    order_no = str(o0.get("mkt_orr_no") or o0.get("itg_orr_no") or "").strip()
+    if not order_no:
+        # Output_0만 오고 주문번호가 비면 접수 확정이 아니다 → 재주문 금지(잠금 유지).
+        out["uncertain"] = True
+        out["rsp_msg"] = msg or "주문번호 빈 값 → 접수 여부 불명"
+        return out
     out["accepted"] = True
-    out["order_no"] = str(o0.get("mkt_orr_no") or o0.get("itg_orr_no") or "").strip()
+    out["order_no"] = order_no
     return out
 
 
 def submit_limit_order(side, code, qty, price, *, api_call=None, dry_run: bool | None = None,
                        live_enabled: bool | None = None,
                        account_no: str | None = None, market_cd: str | None = None,
-                       endpoint: str | None = None) -> dict:
+                       endpoint: str | None = None,
+                       limiter: "CallLimiter | None" = None,
+                       now_ts: float | None = None) -> dict:
     """장외 지정가 주문 전송.
 
     - dry_run 기본값은 모듈 DRY_RUN(True) → 아무 요청도 보내지 않는다.
     - live_enabled 기본값은 모듈 LIVE_ORDERS_ENABLED(False) → 실주문 이중 잠금.
     - api_call이 없으면 요청하지 않는다(nhplug를 import하지 않는 독립 모듈).
     - 계좌번호가 없으면 실전 요청을 거부한다(fail-closed).
+    - 실제 전송은 `api_call` 직접 호출이 아니라 **반드시 `guarded_call`(CallLimiter)** 을 거친다.
+      호출 제한으로 막히면 `blocked=True`·`sent=False`(아무 요청도 나가지 않음, 재시도 가능).
+      예외(타임아웃 등)면 `sent=True`·`uncertain=True`로 접수 불명 처리.
     """
     dry = DRY_RUN if dry_run is None else bool(dry_run)
     live_ok = LIVE_ORDERS_ENABLED if live_enabled is None else bool(live_enabled)
@@ -1744,22 +1804,28 @@ def submit_limit_order(side, code, qty, price, *, api_call=None, dry_run: bool |
     if api_call is None:
         return {"sent": False, "error": "no_api_client", "payload": payload}
     ep = endpoint or (ORDER_BUY_ENDPOINT if str(side).lower() == "buy" else ORDER_SELL_ENDPOINT)
-    try:
-        res = api_call(ep, payload)
-    except Exception as e:      # 타임아웃·네트워크 오류 = 접수 여부 불명
+    res = _send_via_limiter(api_call, ep, payload, limiter=limiter, now=now_ts)
+    if res.get("blocked"):
+        return {"sent": False, "accepted": False, "uncertain": False,
+                "blocked": True, "error": res.get("error") or "api_blocked",
+                "detail": res.get("detail", ""), "endpoint": ep, "payload": payload}
+    if res.get("exception"):      # 요청이 나갔을 수 있음 = 접수 불명
         return {"sent": True, "accepted": False, "uncertain": True, "order_no": "",
-                "rsp_cd": "", "rsp_msg": "", "error": f"{type(e).__name__}: {e}",
-                "payload": payload}
+                "rsp_cd": "", "rsp_msg": "", "error": res.get("error", ""),
+                "endpoint": ep, "payload": payload}
     parsed = parse_order_response(res)
     return {"sent": True, "endpoint": ep, "payload": payload, **parsed}
 
 
 def cancel_unfilled_order(code, order_no, qty, *, api_call=None, dry_run: bool | None = None,
-                          account_no: str | None = None, endpoint: str | None = None) -> dict:
+                          account_no: str | None = None, endpoint: str | None = None,
+                          limiter: "CallLimiter | None" = None,
+                          now_ts: float | None = None) -> dict:
     """미체결 지정가 취소 요청.
 
     취소 엔드포인트가 확인되지 않아 비어 있으면 요청하지 않고 `cancel_endpoint_unknown`을 돌려준다
     (정규장 봇은 계좌 미체결 조회로 대사). 실전 접목 전 LIVE_CHECKLIST 4번 확인 필요.
+    전송은 주문과 같이 **반드시 `guarded_call`(CallLimiter)** 을 거친다.
     """
     dry = DRY_RUN if dry_run is None else bool(dry_run)
     c = _require_code(code)
@@ -1775,12 +1841,15 @@ def cancel_unfilled_order(code, order_no, qty, *, api_call=None, dry_run: bool |
         return {"sent": False, "dry_run": True, "result": "dry_run", "payload": payload}
     if api_call is None:
         return {"sent": False, "error": "no_api_client", "payload": payload}
-    try:
-        res = api_call(ep, payload)
-    except Exception as e:
+    res = _send_via_limiter(api_call, ep, payload, limiter=limiter, now=now_ts)
+    if res.get("blocked"):
+        return {"sent": False, "accepted": False, "uncertain": False,
+                "blocked": True, "error": res.get("error") or "api_blocked",
+                "detail": res.get("detail", ""), "endpoint": ep, "payload": payload}
+    if res.get("exception"):
         return {"sent": True, "accepted": False, "uncertain": True, "order_no": "",
-                "rsp_cd": "", "rsp_msg": "", "error": f"{type(e).__name__}: {e}",
-                "payload": payload}
+                "rsp_cd": "", "rsp_msg": "", "error": res.get("error", ""),
+                "endpoint": ep, "payload": payload}
     parsed = parse_order_response(res)
     return {"sent": True, "endpoint": ep, "payload": payload, **parsed}
 

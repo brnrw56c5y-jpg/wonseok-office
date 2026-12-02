@@ -75,6 +75,32 @@ def order(**over):
     return nxt.PendingOrder(**base)
 
 
+class FakeLimiter:
+    """guarded_call이 요구하는 CallLimiter 인터페이스만 흔내내는 스텁(호출 횟수 기록)."""
+
+    def __init__(self, blocked=False):
+        self.blocked = blocked
+        self.acquires = 0
+        self.notes = 0
+
+    def check(self, now=None):
+        return {"blocked": bool(self.blocked),
+                "reason": "테스트 차단" if self.blocked else "",
+                "retry_after_sec": 60 if self.blocked else 0}
+
+    def acquire(self, now=None, sleep=None):
+        self.acquires += 1
+        return 0.0
+
+    def note_response(self, res, now=None):
+        self.notes += 1
+        return False
+
+    def note_exception(self, exc, now=None):
+        self.notes += 1
+        return False
+
+
 class TimeWindowTest(unittest.TestCase):
     """1번: 장외 시간 구분."""
 
@@ -719,6 +745,104 @@ class OrderPayloadTest(unittest.TestCase):
         unc = nxt.parse_order_response({})
         self.assertTrue(unc["uncertain"])
         self.assertTrue(nxt.parse_order_response(None)["uncertain"])
+
+    def test_parse_error_code_with_output_is_rejected(self):
+        """Output_0가 있어도 rsp_cd가 성공 코드가 아니면 거절(키링 지적 #2)."""
+        r = nxt.parse_order_response({"rsp_cd": "9999", "rsp_msg": "주문 오류",
+                                      "Output_0": {"mkt_orr_no": "ORD-9"}})
+        self.assertTrue(r["rejected"])
+        self.assertFalse(r["accepted"])
+        self.assertFalse(r["uncertain"])
+
+    def test_parse_error_message_with_output_is_rejected(self):
+        for msg in ("주문 불가", "잔고 부족", "처리 실패"):
+            r = nxt.parse_order_response({"rsp_cd": "00000", "rsp_msg": msg,
+                                          "Output_0": {"mkt_orr_no": "ORD-9"}})
+            self.assertTrue(r["rejected"], msg)
+            self.assertFalse(r["accepted"], msg)
+
+    def test_parse_output_without_order_no_is_uncertain(self):
+        for o0 in ({}, {"mkt_orr_no": "  "}, {"unknown": "x"}, []):
+            r = nxt.parse_order_response({"rsp_cd": "00000", "rsp_msg": "OK", "Output_0": o0})
+            self.assertFalse(r["accepted"], repr(o0))
+            self.assertTrue(r["uncertain"], repr(o0))
+            self.assertFalse(r["rejected"], repr(o0))
+
+    def test_submit_error_code_with_output_rejected(self):
+        rec = []
+        r = nxt.submit_limit_order("buy", "005930", 2, 60_100, account_no="123",
+                                   dry_run=False, live_enabled=True,
+                                   api_call=stub_call(response={"rsp_cd": "9999", "rsp_msg": "주문 오류",
+                                                                "Output_0": {"mkt_orr_no": "ORD-9"}},
+                                                      recorder=rec))
+        self.assertTrue(r["sent"])
+        self.assertTrue(r["rejected"])
+        self.assertFalse(r["accepted"])
+        self.assertEqual(len(rec), 1)
+
+    def test_submit_output_without_order_no_is_uncertain(self):
+        r = nxt.submit_limit_order("buy", "005930", 2, 60_100, account_no="123",
+                                   dry_run=False, live_enabled=True,
+                                   api_call=stub_call(response={"rsp_cd": "00000", "Output_0": {}}))
+        self.assertTrue(r["sent"])
+        self.assertTrue(r["uncertain"])
+        self.assertFalse(r["accepted"])
+
+    # ---- 전송 제한기 경유(키링 지적 #4): 주문·취소는 guarded_call을 반드시 거친다 ----
+
+    def test_submit_goes_through_limiter(self):
+        lim = FakeLimiter()
+        rec = []
+        r = nxt.submit_limit_order("buy", "005930", 2, 60_100, account_no="123",
+                                   dry_run=False, live_enabled=True, limiter=lim,
+                                   now_ts=NOW_TS, api_call=stub_call(recorder=rec))
+        self.assertTrue(r["accepted"])
+        self.assertEqual(lim.acquires, 1, "주문 전송이 CallLimiter를 거치지 않음")
+        self.assertEqual(lim.notes, 1)
+        self.assertEqual(len(rec), 1)
+
+    def test_submit_blocked_by_limiter_sends_nothing(self):
+        lim = FakeLimiter(blocked=True)
+        rec = []
+        r = nxt.submit_limit_order("buy", "005930", 2, 60_100, account_no="123",
+                                   dry_run=False, live_enabled=True, limiter=lim,
+                                   api_call=stub_call(recorder=rec))
+        self.assertFalse(r["sent"])
+        self.assertTrue(r["blocked"])
+        self.assertEqual(r["error"], "api_rate_limited")
+        self.assertFalse(r["uncertain"], "요청이 안 나갔는데 불명으로 둘 이유 없음")
+        self.assertEqual(rec, [], "제한 중인데 실제 주문이 나감")
+        self.assertEqual(lim.acquires, 0)
+
+    def test_cancel_goes_through_limiter(self):
+        lim = FakeLimiter()
+        rec = []
+        r = nxt.cancel_unfilled_order("005930", "ORD-1", 3, dry_run=False, account_no="123",
+                                      endpoint="/cancel", limiter=lim, now_ts=NOW_TS,
+                                      api_call=stub_call(recorder=rec))
+        self.assertTrue(r["sent"])
+        self.assertEqual(lim.acquires, 1, "취소 전송이 CallLimiter를 거치지 않음")
+        self.assertEqual(len(rec), 1)
+
+    def test_cancel_blocked_by_limiter_sends_nothing(self):
+        lim = FakeLimiter(blocked=True)
+        rec = []
+        r = nxt.cancel_unfilled_order("005930", "ORD-1", 3, dry_run=False, account_no="123",
+                                      endpoint="/cancel", limiter=lim,
+                                      api_call=stub_call(recorder=rec))
+        self.assertFalse(r["sent"])
+        self.assertTrue(r["blocked"])
+        self.assertFalse(r["uncertain"])
+        self.assertEqual(rec, [])
+
+    def test_submit_without_limiter_uses_module_default(self):
+        lim = nxt.default_call_limiter()
+        self.assertIs(lim, nxt.default_call_limiter(), "기본 제한기는 싱글톤이어야 함")
+        with mock.patch.object(lim, "acquire", wraps=lim.acquire) as acq:
+            r = nxt.submit_limit_order("buy", "005930", 2, 60_100, account_no="123",
+                                       dry_run=False, live_enabled=True, api_call=stub_call())
+        self.assertTrue(r["accepted"])
+        acq.assert_called_once()
 
     def test_cancel_without_endpoint(self):
         r = nxt.cancel_unfilled_order("005930", "ORD-1", 3, dry_run=False, account_no="123")
