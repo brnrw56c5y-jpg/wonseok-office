@@ -302,15 +302,23 @@ def simulate_portfolio(frames, label, fee_rt, slip_rt, initial_cash=1_000_000,
 
     eq = pd.DataFrame(curve)
     tr = pd.DataFrame(trades)
-    pnls = tr["net_pnl"].tolist() if not tr.empty else []
+    # Partial exits are execution legs, not independent trades. Aggregate all
+    # legs from the same symbol/entry date into one position-level observation.
+    if not tr.empty:
+        positions_df = tr.groupby(["symbol", "entry_date"], as_index=False).agg(
+            net_pnl=("net_pnl", "sum"), exit_date=("exit_date", "max")
+        )
+    else:
+        positions_df = pd.DataFrame(columns=["symbol", "entry_date", "net_pnl", "exit_date"])
+    pnls = positions_df["net_pnl"].tolist()
     wins, losses = [x for x in pnls if x > 0], [x for x in pnls if x < 0]
     recent_start = pd.Timestamp(dates[-60]) if len(dates) >= 60 else pd.Timestamp(dates[0])
-    recent = tr[pd.to_datetime(tr["exit_date"]) >= recent_start] if not tr.empty else tr
-    rp = recent["net_pnl"].tolist() if not recent.empty else []
+    recent = positions_df[pd.to_datetime(positions_df["exit_date"]) >= recent_start] if not positions_df.empty else positions_df
+    rp = recent["net_pnl"].tolist()
     dd = eq["equity"] / eq["equity"].cummax().clip(lower=initial_cash) - 1
     summary = {
         "market": label, "data_start": str(dates[0]), "data_end": str(dates[-1]),
-        "sessions": len(dates), "symbols": len(frames), "trades": len(tr),
+        "sessions": len(dates), "symbols": len(frames), "trades": len(positions_df),
         "net_return_pct": round((cash / initial_cash - 1) * 100, 3),
         "profit_factor": round(sum(wins) / abs(sum(losses)), 3) if losses else None,
         "win_rate_pct": round(100 * len(wins) / len(pnls), 2) if pnls else 0,
