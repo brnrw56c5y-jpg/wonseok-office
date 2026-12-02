@@ -3476,5 +3476,53 @@ class NhGeminiPatchTest(unittest.TestCase):
         self.assertEqual(len(waits), 1, "네이버 호출 간 최소 간격 대기가 없음")
 
 
+class NhDryRunHalfTpTest(unittest.TestCase):
+    """DRY_RUN 가상체결의 1차 절반익절도 실전과 같은 트레일링·본절 잠금을 동기화한다(제미나이 최종 리뷰)."""
+
+    def setUp(self):
+        self.orig = {k: getattr(nh, k) for k in ("DRY_RUN", "STATE_FILE", "LOG_DIR")}
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_dry_halftp_")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh_dry.json")
+        nh.DRY_RUN = True
+        nh.pending_orders.clear()
+        nh.parked_buy_orders.clear()
+        nh.bot_managed_qty.clear()
+        nh.trailing_state.clear()
+        nh.daily_trades.clear()
+        nh.last_order_ts.clear()
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+        nh.pending_orders.clear()
+        nh.trailing_state.clear()
+        nh.bot_managed_qty.clear()
+
+    def test_dry_run_half_take_profit_syncs_trailing_and_breakeven(self):
+        nh.trailing_state["A"] = {"half_sold": False, "trailing_active": False, "peak_pnl": 3.0,
+                                  "entered_at": time.time()}
+        nh.bot_managed_qty["A"] = 10
+        out = nh.place_order("sell", "A", 5, price=0, reason="1차익절 +3.00%",
+                             ref_price=10_300, avg_price=10_000, is_half_tp=True)
+        self.assertTrue(out.get("accepted"), f"DRY_RUN 가상체결 실패: {out}")
+        st = nh.trailing_state.get("A") or {}
+        self.assertTrue(st.get("half_sold"), f"DRY_RUN 절반익절인데 half_sold 미동기화: {st}")
+        self.assertTrue(st.get("trailing_active"), f"DRY_RUN 절반익절인데 트레일링 미시작: {st}")
+        self.assertGreaterEqual(float(st.get("trail_floor") if st.get("trail_floor") is not None else -999),
+                                float(nh.BEP_LOCK_PCT), f"본절 잠금이 걸리지 않음: {st}")
+
+    def test_dry_run_plain_sell_does_not_touch_half_tp_state(self):
+        nh.trailing_state["B"] = {"half_sold": False, "trailing_active": False, "peak_pnl": -1.0,
+                                  "entered_at": time.time()}
+        nh.bot_managed_qty["B"] = 10
+        out = nh.place_order("sell", "B", 10, price=0, reason="손절 -2.50%",
+                             ref_price=9_750, avg_price=10_000, is_half_tp=False)
+        self.assertTrue(out.get("accepted"), out)
+        st = nh.trailing_state.get("B") or {}
+        self.assertFalse(st.get("half_sold"), f"일반 매도인데 half_sold가 켜짐: {st}")
+        self.assertFalse(st.get("trailing_active"), f"일반 매도인데 트레일링이 켜짐: {st}")
+
+
 if __name__ == "__main__":
     unittest.main()

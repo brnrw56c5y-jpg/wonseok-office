@@ -123,6 +123,17 @@ def json_dumps(data: Any) -> str:
 
 log = logging.getLogger("upbit_lead_lag")
 
+_WARN_THROTTLE_TS: Dict[str, float] = {}
+
+
+def _warn_throttled(key: str, msg: str, interval: float = 600.0) -> None:
+    """같은 진단 경고를 interval 초에 1회만 남긴다(수신 틱마다 반복되는 자리에서 로그 스팸 방지)."""
+    now = time.time()
+    if now - float(_WARN_THROTTLE_TS.get(key, 0.0) or 0.0) < interval:
+        return
+    _WARN_THROTTLE_TS[key] = now
+    log.warning(msg)
+
 # --------------------------------------------------------------------------
 # 상수
 # --------------------------------------------------------------------------
@@ -576,7 +587,9 @@ def orderbook_stats(units: Sequence[Dict[str, Any]], depth: int = 5) -> Optional
             ap = float(_unit_field(unit, "ask_price", "ap"))
             bs = float(_unit_field(unit, "bid_size", "bs"))
             as_ = float(_unit_field(unit, "ask_size", "as"))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError) as e:
+            _warn_throttled("ob_unit_parse", f"[호가경고] 호가 단위 파싱 실패({type(e).__name__}: {e}) "
+                                              f"→ 지표 없음(fail-closed)")
             return None
         if not all(math.isfinite(v) for v in (bp, ap, bs, as_)) or bs < 0 or as_ < 0:
             return None
@@ -717,8 +730,9 @@ def resolve_order_avg_price(
     if vol_sum > 0 and amt_sum > 0:
         return amt_sum / vol_sum
 
-    # 시장가 매수('price' 주문)의 price 필드는 단가가 아니라 '투입 원화 금액'이다.
-    if side == "bid" and str(ord_type or "") != "market":
+    # 시장가 매수(ord_type == "price")의 price 필드는 단가가 아니라 '투입 원화 금액'이다.
+    #  지정가(limit)·최유리(best)의 price는 단가라서 나누면 안 되므로 ord_type == "price"로 한정한다(제미나이 최종 리뷰).
+    if side == "bid" and str(ord_type or "") == "price":
         try:
             invested = float(body.get("price") or 0.0)
             qty = float(executed_qty or 0.0)
@@ -1341,6 +1355,7 @@ class LeadLagScalper:
 
             return datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
         except Exception:  # pragma: no cover - tzdata 없음
+            _warn_throttled("kst_fallback", "[시각경고] tzdata(Asia/Seoul) 없음 → UTC+9 고정 계산으로 대체")
             return time.strftime("%Y-%m-%d", time.gmtime(time.time() + 9 * 3600))
 
     def _note_error(self, message: str) -> None:

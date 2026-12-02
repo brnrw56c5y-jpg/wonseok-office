@@ -4437,8 +4437,58 @@ def test_query_upbit_order_single_order_path_unchanged():
     assert client.order_calls and client.order_calls[0][0] == "u-42", f"주문번호를 위치 인자로 넘기지 않음: {client.order_calls}"
 
 
+def test_calc_wilder_rsi_nan_last_bar_is_none_upbit():
+    """마지막 봉이 NaN이면 ewm(adjust=False)이 직전 값을 이월해 숫자가 나온다 → None으로 막는다(제미나이 최종 리뷰)."""
+    import pandas as pd
+    reset()
+    patched = up.calc_wilder_rsi
+    up.calc_wilder_rsi = _ORIGINAL_CALC_RSI
+    try:
+        base = pd.Series([100.0 + (1.0 if i % 3 else -1.0) for i in range(30)])
+        assert up.calc_wilder_rsi(base, 14) is not None, "정상 시계열 RSI가 None"
+        tail_nan = base.copy()
+        tail_nan.iloc[-1] = float("nan")
+        assert up.calc_wilder_rsi(tail_nan, 14) is None, "마지막 봉 NaN을 이월해 숫자 RSI를 돌려줌(과거 봉 기준 진입)"
+        # 강종목(직전까지 전부 상승) 뒤에 NaN이 붙어도 100.0으로 통과하지 않는다
+        rising_nan = pd.Series([100.0 + i for i in range(30)])
+        rising_nan.iloc[-1] = float("nan")
+        assert up.calc_wilder_rsi(rising_nan, 14) is None, "상승 시계열 끝 NaN인데 100.0을 돌려줌"
+    finally:
+        up.calc_wilder_rsi = patched
+
+
+def test_log_rotation_keeps_disk_bounded_upbit():
+    """jsonl 기록이 LOG_MAX_BYTES를 넘으면 .1~.N 백업으로 돌려 원본을 비운다(무인 가동 디스크 보호)."""
+    reset()
+    old_max, old_backups = up.LOG_MAX_BYTES, up.LOG_BACKUPS
+    tmpdir = tempfile.mkdtemp(prefix="upbit_rot_")
+    try:
+        up.LOG_MAX_BYTES = 100
+        up.LOG_BACKUPS = 2
+        p = pathlib.Path(tmpdir) / "x.jsonl"
+        p.write_text("a" * 200, encoding="utf-8")
+        up.rotate_log_if_needed(p)
+        assert not p.exists(), "로테이션 후 원본 파일이 그대로 남아 있음"
+        bak1 = p.with_name("x.jsonl.1")
+        assert bak1.exists() and bak1.stat().st_size == 200, "백업 .1이 없거나 크기가 다름"
+        assert p.with_name("x.jsonl.2").exists() is False
+        p.write_text("b" * 200, encoding="utf-8")
+        up.rotate_log_if_needed(p)
+        assert p.with_name("x.jsonl.2").exists(), "두 번째 로테이션에서 .2 백업이 만들어지지 않음"
+        assert not p.with_name("x.jsonl.3").exists(), "LOG_BACKUPS(2)를 넘는 백업이 생김"
+        # 임계 이하 파일은 건드리지 않는다
+        small = pathlib.Path(tmpdir) / "small.jsonl"
+        small.write_text("c" * 10, encoding="utf-8")
+        up.rotate_log_if_needed(small)
+        assert small.stat().st_size == 10 and not small.with_name("small.jsonl.1").exists()
+    finally:
+        up.LOG_MAX_BYTES, up.LOG_BACKUPS = old_max, old_backups
+
+
 if __name__ == "__main__":
     tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
+        ("⑱ RSI 마지막 봉 NaN → None(fail-closed)", test_calc_wilder_rsi_nan_last_bar_is_none_upbit),
+        ("⑱ 로그 로테이션(용량 초과 시 .N 백업)", test_log_rotation_keeps_disk_bounded_upbit),
         ("⑰ 미체결조회: pyupbit TypeError 없이 서명 GET 1회", test_fetch_open_orders_no_client_typeerror_warning),
         ("⑰ 미체결조회: 클라이언트 실패 → 서명 조회·경고 1회", test_fetch_open_orders_client_list_failure_warns_once_then_signed),
         ("⑰ 미체결조회: 서명 조회 실패 → None·예외 없음", test_fetch_open_orders_signed_failure_returns_none_without_crash),

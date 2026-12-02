@@ -67,6 +67,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import pathlib
 import time
 from dataclasses import dataclass
 from datetime import datetime, time as dtime
@@ -1988,11 +1989,35 @@ def order_record(result: dict, *, side: str, code: str, qty: int, price: int,
 
 
 def append_jsonl(record: dict, path) -> str:
-    """구조화 로그 1건을 JSONL 파일에 append(UTF-8). 경로를 돌려준다."""
+    """구조화 로그 1건을 JSONL 파일에 append(UTF-8). 경로를 돌려준다.
+
+    무인 장기 가동 시 파일이 무한 누적되지 않도록 쓰기 전에 용량 로테이션을 건다(2026-12-02).
+    """
     p = os.fspath(path)
+    _rotate_log_if_needed(p)
     with open(p, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
     return p
+
+
+LOG_MAX_BYTES = int(os.getenv("BOT_LOG_MAX_BYTES", str(5 * 1024 * 1024)) or 5 * 1024 * 1024)
+LOG_BACKUPS = int(os.getenv("BOT_LOG_BACKUPS", "3") or 3)
+
+
+def _rotate_log_if_needed(path) -> None:
+    """기록 파일이 LOG_MAX_BYTES를 넘으면 .1~.N 백업으로 돌린다(실패해도 기록은 계속)."""
+    p = pathlib.Path(path)
+    try:
+        if not p.exists() or p.stat().st_size < int(LOG_MAX_BYTES):
+            return
+        for i in range(int(LOG_BACKUPS) - 1, 0, -1):
+            src = p.with_name(f"{p.name}.{i}")
+            dst = p.with_name(f"{p.name}.{i + 1}")
+            if src.exists():
+                os.replace(src, dst)
+        os.replace(p, p.with_name(f"{p.name}.1"))
+    except Exception as e:  # 로테이션 실패가 로그 기록을 막지 않게
+        print(f"[로그로테이션경고] {p}: {type(e).__name__}: {e} (기록은 계속)")
 
 
 class EventLogger:

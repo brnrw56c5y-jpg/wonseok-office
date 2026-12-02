@@ -357,6 +357,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 로그 디렉터리(학습·손절 로그). BASE_DIR는 문자열이므로 Path로 감싸서 쓴다(문자열 / 문자열 TypeError 방지).
 LOG_DIR = pathlib.Path(BASE_DIR) / "logs"
 EXIT_LOG_NAME = "upbit_exit_log.jsonl"   # 전량 청산 1줄 요약 로그(사유별 성과 집계 원본)
+# 무인 장기 가동 시 로그·기록 파일이 디스크를 무한 누적하지 않게 .N 백업으로 돌린다(2026-12-02)
+LOG_MAX_BYTES = int(os.getenv("BOT_LOG_MAX_BYTES", str(5 * 1024 * 1024)) or 5 * 1024 * 1024)
+LOG_BACKUPS = int(os.getenv("BOT_LOG_BACKUPS", "3") or 3)
 # 테스트·모의 실행이 남긴 가짜 티커(원화 마켓에 없는 코드). 사유별 집계에서 제외한다.
 #  - 길이 2자 이상이지만 사람이 지어낸 코드(KRW-RT·KRW-X2·KRW-D1 등)만 명시한다. 실제 2자 마켓(KRW-LA)은 살린다.
 FAKE_EXIT_TICKERS = frozenset({
@@ -597,7 +600,8 @@ def floor_to_tick(value: float, tick: float) -> float:
         if t <= 0:
             return float(value)
         return float((d / t).to_integral_value(rounding=ROUND_DOWN) * t)
-    except Exception:
+    except Exception as e:
+        print(f"[호가정렬경고] floor_to_tick({value!r}, {tick!r}) 실패({type(e).__name__}: {e}) → 원값 사용")
         return float(value)
 
 
@@ -1154,7 +1158,9 @@ def sync_open_orders_from_account() -> int:
             remain = float(row.get("remaining_volume") or 0)
             ord_qty = float(row.get("volume") or 0)
             filled = float(row.get("executed_volume") or 0)
-        except Exception:
+        except Exception as e:
+            print(f"[미체결동기화경고] {ticker} 수량 해석 실패({type(e).__name__}: {e}) → 이 주문은 한도 계산에서 건너뜀"
+                  f"(주문번호 {str(row.get('uuid') or '?')[:8]})")
             continue
         if remain <= 0:
             remain = max(0.0, ord_qty - filled)
@@ -1449,10 +1455,11 @@ def record_learning_outcome(ticker: str, outcome: int, reason: str = "", track=N
             "recent_outcomes_a": recent_outcomes_a[-10:],
             "recent_outcomes_b": recent_outcomes_b[-10:],
         }
+        rotate_log_if_needed(log_dir / "upbit_learning_log.jsonl")
         with open(log_dir / "upbit_learning_log.jsonl", "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[학습로그경고] {ticker} 학습 기록 저장 실패({type(e).__name__}: {e}) — 매매 판단에는 영향 없음")
 
 
 def get_adaptive_scale(track: str = None) -> tuple[float, str]:
@@ -1950,10 +1957,11 @@ def _write_exit_log(entry: dict) -> None:
     """청산 요약을 logs/upbit_exit_log.jsonl에 1줄 추가(부이·키링 분석용). 실패는 거래를 막지 않는다."""
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        rotate_log_if_needed(LOG_DIR / EXIT_LOG_NAME)
         with open(LOG_DIR / EXIT_LOG_NAME, "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[청산로그경고] {EXIT_LOG_NAME} 기록 실패({type(e).__name__}: {e}) — 거래는 계속")
 
 
 def read_exit_log(path=None) -> list:
@@ -2172,6 +2180,10 @@ def mark_pnl_unresolved(ticker: str, side: str, filled_qty, fill_price, avg_pric
           f"→ 순손익(일일 손실 한도) 계산 불가 → 신규 매수 보류(fail-closed, 평단·체결가 확인 필요)")
     print(f"[손익미반영] 보류 코인: {', '.join(sorted(pnl_unresolved_tickers))} — 업비트 주문내역에서 "
           f"평단·체결가를 확인하면 다음 순회부터 한도 판정이 정상화됩니다")
+    # 최상위 경보(2026-12-02): 개별 경고와 별도로 '오늘 신규 매수가 전면 차단됐다'를 한 줄로 남긴다.
+    # 운영자가 로그만 보고 안전장치 발동 여부를 바로 알 수 있게 하고, 상태 파일에도 플래그가 저장된다.
+    print(f"🛑 [안전장치발동] 신규 매수 전면 보류 — 순손익 미반영 코인 {len(pnl_unresolved_tickers)}건"
+          f"(일일 손실 한도 판정 불가, fail-closed)")
 
 
 def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float = 0.0, source: str = "",
@@ -2535,6 +2547,10 @@ def calc_wilder_rsi(series, period: int = 14) -> float | None:
     try:
         if series is None:
             return None
+        # 마지막 봉이 결측(NaN)이면 ewm(adjust=False)이 직전 값을 이월해 '숫자'가 나온다 →
+        # 현재 봉 결측을 정상 RSI처럼 보이게 하므로 먼저 막는다(제미나이 최종 리뷰, fail-closed).
+        if bool(series.isna().iloc[-1]):
+            return None
         delta = series.diff()
         gain = delta.clip(lower=0)
         loss = -delta.clip(upper=0)
@@ -2542,7 +2558,8 @@ def calc_wilder_rsi(series, period: int = 14) -> float | None:
         avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
         g = float(avg_gain.iloc[-1])
         l = float(avg_loss.iloc[-1])
-    except Exception:
+    except Exception as e:
+        warn_throttled("rsi_calc", f"[RSI계산경고] RSI 계산 예외({type(e).__name__}: {e}) → 진입 보류(fail-closed)")
         return None
     if not (math.isfinite(g) and math.isfinite(l)) or g < 0 or l < 0:
         return None
@@ -3570,7 +3587,8 @@ def compute_atr14(bars, period: int = ATR_PERIOD):
             h = float(bars[i]["high"])
             l = float(bars[i]["low"])
             pc = float(bars[i - 1]["close"])
-        except Exception:
+        except Exception as e:
+            warn_throttled("atr14", f"[ATR계산경고] 봉 데이터 해석 실패({type(e).__name__}: {e}) → ATR 미사용(기존 기준 유지)")
             return None
         if not (is_finite_number(h) and is_finite_number(l) and is_finite_number(pc)):
             return None
@@ -3652,6 +3670,42 @@ def is_finite_price(x) -> bool:
     if not is_finite_number(x):
         return False
     return float(x) > 0
+
+
+_WARN_THROTTLE_TS = {}
+
+
+def warn_throttled(key: str, msg: str, interval: float = 600.0) -> None:
+    """같은 진단 경고를 interval 초에 1회만 출력한다(종목·순회 반복 호출에서 로그 스팸 방지).
+
+    조용히 삼키던 예외를 알리되, 30초 순회 × 20종목처럼 반복되는 자리에서도 로그를 불리지 않게 한다.
+    """
+    now = time.time()
+    if now - float(_WARN_THROTTLE_TS.get(key, 0.0) or 0.0) < interval:
+        return
+    _WARN_THROTTLE_TS[key] = now
+    print(msg)
+
+
+def rotate_log_if_needed(path) -> None:
+    """로그·기록 파일이 LOG_MAX_BYTES를 넘으면 .1~.N 백업으로 돌리고 새 파일로 시작한다.
+
+    `open(..., "a")`로 무한 누적되던 jsonl 기록의 디스크 폭증을 막는다(2026-12-02).
+    실패해도 기록을 막지 않는다(경고만 남기고 원래 파일에 계속 쓴다).
+    """
+    p = pathlib.Path(path)
+    try:
+        if not p.exists() or p.stat().st_size < int(LOG_MAX_BYTES):
+            return
+        for i in range(int(LOG_BACKUPS) - 1, 0, -1):
+            src = p.with_name(f"{p.name}.{i}")
+            dst = p.with_name(f"{p.name}.{i + 1}")
+            if src.exists():
+                os.replace(src, dst)
+        os.replace(p, p.with_name(f"{p.name}.1"))
+        print(f"[로그로테이션] {p.name} 크기 {int(LOG_MAX_BYTES)}B 초과 → .1 백업(최대 {int(LOG_BACKUPS)}개 유지)")
+    except Exception as e:
+        print(f"[로그로테이션경고] {p}: {type(e).__name__}: {e} (기록은 계속)")
 
 
 def note_quote_failure(ticker: str, why: str = "") -> int:
@@ -4386,7 +4440,8 @@ def _btc_15m_change_pct(df) -> float | None:
                 continue
             pcts.append(((c - o) / o) * 100.0)
         return min(pcts) if pcts else None
-    except Exception:
+    except Exception as e:
+        warn_throttled("btc15m", f"[BTC쿨다운경고] 15분봉 변동률 계산 예외({type(e).__name__}: {e}) → 쿨다운 판단 보류")
         return None
 
 
@@ -4446,7 +4501,8 @@ def is_btc_panic(threshold_pct: float = BTC_PANIC_1H_PCT) -> tuple[bool, float]:
             print("[BTC방어] BTC 시세 데이터 없음 → fail-closed 신규 매수 보류")
             return True, 0.0
         return False, 0.0
-    except Exception:
+    except Exception as e:
+        warn_throttled("btc_panic", f"[BTC방어경고] BTC 급락 판단 예외({type(e).__name__}: {e}) → fail-closed 신규 매수 보류")
         return True, 0.0
 
 
@@ -4490,7 +4546,9 @@ def analyze_1h_regime(ticker: str) -> tuple[bool, float]:
             elif ratio > 2.0:
                 vol_scale = 0.5
         return uptrend, vol_scale
-    except Exception:
+    except Exception as e:
+        warn_throttled("trend_1h", f"[추세판단경고] {ticker} 1시간봉 추세 계산 예외"
+                                   f"({type(e).__name__}: {e}) → 진입 보류(fail-closed)")
         return False, 0.0
 
 
@@ -4588,7 +4646,9 @@ def get_orderbook_metrics(ticker: str) -> dict | None:
             "bid_qty_5": bid_qty_5,
             "ask_krw_3": ask_krw_3,
         }
-    except Exception:
+    except Exception as e:
+        warn_throttled("orderbook", f"[호가지표경고] {ticker} 호가 지표 계산 예외"
+                                     f"({type(e).__name__}: {e}) → 신규 진입 보류(fail-closed)")
         return None
 
 
@@ -4641,7 +4701,8 @@ def compute_vwap_15m(df) -> float | None:
         lows = [float(v) for v in list(df["low"])]
         closes = [float(v) for v in list(df["close"])]
         vols = [float(v) for v in list(df["volume"])]
-    except Exception:
+    except Exception as e:
+        warn_throttled("vwap", f"[VWAP계산경고] 봉 데이터 해석 실패({type(e).__name__}: {e}) → VWAP 미사용(트랙 A 진입 보류)")
         return None
     n = min(len(highs), len(lows), len(closes), len(vols))
     if n < VWAP_MIN_BARS + 1:

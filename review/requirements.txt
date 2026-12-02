@@ -1,0 +1,18 @@
+# 자동매매 봇 실행 환경 (2026-12-02 정리)
+# 설치: python -m pip install -r requirements.txt
+#  - VM은 .venv 사용: ~/trading_bot/.venv/bin/python
+
+# 업비트 스캐너·트레이더, NH 스캐너·트레이더, NXT/미장 모듈 공통
+requests>=2.31
+python-dotenv>=1.0
+pyupbit>=0.2.33
+pandas>=2.0
+nhplug
+
+# JWT 서명(업비트 직접 REST 호출 / 업비트 WebSocket private)
+PyJWT>=2.8
+
+# upbit_lead_lag_scalper.py (선택 실행 모듈)
+websockets>=12.0
+orjson>=3.9
+httpx[http2]>=0.27

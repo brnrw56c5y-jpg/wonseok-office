@@ -1054,6 +1054,32 @@ class ReconcileAndStateTests(BaseCase):
             0.0)
         self.assertEqual(ll.resolve_order_avg_price(None, side="bid", ord_type="price", executed_qty=1.0), 0.0)
 
+    def test_resolve_order_avg_price_third_fallback_only_for_market_buy(self):
+        """③ price/executed_volume 복원은 '시장가 매수(ord_type="price"·bid)'에만 적용한다(제미나이 최종 리뷰).
+
+        지정가·최유리 주문의 price는 '단가'라서 나누면 평단이 1/n로 왜곡된다.
+        """
+        # 지정가 매수: price는 단가(10,000원) → 폴백 금지
+        self.assertEqual(
+            ll.resolve_order_avg_price({"price": "10000", "ord_type": "limit", "trades": []},
+                                       side="bid", ord_type="limit", executed_qty=2.0),
+            0.0)
+        # ord_type 미상: 단가/투입금액 구분 불가 → 폴백 금지(fail-closed)
+        self.assertEqual(
+            ll.resolve_order_avg_price({"price": "10000", "trades": []},
+                                       side="bid", ord_type="", executed_qty=2.0),
+            0.0)
+        # 시장가 매수는 기존처럼 투입 원화/체결수량으로 복원
+        self.assertAlmostEqual(
+            ll.resolve_order_avg_price({"price": "100000", "trades": []},
+                                       side="bid", ord_type="price", executed_qty=80.0),
+            1250.0, places=9)
+        # 매도는 ord_type이 price여도 복원하지 않는다
+        self.assertEqual(
+            ll.resolve_order_avg_price({"price": "100000", "trades": []},
+                                       side="ask", ord_type="price", executed_qty=80.0),
+            0.0)
+
     async def test_exit_fill_without_position_is_logged_not_applied(self):
         bot = self.make_bot(self.make_cfg(live_trading=True))
         ident = "LLX-ORPHAN"

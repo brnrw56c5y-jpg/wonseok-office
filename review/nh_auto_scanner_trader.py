@@ -290,6 +290,9 @@ DRY_RUN_START_CASH = 1_000_000
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state_nh.json")
 BASE_DIR = pathlib.Path(os.path.dirname(os.path.abspath(__file__)))
 LOG_DIR = BASE_DIR / "logs"          # 학습·손절 슬리피지 로그 디렉터리(테스트에서 임시 경로로 교체 가능)
+# 무인 장기 가동 시 기록 파일이 디스크를 무한 누적하지 않게 .N 백업으로 돌린다(2026-12-02)
+LOG_MAX_BYTES = int(os.getenv("BOT_LOG_MAX_BYTES", str(5 * 1024 * 1024)) or 5 * 1024 * 1024)
+LOG_BACKUPS = int(os.getenv("BOT_LOG_BACKUPS", "3") or 3)
 KST = ZoneInfo("Asia/Seoul")         # 지시서 1: 모든 날짜 경계를 KST로 명시
 KST_TZ = KST
 LOCK_DIR = BASE_DIR / "locks"        # 단일 인스턴스 잠금 디렉터리(테스트에서 임시 경로로 교체 가능)
@@ -487,7 +490,8 @@ def compute_net_pnl(avg_price, fill_price, qty) -> dict:
         avg = float(avg_price or 0)
         fill = float(fill_price or 0)
         q = float(qty or 0)
-    except Exception:
+    except Exception as e:
+        print(f"[손익계산경고] compute_net_pnl 입력 해석 실패({type(e).__name__}: {e}) → 손익 미집계(0)로 처리")
         return out
     if avg <= 0 or fill <= 0 or q <= 0:
         return out
@@ -649,7 +653,9 @@ def compute_atr14(bars, period: int = ATR_PERIOD):
             h = float(bars[i]["high"])
             l = float(bars[i]["low"])
             pc = float(bars[i - 1]["close"])
-        except Exception:
+        except Exception as e:
+            warn_throttled("atr14", f"[ATR계산경고] 봉 데이터 해석 실패({type(e).__name__}: {e}) "
+                                     f"→ ATR 미사용(기존 익절 기준 유지)")
             return None
         if not (is_finite_number(h) and is_finite_number(l) and is_finite_number(pc)):
             return None
@@ -827,6 +833,38 @@ def is_finite_number(x) -> bool:
         return False
 
 
+_WARN_THROTTLE_TS = {}
+
+
+def warn_throttled(key: str, msg: str, interval: float = 600.0) -> None:
+    """같은 진단 경고를 interval 초에 1회만 출력한다(종목·순회 반복 호출에서 로그 스팸 방지)."""
+    now = time.time()
+    if now - float(_WARN_THROTTLE_TS.get(key, 0.0) or 0.0) < interval:
+        return
+    _WARN_THROTTLE_TS[key] = now
+    print(msg)
+
+
+def rotate_log_if_needed(path) -> None:
+    """기록 파일이 LOG_MAX_BYTES를 넘으면 .1~.N 백업으로 돌리고 새 파일로 시작한다(2026-12-02).
+
+    실패해도 기록을 막지 않는다(경고만 남기고 원래 파일에 계속 쓴다).
+    """
+    p = pathlib.Path(path)
+    try:
+        if not p.exists() or p.stat().st_size < int(LOG_MAX_BYTES):
+            return
+        for i in range(int(LOG_BACKUPS) - 1, 0, -1):
+            src = p.with_name(f"{p.name}.{i}")
+            dst = p.with_name(f"{p.name}.{i + 1}")
+            if src.exists():
+                os.replace(src, dst)
+        os.replace(p, p.with_name(f"{p.name}.1"))
+        print(f"[로그로테이션] {p.name} 크기 {int(LOG_MAX_BYTES)}B 초과 → .1 백업(최대 {int(LOG_BACKUPS)}개 유지)")
+    except Exception as e:
+        print(f"[로그로테이션경고] {p}: {type(e).__name__}: {e} (기록은 계속)")
+
+
 def is_valid_price(x) -> bool:
     """'쓸 수 있는 시세'인지: 유한한 숫자이고 0보다 크다.
 
@@ -901,7 +939,9 @@ def concurrent_risk_krw(managed_holdings: dict, include_pending: bool = True) ->
                 rem = info.get("remaining_qty")
                 qty = int(float(rem if rem is not None else info.get("qty", 0) or 0))
                 ref = float(info.get("price_ref") or info.get("order_price") or 0)
-            except Exception:
+            except Exception as e:
+                warn_throttled("risk_sum", f"[동시위험경고] 미체결 매수 수량 해석 실패({type(e).__name__}: {e}) "
+                                             f"→ 해당 주문 위험 제외(과소집계 주의)")
                 continue
             if qty <= 0 or not is_valid_price(ref):
                 continue
@@ -1508,7 +1548,8 @@ def sync_unfilled_orders_from_account() -> int:
             ord_qty = int(float(row.get("orr_qty") or 0))
             cns_qty = int(float(row.get("tot_cns_qty") or 0))
             remain = int(float(row.get("ny_cns_qty") or 0))
-        except Exception:
+        except Exception as e:
+            print(f"[미체결동기화경고] {code} 수량 해석 실패({type(e).__name__}: {e}) → 이 주문은 한도 계산에서 건너뜀")
             continue
         if remain <= 0:
             remain = max(0, ord_qty - cns_qty)
@@ -1578,7 +1619,8 @@ def query_order_fill(code: str, order_no: str, ordered_qty: int):
             filled = int(float(row.get("tot_cns_qty") or 0))
             avg = float(row.get("cns_avg_uit_pr") or 0)
             row_qty = int(float(row.get("orr_qty") or ordered_qty))
-        except Exception:
+        except Exception as e:
+            warn_throttled("fill_row", f"[체결조회경고] 주문 행 해석 실패({type(e).__name__}: {e}) → 다음 행으로")
             continue
         remain_raw = row.get("ny_cns_qty")
         try:
@@ -1871,10 +1913,11 @@ def record_learning_outcome(code: str, outcome: int, reason: str = "", track=Non
             "recent_outcomes_a": recent_outcomes_a[-10:],
             "recent_outcomes_b": recent_outcomes_b[-10:],
         }
+        rotate_log_if_needed(log_dir / "nh_learning_log.jsonl")
         with open(log_dir / "nh_learning_log.jsonl", "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[학습로그경고] {code} 학습 기록 저장 실패({type(e).__name__}: {e}) — 매매 판단에는 영향 없음")
 
 
 def get_adaptive_scale(track=None) -> tuple[float, str]:
@@ -1901,10 +1944,11 @@ def _write_exit_log(entry: dict) -> None:
     """청산 요약을 logs/nh_exit_log.jsonl 에 1줄 추가(부이·키링 분석용). 실패는 거래를 막지 않는다."""
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        rotate_log_if_needed(LOG_DIR / "nh_exit_log.jsonl")
         with open(LOG_DIR / "nh_exit_log.jsonl", "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[청산로그경고] nh_exit_log.jsonl 기록 실패({type(e).__name__}: {e}) — 거래는 계속")
 
 
 def log_exit_summary(code: str, reason: str, exit_price, qty, avg_price) -> str:
@@ -2096,6 +2140,7 @@ def record_stop_loss_fill_quality(code: str, info: dict, filled_qty, fill_price)
             "order_no": info.get("order_no", ""),
         }
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        rotate_log_if_needed(LOG_DIR / "nh_slippage_log.jsonl")
         with open(LOG_DIR / "nh_slippage_log.jsonl", "a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
         print(f"[손절체결품질] {code} 요청→체결확인 {latency:.1f}초 | 기준 {ref_price:,.0f}원 → 체결 {fill_price:,.0f}원 "
@@ -2507,6 +2552,7 @@ def opening_gap_early_exit(code: str, cur: int, open_p: int) -> tuple[bool, str]
 def is_market_panic() -> tuple[bool, str]:
     """코스피/코스닥 중 하나라도 MARKET_PANIC_PCT 이하로 급락 중이면 신규 매수 중단"""
     headers = {"User-Agent": "Mozilla/5.0"}
+    failures = 0
     for idx in ("KOSPI", "KOSDAQ"):
         try:
             r = naver_get(f"https://m.stock.naver.com/api/index/{idx}/basic", headers=headers, timeout=5)
@@ -2514,8 +2560,13 @@ def is_market_panic() -> tuple[bool, str]:
             ratio = float(str(d.get("fluctuationsRatio") or "0").replace(",", ""))
             if ratio <= MARKET_PANIC_PCT:
                 return True, f"{idx} {ratio:+.2f}%"
-        except Exception:
+        except Exception as e:
+            failures += 1
+            warn_throttled(f"index_panic_{idx}", f"[지수경고] {idx} 지수 조회 실패({type(e).__name__}: {e}) "
+                                                 f"→ 직권 급락 판단에서 제외")
             continue
+    if failures >= 2:
+        warn_throttled("index_panic_all", "[지수경고] 코스피·코스닥 등락률 모두 조회 실패 → 시장 급락 차단 미적용")
     return False, ""
 
 
@@ -3096,6 +3147,10 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
         print(f"[DRY_RUN] {side.upper()} {code} | {qty}주 | {price_str} | 가상체결 {fill_price:,.0f}원 "
               f"(실제 주문·계좌접근 없음)")
         applied = record_fill(code, side, qty, fill_price, avg_price=avg_price, source="DRY_RUN 가상체결")
+        # 1차 절반 익절(DRY_RUN 가상체결)도 실전과 같은 트레일링·본절 잠금으로 동기화한다(제미나이 최종 리뷰).
+        #  가상 체결은 pending을 만들지 않아 sync_half_tp_fill의 pending 경로를 타지 않으므로 여기서 직접 호출한다.
+        if side == "sell" and is_half_tp and applied > 0:
+            sync_half_tp_fill(code, {"side": "sell", "is_half_tp": True}, applied)
         out.update(accepted=True, filled_qty=applied, fill_price=fill_price, pending_qty=0,
                    order_no=f"DRY-{int(time.time())}")
         daily_trades.append(f"{now_str} {tag} {side.upper()} {code} {qty}주 ({price_str}) {reason}".strip())
@@ -3449,8 +3504,12 @@ def fetch_index_change_pct() -> dict:
             ratio = float(str(d.get("fluctuationsRatio") or "").replace(",", ""))
             if is_finite_number(ratio):
                 out[idx] = ratio
-        except Exception:
+        except Exception as e:
+            warn_throttled(f"index_chg_{idx}", f"[지수경고] {idx} 등락률 조회 실패({type(e).__name__}: {e}) "
+                                                 f"→ 조건4(지수) 판단에서 제외")
             continue
+    if not out:
+        warn_throttled("index_chg_all", "[지수경고] 코스피·코스닥 등락률 모두 조회 실패 → 스윙 조건4 판단 불가")
     if out:
         _INDEX_CHANGE_CACHE["ts"] = now_ts
         _INDEX_CHANGE_CACHE["data"] = dict(out)
