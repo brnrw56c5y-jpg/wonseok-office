@@ -280,8 +280,8 @@ def simulate_portfolio(frames, label, fee_rt, slip_rt, initial_cash=1_000_000,
                 if row["contraction"] <= contraction_max: score += 15
                 if bool(row["breakout"]) and row["vol_ratio"] >= vol_min: score += 25
                 score += 15  # daily OHLCV has no historic bid/ask; 0.15% spread proxy
-                if score >= (85 if rg == "sideways" else 70):
-                    candidates.append((symbol, score, 1.5 * float(row["atr"])))
+                if score >= (sideways_min if rg == "sideways" else bull_min):
+                    candidates.append((symbol, score, atr_mult * float(row["atr"])))
             if candidates:
                 pending[next_dt] = candidates
 
