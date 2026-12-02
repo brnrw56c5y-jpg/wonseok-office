@@ -306,6 +306,7 @@ def reset():
     up.DRY_RUN = False
     up.DRY_RUN_ALLOW_ACCOUNT_READ = False
     up.API_CALL_TRANSPORT = None
+    up.API_THROTTLE = up.ApiThrottle(0.0)   # 테스트에서는 호출 간 최소 간격 대기 없이(실제 sleep 금지)
     up.ORDER_FILL_WAIT_SEC = 0.0
     up.ORDER_FILL_RETRY_INTERVAL_SEC = 0.0
     up.ORDER_FILL_RETRIES = 2
@@ -3625,6 +3626,79 @@ def test_daily_summary_includes_exit_reason_section_upbit():
     assert "[일일정산]" in out, out[-300:]
 
 
+def test_pyupbit_account_call_retries_and_throttles_upbit():
+    """pyupbit 계정 호출도 스로틀·일시 오류 재시도를 타고, retry=False면 재시도하지 않는다"""
+    reset()
+    delays = []
+    old_sleep = up.API_SLEEP_FN
+    up.API_SLEEP_FN = lambda s: delays.append(float(s))
+    try:
+        calls = {"n": 0}
+
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ValueError("Expecting value: line 1 column 1 (char 0)")
+            return ["ok"]
+
+        assert up.pyupbit_account_call("잔고조회", flaky) == ["ok"], "일시 오류 재시도 실패"
+        assert calls["n"] == 2, calls
+        assert delays, "재시도 백오프 대기가 없음"
+
+        def boom():
+            raise ValueError("429 non-json body")
+
+        raised = False
+        try:
+            up.pyupbit_account_call("매수취소", boom, retry=False)
+        except ValueError:
+            raised = True
+        assert raised, "retry=False인데 예외를 삼킴"
+
+        # 호출 간 최소 간격(스로틀) 적용
+        up.API_THROTTLE = up.ApiThrottle(0.05)
+        delays.clear()
+        up.pyupbit_account_call("잔고조회", lambda: [])
+        up.pyupbit_account_call("잔고조회", lambda: [])
+        assert any(abs(d - 0.05) < 0.03 for d in delays), f"최소 간격 미적용: {delays}"
+    finally:
+        up.API_SLEEP_FN = old_sleep
+        up.API_THROTTLE = up.ApiThrottle(0.0)
+
+
+def test_query_upbit_order_falls_back_to_signed_get_upbit():
+    """pyupbit 주문조회가 JSONDecodeError로 막히면 서명 GET /v1/order?uuid=로 체결을 확인한다"""
+    reset()
+    pyupbit_calls = {"n": 0}
+
+    class BrokenClient:
+        def get_order(self, order_no):
+            pyupbit_calls["n"] += 1
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    seen = {}
+
+    def transport(method, path, params):
+        seen.update(method=method, path=path, params=dict(params))
+        return {"uuid": "u-abc", "market": "KRW-BTC", "side": "bid", "state": "done",
+                "volume": "10", "executed_volume": "10", "remaining_volume": "0",
+                "trades": [{"price": "1000", "volume": "10"}]}
+
+    old_sleep = up.API_SLEEP_FN
+    up.API_SLEEP_FN = lambda s: None
+    up.upbit = BrokenClient()
+    up.API_CALL_TRANSPORT = transport
+    try:
+        row = up.query_upbit_order("u-abc", "buy", 10.0, 1_000.0)
+    finally:
+        up.API_SLEEP_FN = old_sleep
+        up.API_CALL_TRANSPORT = None
+    assert pyupbit_calls["n"] == 1 + up.API_MAX_RETRIES, f"pyupbit 재시도 횟수가 다름: {pyupbit_calls}"
+    assert seen.get("path") == "/v1/order" and seen["params"].get("uuid") == "u-abc", seen
+    assert row and abs(row["filled_qty"] - 10.0) < 1e-9 and abs(row["fill_price"] - 1000.0) < 1e-9, row
+    assert row["remaining_qty"] == 0.0 and row["source"].startswith("주문조회"), row
+
+
 if __name__ == "__main__":
     tests = [        ("① 손절 즉시 체결 → 1회 집계", test_stop_loss_immediate_fill_counted_once),
         ("⑬ cancel_wait을 잔량 0으로 보지 않음", test_cancel_wait_is_not_zero_remaining),
@@ -3764,6 +3838,8 @@ if __name__ == "__main__":
         ("㉔ identifier 조회 일시 파싱 오류 재시도", test_query_order_by_intent_retries_transient_parse_error_upbit),
         ("㉔ 청산 사유별 건수·승률·순손익 집계(가짜 티커 제외)", test_exit_reason_summary_upbit),
         ("㉔ 일일정산 4장 청산 사유별 성과", test_daily_summary_includes_exit_reason_section_upbit),
+        ("㉔ pyupbit 계정 호출 스로틀·재시도", test_pyupbit_account_call_retries_and_throttles_upbit),
+        ("㉔ 주문조회 예외 → 서명 GET uuid 폴백", test_query_upbit_order_falls_back_to_signed_get_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

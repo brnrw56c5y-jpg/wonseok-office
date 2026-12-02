@@ -146,11 +146,13 @@
  65) `upbit_tick_size()`는 트레일링 청산가 계산에 쓰는 **보수적(굵은) 표**로 그대로 둔다: 굵은 단위로 내림해도 항상 유효한
      호가이고, 실주문은 전부 시장가라 호가 검증(invalid_price_*)에 걸리지 않는다. 정밀 표는 지정가·표시용으로 분리해
      기존 청산 트리거 동작을 바꾸지 않는다.
- 66) 계정 API 호출 스로틀러(ApiThrottle): 서명 REST 호출 사이 최소 간격(기본 0.12초 ≈ 8회/초)을 두고, 429를 받으면
-     Retry-After(또는 기본 쿨다운)만큼 전역 대기한다. 조회(GET)는 429·5xx·네트워크 오류·본문 파싱 실패를 짧은 백오프로
-     재시도(멱등)하고, 주문(POST)/취소(DELETE)는 429(거래소가 거절한 응답)일 때만 재시도한다. 타임아웃·연결 끊김은
+ 66) 계정 API 호출 스로틀러(ApiThrottle): 서명 REST 호출과 pyupbit 계정 호출(잔고·주문조회·취소) 사이
+     최소 간격(기본 0.12초 ≈ 8회/초)을 두고, 429를 받으면 Retry-After(또는 기본 쿨다운)만큼 전역 대기한다.
+     조회(GET)·잔고·주문조회는 429·5xx·네트워크 오류·본문 파싱 실패를 짧은 백오프로 재시도(멱등)하고,
+     주문(POST)/취소(DELETE)는 429(거래소가 거절한 응답)일 때만 재시도한다. 타임아웃·연결 끊김은
      접수 여부 불명이므로 재전송하지 않고 기존 uncertain 잠금 경로로 넘긴다(중복 주문 방지·fail-closed 유지).
-     `query_order_by_intent()`도 `JSONDecodeError` 등 일시 오류를 백오프 재시도한 뒤 identifier 단건 조회로 넘어간다.
+     pyupbit은 429 응답을 JSON으로 파싱하다 JSONDecodeError를 올리며 예외 이름만 print해 로그에 섞이므로,
+     `query_order_by_intent()`·`query_upbit_order()`는 백오프 재시도 후 identifier/uuid 단건 서명 조회로 넘어간다.
  67) `summarize_exit_log()`: `logs/upbit_exit_log.jsonl`을 종료 사유별(하드손절·트레일링·60분 시간청산·목표익절·1차익절·
      기회비용회전)로 건수·승률·총순손익·평균순손익을 집계한다(테스트 가짜 티커 제외). 일일정산 4장에도 같은 요약을 남긴다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
@@ -1084,7 +1086,7 @@ def exchange_holding_qty(ticker: str):
         return None
     cur = str(ticker).split("-", 1)[-1]
     try:
-        rows = upbit.get_balances()
+        rows = pyupbit_account_call(f"잔고대조 {ticker}", upbit.get_balances)
     except Exception as e:
         print(f"[잔고대조오류] {ticker}: {type(e).__name__}: {e}")
         return None
@@ -1189,10 +1191,21 @@ def query_upbit_order(order_no: str, side: str, ordered_qty: float, est_price: f
         # 주문번호가 없으면 엉뚱한 주문을 조회할 수 있다 → 잔고 대조로 넘긴다
         return None
     try:
-        o = upbit.get_order(order_no)
+        o = pyupbit_account_call(f"주문조회 {order_no}", upbit.get_order, order_no)
     except Exception as e:
-        print(f"[체결조회오류] {order_no}: {e}")
-        return None
+        print(f"[체결조회오류] {order_no}: {type(e).__name__}: {e} → 서명 REST 단건 조회로 재확인")
+        o = None
+    if o is None:
+        # pyupbit 조회가 예외(429·파싱 실패로 자주 발생)로 막혔을 때 서명 GET /v1/order?uuid= 로 한 번 더 확인한다(읽기 전용).
+        # pyupbit이 정상적으로 빈 dict를 돌려준 경우('해당 주문 없음')는 종전처럼 None으로 둔다.
+        if API_CALL_TRANSPORT is not None or (ACCESS_KEY and SECRET_KEY):
+            try:
+                row = upbit_api_call("get", "/v1/order", {"uuid": order_no})
+            except Exception as e:
+                print(f"[체결조회오류] {order_no} 서명 조회 실패: {type(e).__name__}: {e}")
+                row = None
+            if isinstance(row, dict) and str(row.get("uuid") or ""):
+                o = row
     if not isinstance(o, dict) or "uuid" not in o:
         return None
     state = str(o.get("state", "") or "")
@@ -1461,6 +1474,28 @@ def _is_transient_query_error(e) -> bool:
         return True
     name = type(e).__name__.lower()
     return any(k in name for k in ("jsondecode", "connection", "timeout", "incompleteread"))
+
+
+def pyupbit_account_call(desc: str, fn, *args, retry: bool = True, **kwargs):
+    """pyupbit 계정 API 호출(잔고·주문조회·취소)에 스로틀·일시 오류 재시도를 적용한다.
+
+    pyupbit은 429 응답 본문이 JSON이 아니어도 resp.json()을 부르다 JSONDecodeError를 올리고,
+    내부에서 예외 이름만 print()해 로그를 오염시킨다(429일 때 흔함). 여기서 호출 간격을 지키고
+    짧은 백오프로 다시 시도해, 일시 429·파싱 실패로 잔고·주문조회가 통째로 비는 일을 줄인다.
+    retry=False(취소 요청 등)여도 호출 간격은 지킨다.
+    """
+    attempts = (API_MAX_RETRIES + 1) if retry else 1
+    for attempt in range(attempts):
+        if attempt > 0:
+            _api_sleep(min(API_RETRY_MAX_SLEEP_SEC, API_BACKOFF_BASE_SEC * (2 ** (attempt - 1))))
+        API_THROTTLE.wait()
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            if retry and _is_transient_query_error(e) and attempt < attempts - 1:
+                print(f"[API재시도] {desc} 일시 오류({type(e).__name__}) → 재시도 {attempt + 1}/{API_MAX_RETRIES}")
+                continue
+            raise
 
 
 def query_order_by_intent(intent_id: str):
@@ -2459,7 +2494,7 @@ def get_all_positions() -> dict:
     global BALANCE_SNAPSHOT_OK
     positions = {}
     BALANCE_PARSE_ERROR_TICKERS.clear()
-    balances = upbit.get_balances()
+    balances = pyupbit_account_call("잔고조회", upbit.get_balances)
     if not isinstance(balances, list):
         print(f"[잔고경고] get_balances 응답 형식 이상({type(balances).__name__}) → 기존 상태 보존(포지션 정리 안 함)")
         raise RuntimeError("get_balances 응답 형식 이상(목록 아님)")
@@ -3640,7 +3675,7 @@ def cancel_live_buy_before_sell(ticker: str) -> bool:
         print(f"[손절보류] {ticker} 업비트 클라이언트 없음 → 매수 미체결 취소 확인 불가, 매도 보류")
         return False
     try:
-        u.cancel_order(buy_uuid)
+        pyupbit_account_call("매수취소", u.cancel_order, buy_uuid, retry=False)
         print(f"[손절우선] {ticker} 기존 매수 미체결({buy_uuid}) 취소 요청")
     except Exception as ce:
         print(f"[손절우선] {ticker} 매수 미체결({buy_uuid}) 취소 요청 실패({type(ce).__name__}: {ce}) "
