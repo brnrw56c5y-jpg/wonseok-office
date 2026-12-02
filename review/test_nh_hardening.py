@@ -503,12 +503,153 @@ class NhFinalDirectiveTest(unittest.TestCase):
         nh.pending_orders["000660"] = {"side": "sell", "qty": 2, "remaining_qty": 2, "filled_qty": 0,
                                        "ts": time.time(), "status": nh.ORDER_STATUS_ACCEPTED,
                                        "is_stop_loss": False, "stop_loss_counted": False}
+        # 부이 #426: 잔고 목록에서 종목이 '빠진' 것은 연속 BALANCE_ZERO_CONFIRM회 확인 후에만 수동청산으로 인정한다
+        nh.balance_zero_streak.clear()
+        nh.update_balance_zero_streaks({})
+        cleared = nh.sync_manual_liquidations({})
+        self.assertEqual(cleared, 0)
+        self.assertIn("005930", nh.bot_managed_qty)
+        self.assertIn("005930", nh.trailing_state)
+        nh.update_balance_zero_streaks({})
         cleared = nh.sync_manual_liquidations({})
         self.assertEqual(cleared, 1)
         self.assertNotIn("005930", nh.bot_managed_qty)
         self.assertNotIn("005930", nh.trailing_state)
         self.assertIn("000660", nh.bot_managed_qty)
         self.assertTrue(any("[수동청산동기화]" in t for t in nh.daily_trades), nh.daily_trades)
+        nh.balance_zero_streak.clear()
+
+    # ---------------- 부이 #426: 1차 절반 익절 지연 체결 동기화 ----------------
+    def _confirm_with_fill(self, info: dict, fill: dict) -> None:
+        nh.pending_orders["005930"] = info
+        orig_query = nh.query_order_fill
+        orig_sleep = nh.time.sleep
+        orig_save = nh.save_state
+        nh.query_order_fill = lambda c, o, q: dict(fill)
+        nh.time.sleep = lambda _: None
+        nh.save_state = lambda *a, **k: None
+        try:
+            nh.confirm_pending_order("005930")
+        finally:
+            nh.query_order_fill = orig_query
+            nh.time.sleep = orig_sleep
+            nh.save_state = orig_save
+
+    def _half_tp_info(self, *, is_half_tp=True, reason="1차익절 +3.20%", qty=2) -> dict:
+        return {"side": "sell", "qty": qty, "remaining_qty": qty, "filled_qty": 0,
+                "ts": time.time(), "order_no": "HALF1", "price_ref": 10_320.0,
+                "avg_price": 10_000.0, "before_qty": 4, "reason": reason,
+                "status": nh.ORDER_STATUS_ACCEPTED, "intent_id": "SUB-SELL-005930-H",
+                "is_stop_loss": False, "is_half_tp": is_half_tp, "stop_loss_counted": False}
+
+    def test_half_tp_delayed_fill_syncs_trailing_and_breakeven(self):
+        """1차 절반 익절이 pending으로 남았다가 체결 확정 → half_sold·trailing_active·본절 잠금"""
+        nh.DRY_RUN = False
+        nh.bot_managed_qty["005930"] = 4
+        nh.trailing_state["005930"] = {"half_sold": False, "trailing_active": False,
+                                      "peak_pnl": 3.2, "tp1_pct": 3.0}
+        self._confirm_with_fill(
+            self._half_tp_info(),
+            {"filled_qty": 2, "fill_price": 10_320.0, "remaining_qty": 0, "source": "테스트"},
+        )
+        st = nh.trailing_state["005930"]
+        self.assertTrue(st.get("half_sold"), "지연 체결된 1차 익절인데 half_sold가 False")
+        self.assertTrue(st.get("trailing_active"), "남은 절반의 트레일링 추적이 켜지지 않음")
+        self.assertGreaterEqual(float(st.get("trail_floor")), float(nh.BEP_LOCK_PCT),
+                                "1차 익절 후 본절 잠금이 걸리지 않음")
+
+    def test_half_tp_partial_fill_also_syncs_once(self):
+        """절반 익절이 부분 체결(1/2주)로 확정돼도 동기화하고, 추가 체결에서 중복 반영하지 않는다"""
+        nh.DRY_RUN = False
+        nh.bot_managed_qty["005930"] = 4
+        nh.trailing_state["005930"] = {"half_sold": False, "trailing_active": False, "peak_pnl": 3.2}
+        info = self._half_tp_info()
+        self._confirm_with_fill(
+            info,
+            {"filled_qty": 1, "fill_price": 10_320.0, "remaining_qty": 1, "source": "테스트"},
+        )
+        self.assertTrue(nh.trailing_state["005930"].get("half_sold"))
+        self.assertTrue(info.get("half_tp_synced"))
+        # 남은 1주가 뒤늦게 체결되고 pending에서 사라진 뒤 다시 동기화를 시도해도 새로 쓰지 않는다
+        self.assertFalse(nh.sync_half_tp_fill("005930", info, 1))
+
+    def test_non_half_sell_fill_does_not_start_trailing(self):
+        """손절 등 일반 매도 체결은 half_sold·트레일링을 켜지 않는다"""
+        nh.DRY_RUN = False
+        nh.bot_managed_qty["005930"] = 4
+        nh.trailing_state["005930"] = {"half_sold": False, "trailing_active": False, "peak_pnl": -2.5}
+        self._confirm_with_fill(
+            self._half_tp_info(is_half_tp=False, reason="손절 -2.60%", qty=4),
+            {"filled_qty": 4, "fill_price": 9_740.0, "remaining_qty": 0, "source": "테스트"},
+        )
+        st = nh.trailing_state["005930"]
+        self.assertFalse(st.get("half_sold"))
+        self.assertFalse(st.get("trailing_active"))
+
+    def test_place_order_persists_is_half_tp_flag(self):
+        """place_order가 is_half_tp를 pending·상태 파일에 남겨 재시작·지연 체결에서도 구분된다"""
+        nh.DRY_RUN = False
+        nh.bot_managed_qty["005930"] = 4
+        orig_call = nh.call
+        orig_sleep = nh.time.sleep
+        try:
+            nh.STATE_FILE = os.path.join(self.tmpdir, "half_tp_state.json")
+            nh.call = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("응답 없음"))
+            nh.time.sleep = lambda _: None
+            nh.place_order("sell", "005930", 2, price=0, reason="1차익절 +3.2%",
+                           ref_price=10_320.0, avg_price=10_000.0, before_qty=4, is_half_tp=True)
+            info = nh.pending_orders.get("005930") or {}
+            self.assertTrue(info.get("is_half_tp"), "pending에 is_half_tp가 없음")
+            saved = pathlib.Path(nh.STATE_FILE).read_text(encoding="utf-8")
+            self.assertIn("is_half_tp", saved, "상태 파일에 is_half_tp가 저장되지 않음")
+        finally:
+            nh.call = orig_call
+            nh.time.sleep = orig_sleep
+
+    def test_adopt_open_order_has_no_unreachable_return(self):
+        """도달 불가 코드 정리: return 뒤에 실행되지 않는 문장이 남아 있지 않다"""
+        import ast
+        tree = ast.parse(inspect.getsource(nh.adopt_open_order_for_uncertain).lstrip())
+        func = tree.body[0]
+
+        def _dead_after_return(node) -> bool:
+            for field in ("body", "orelse", "finalbody"):
+                block = getattr(node, field, None)
+                if not isinstance(block, list):
+                    continue
+                for idx, stmt in enumerate(block):
+                    if isinstance(stmt, ast.Return) and idx != len(block) - 1:
+                        return True
+                    if _dead_after_return(stmt):
+                        return True
+            return False
+
+        self.assertFalse(_dead_after_return(func), "return 뒤에 도달 불가능한 문장이 남아 있음")
+
+    def test_balance_zero_needs_two_confirmed_snapshots(self):
+        """브로커 일시 빈 잔고 1회로 수동청산·포지션 정리를 확정하지 않는다(부이 #426)"""
+        nh.bot_managed_qty["005930"] = 3
+        nh.trailing_state["005930"] = {"half_sold": False, "peak_pnl": 1.0}
+        nh.balance_zero_streak.clear()
+        nh.update_balance_zero_streaks({})
+        self.assertEqual(nh.sync_manual_liquidations({}), 0)
+        self.assertTrue(nh.balance_zero_confirmed("005930") is False)
+        self.assertIn("005930", nh.bot_managed_qty)
+        # 불완전 응답이 끼면 연속 카운트가 끊긴다
+        nh._reset_balance_zero_streaks("테스트 불완전 응답")
+        nh.update_balance_zero_streaks({})
+        self.assertFalse(nh.balance_zero_confirmed("005930"))
+        self.assertEqual(nh.sync_manual_liquidations({}), 0)
+        # 두 번째 연속 확인 → 정리
+        nh.update_balance_zero_streaks({})
+        self.assertTrue(nh.balance_zero_confirmed("005930"))
+        self.assertEqual(nh.sync_manual_liquidations({}), 1)
+        self.assertNotIn("005930", nh.bot_managed_qty)
+        # 목록에 '수량 0'으로 실제 있었으면 즉시 확정(빈 응답과 구분)
+        nh.bot_managed_qty["000660"] = 2
+        nh.balance_zero_streak.clear()
+        nh.update_balance_zero_streaks({"000660": {"qty": 0, "avg_price": 10_000.0}})
+        self.assertEqual(nh.sync_manual_liquidations({"000660": {"qty": 0, "avg_price": 10_000.0}}), 1)
 
     # ---------------- 3-4 / 4-1 리스크 기반 예산·최소 2주 ----------------
     def test_risk_based_budget_matches_seed(self):

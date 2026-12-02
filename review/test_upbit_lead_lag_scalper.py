@@ -976,6 +976,84 @@ class ReconcileAndStateTests(BaseCase):
         self.assertAlmostEqual(bot.positions["KRW-SOL"].qty, 0.3, places=9)
         self.assertEqual(pending.state, "open")
 
+    async def test_reconcile_market_buy_restores_entry_price_from_trades(self):
+        """업비트 시장가 매수(ord_type=price) done 응답엔 avg_price가 없다 → trades 가중평균으로 진입 평단 복원"""
+        ident = "LLE-MKT-TRADES"
+
+        def handler(method, url, content):
+            return FakeResponse(200, {
+                "uuid": "uuid-mkt", "identifier": ident, "state": "done", "ord_type": "price",
+                "price": "100000.0", "executed_volume": "100.0", "remaining_volume": "0.0",
+                "trades": [
+                    {"volume": "60.0", "price": "990.0"},
+                    {"volume": "40.0", "price": "1015.0"},
+                ],
+            })
+
+        bot = self.make_bot(self.make_cfg(live_trading=True), handler=handler)
+        self.add_ctx(bot)
+        pending = ll.PendingOrder(
+            identifier=ident, market="KRW-SOL", side="bid", ord_type="price",
+            request_krw=100_000.0, state="uncertain", uuid="uuid-mkt",
+            created_ts=bot.clock(), created_wall=bot.wall_clock(), updated_ts=bot.clock(),
+        )
+        bot.pending[ident] = pending
+        bot.market_pending["KRW-SOL"] = ident
+        bot.clock.advance(5)
+        await bot.reconcile_pending()
+        pos = bot.positions.get("KRW-SOL")
+        self.assertIsNotNone(pos, "시장가 매수 대사가 포지션을 만들지 못함(entry_price_missing)")
+        self.assertAlmostEqual(pos.entry_price, (60 * 990.0 + 40 * 1015.0) / 100.0, places=6)
+        self.assertAlmostEqual(pos.qty, 100.0, places=9)
+        self.assertFalse(bot.has_active_order("KRW-SOL"))
+
+    async def test_reconcile_market_buy_entry_price_falls_back_to_price_over_volume(self):
+        """trades 배열이 비어 있으면 시장가 매수의 price(투입 원화) / executed_volume으로 진입 평단 복원"""
+        ident = "LLE-MKT-NOTRADES"
+
+        def handler(method, url, content):
+            return FakeResponse(200, {
+                "uuid": "uuid-mkt2", "identifier": ident, "state": "done", "ord_type": "price",
+                "price": "100000.0", "executed_volume": "80.0", "remaining_volume": "0.0",
+                "trades": [],
+            })
+
+        bot = self.make_bot(self.make_cfg(live_trading=True), handler=handler)
+        self.add_ctx(bot)
+        pending = ll.PendingOrder(
+            identifier=ident, market="KRW-SOL", side="bid", ord_type="price",
+            request_krw=100_000.0, state="uncertain", uuid="uuid-mkt2",
+            created_ts=bot.clock(), created_wall=bot.wall_clock(), updated_ts=bot.clock(),
+        )
+        bot.pending[ident] = pending
+        bot.market_pending["KRW-SOL"] = ident
+        bot.clock.advance(5)
+        await bot.reconcile_pending()
+        pos = bot.positions.get("KRW-SOL")
+        self.assertIsNotNone(pos, "trades 비어 있을 때 시장가 매수 평단 복원 실패")
+        self.assertAlmostEqual(pos.entry_price, 100_000.0 / 80.0, places=6)
+        self.assertAlmostEqual(pos.qty, 80.0, places=9)
+
+    def test_resolve_order_avg_price_prefers_avg_price_and_ignores_bad_rows(self):
+        """순수 함수: avg_price 우선, 비정상 trades 행 무시, 매도는 price/volume 폴백 금지"""
+        self.assertAlmostEqual(
+            ll.resolve_order_avg_price({"avg_price": "1000.0", "trades": [{"volume": "1", "price": "9"}]},
+                                       side="bid", ord_type="price", executed_qty=1.0),
+            1000.0, places=9)
+        self.assertAlmostEqual(
+            ll.resolve_order_avg_price({"trades": [{"volume": "0", "price": "1000"},
+                                                   {"volume": "2", "price": "1000.0"},
+                                                   {"volume": "x", "price": "1"},
+                                                   "bad-row"]},
+                                       side="bid", ord_type="price", executed_qty=2.0),
+            1000.0, places=9)
+        # 시장가 매도(market)는 price 필드가 없어 폴백하지 않는다(0.0 → 호출측 fail-closed)
+        self.assertEqual(
+            ll.resolve_order_avg_price({"price": "100000.0", "trades": []},
+                                       side="ask", ord_type="market", executed_qty=100.0),
+            0.0)
+        self.assertEqual(ll.resolve_order_avg_price(None, side="bid", ord_type="price", executed_qty=1.0), 0.0)
+
     async def test_exit_fill_without_position_is_logged_not_applied(self):
         bot = self.make_bot(self.make_cfg(live_trading=True))
         ident = "LLX-ORPHAN"

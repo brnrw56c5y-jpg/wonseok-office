@@ -37,6 +37,10 @@
   **taker 매수 체결 금액 비율**이 `min_taker_buy_ratio`(기본 0.65) 이상일 때만 진입한다.
   표본이 `min_taker_sample_krw`보다 적으면 판정하지 않고 진입을 막는다(가짜 펌핑·매도폭탄 직전
   추격 진입 차단, fail-closed). `require_taker_buy_ratio=0`으로 끌 수 있다.
+- **시장가 매수 REST 대사 평단 복원(부이 #426)**: 업비트 시장가 매수(`ord_type="price"`) 완료 응답에는
+  `avg_price`가 없고 총 주문금액(`price`)과 `trades` 배열만 온다. `reconcile_pending()`은
+  `resolve_order_avg_price()`로 ① trades 거래량 가중평균 ② 비어 있으면 `price / executed_volume`
+  순서로 진입 평단을 복원한다(못 하면 `entry_price_missing`으로 체결·포지션이 누락됐다).
 
 의존성
 ------
@@ -78,7 +82,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
-from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlencode
 
 # --------------------------------------------------------------------------
@@ -665,6 +669,64 @@ def taker_flow(
         "ratio": buy_krw / total,
         "trades": float(count),
     }
+
+
+def resolve_order_avg_price(
+    body: Mapping[str, Any],
+    *,
+    side: str = "",
+    ord_type: str = "",
+    executed_qty: float = 0.0,
+) -> float:
+    """주문조회 응답에서 체결 평단을 복원한다(재시작·REST 대사 공용 순수 함수).
+
+    업비트 **시장가 매수(ord_type="price")** 완료 응답에는 `avg_price`가 없고
+    총 주문금액(`price`)과 `trades` 배열만 온다. 이때 avg_price를 0으로 두면
+    대사(done) 경로가 `entry_price_missing`으로 포지션을 만들지 못해 매수 체결이 누락된다.
+
+    1) 응답의 avg_price가 유효하면 그대로 쓴다(지정가·시장가 매도).
+    2) trades 배열의 거래량 가중평균을 쓴다(부분체결 누적 반영).
+    3) trades가 비었으면 시장가 매수의 price(투입 원화) / executed_volume으로 복원한다.
+    복원할 수 없으면 0.0(호출측 fail-closed 판단).
+    """
+    if not isinstance(body, Mapping):
+        return 0.0
+    try:
+        avg = float(body.get("avg_price") or 0.0)
+    except (TypeError, ValueError):
+        avg = 0.0
+    if math.isfinite(avg) and avg > 0:
+        return avg
+
+    vol_sum = 0.0
+    amt_sum = 0.0
+    trades = body.get("trades")
+    if isinstance(trades, (list, tuple)):
+        for row in trades:
+            if not isinstance(row, Mapping):
+                continue
+            try:
+                vol = float(row.get("volume") or 0.0)
+                price = float(row.get("price") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(vol) and math.isfinite(price)) or vol <= 0 or price <= 0:
+                continue
+            vol_sum += vol
+            amt_sum += vol * price
+    if vol_sum > 0 and amt_sum > 0:
+        return amt_sum / vol_sum
+
+    # 시장가 매수('price' 주문)의 price 필드는 단가가 아니라 '투입 원화 금액'이다.
+    if side == "bid" and str(ord_type or "") != "market":
+        try:
+            invested = float(body.get("price") or 0.0)
+            qty = float(executed_qty or 0.0)
+        except (TypeError, ValueError):
+            invested, qty = 0.0, 0.0
+        if math.isfinite(invested) and math.isfinite(qty) and invested > 0 and qty > 0:
+            return invested / qty
+    return 0.0
 
 
 def evaluate_entry_signal(
@@ -1731,6 +1793,29 @@ class LeadLagScalper:
         log.warning("[청산거절:%s] %s %s — 포지션 유지", reason, market, res.error)
 
     # ---- 체결 반영 -----------------------------------------------------
+    def _resolve_fill_price(
+        self, pending: PendingOrder, body: Dict[str, Any], executed_qty: float
+    ) -> float:
+        """주문조회 응답 → 체결 평단. 이미 알고 있는 값(WS·직전 대사)은 덮어쓰지 않는다.
+
+        시장가 매수(ord_type="price") 완료 응답은 avg_price가 없어 진입 평단을 복원해야 한다.
+        복원에 실패하면 보유 중인 포지션의 평단(REST 대사 재조회)을 유지하고, 그것도 없으면 0.0.
+        """
+        avg = resolve_order_avg_price(
+            body,
+            side=pending.side,
+            ord_type=pending.ord_type,
+            executed_qty=executed_qty,
+        )
+        if avg > 0:
+            return avg
+        if pending.avg_price and math.isfinite(pending.avg_price) and pending.avg_price > 0:
+            return float(pending.avg_price)
+        pos = self.positions.get(pending.market)
+        if pending.side == "bid" and pos is not None and pos.entry_price > 0:
+            return float(pos.entry_price)
+        return 0.0
+
     def _apply_fill(
         self,
         pending: PendingOrder,
@@ -1987,17 +2072,18 @@ class LeadLagScalper:
                         self._apply_fill(
                             pending,
                             executed_qty=executed,
-                            avg_price=float(body.get("avg_price") or 0.0),
+                            avg_price=self._resolve_fill_price(pending, body, executed),
                             state=state,
                         )
                     pending.state = "open"
                 elif state in ("cancel", "prevented"):
                     self._settle_pending(pending, "cancel", "조회: 취소")
                 elif state == "done":
+                    executed = float(body.get("executed_volume") or 0.0)
                     self._apply_fill(
                         pending,
-                        executed_qty=float(body.get("executed_volume") or 0.0),
-                        avg_price=float(body.get("avg_price") or 0.0),
+                        executed_qty=executed,
+                        avg_price=self._resolve_fill_price(pending, body, executed),
                         state="done",
                     )
                     self._settle_pending(pending, "done")

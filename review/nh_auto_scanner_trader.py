@@ -140,6 +140,14 @@ NH투자증권(나무/N2) Namuh PLUG + 자동 주도주 스캐너 (PC 단독 실
      시가·저가·거래량=0 으로 실전(NH currentPrice)과 값이 달라 스윙 판정이 모의에서만 틀렸다.
   57) 네이버 조회에 `naver_get()`(requests.Session 재사용 + 0.12초 간격)을 쓴다: 일봉·분봉·지수·등락률·
      모의시세 조회가 매번 연결을 새로 열지 않아 지연·차단 위험이 줄어든다(Session 없는 환경은 requests.get 폴백).
+- 제미나이 5파일 검증 → 셋톡 부이 #426 보완(2026-12-02):
+  58) 1차(절반) 익절 매도가 pending으로 남았다가 지연·부분 체결로 확정되면 `sync_half_tp_fill()`이
+     `half_sold=True`·`trailing_active=True`·본절 잠금(+0.3%)을 동기화한다(`place_order(is_half_tp=)` →
+     pending·상태 파일에 보존). 전에는 즉시 체결 경로만 걸어 남은 절반이 트레일링 없이 방치됐다.
+  59) `adopt_open_order_for_uncertain()` 끝의 도달 불가 `return False` 정리(정적 결함 제거).
+  60) `sync_manual_liquidations()`·잔고 목록 정리 모두 `BALANCE_ZERO_CONFIRM=2` 연속 빈 잔고 확인 후에만
+     수동 청산으로 판정한다(`update_balance_zero_streaks`·`balance_zero_confirmed`). 브로커의 일시 빈 잔고
+     응답 한 번으로 bot_managed_qty·trailing_state가 지워져 손절 감시가 끊기는 것을 막는다(불완전 응답은 카운트 리셋).
 - 기본값: DRY_RUN = True, USE_MOCK = True (실전 서버는 환경변수 DRY_RUN=false, USE_MOCK=false 명시)
 - 설치: pip install nhplug requests python-dotenv
 """
@@ -310,6 +318,10 @@ parked_buy_orders = {}   # {code: info} 매도(손절·청산)를 막지 않으�
 unresolved_side_orders = {}   # {code: info} side가 빈 값/미분류라 매수·매도를 단정할 수 없는 보존 추적(부이 #337-5)
 #  — 자동으로 버리지 않고 슬롯 점유·동일 종목 재매수 차단을 유지하며 사람이 거래소 주문내역을 확인한다.
 last_order_ts = {}       # {code: float} 중복 주문 쿨다운용 마지막 주문 시각
+# 잔고 0 확정에 필요한 '연속 빈 잔고' 확인 횟수(부이 #426): 브로커의 일시 빈 잔고 응답 한 번으로
+# bot_managed_qty·trailing_state를 지우면 손절 감시가 끊긴다 → 연속 2회 확인 후에만 수동 청산으로 판정.
+BALANCE_ZERO_CONFIRM = 2
+balance_zero_streak = {}   # {code: float} 잔고 목록에서 연속으로 빠진 횟수
 dry_run_positions = {}   # {code: {"qty": int, "avg_price": float}} DRY_RUN 모의 보유
 dry_run_cash = float(DRY_RUN_START_CASH)  # DRY_RUN 모의 예수금
 daily_trades = []
@@ -1387,6 +1399,7 @@ def restore_pending_orders(saved_pending: dict):
             "error": info.get("error", ""),
             "is_stop_loss": bool(info.get("is_stop_loss", False))
                             or (info.get("side") == "sell" and "손절" in str(info.get("reason", ""))),
+            "is_half_tp": bool(info.get("is_half_tp", False)),
             "stop_loss_counted": bool(info.get("stop_loss_counted", False)),
         }
         restored += 1
@@ -1518,6 +1531,7 @@ def sync_unfilled_orders_from_account() -> int:
             "status": ORDER_STATUS_ACCEPTED,
             "intent_id": str(prev.get("intent_id") or ""),
             "is_stop_loss": is_stop_loss,
+            "is_half_tp": bool(prev.get("is_half_tp", False)),
             "stop_loss_counted": bool(prev.get("stop_loss_counted", False)),
         }
         added += 1
@@ -1756,6 +1770,8 @@ def reconcile_closed_order_with_balance(code: str, info: dict) -> tuple:
         info["filled_qty"] = already + applied
         # 손절 매도가 잔고 대사로 확정돼도 오늘 손절 횟수 집계가 누락되지 않게 1회 반영(큐 #247)
         count_stop_loss_once(code, info, applied)
+        # 1차 절반 익절 매도가 잔고 대사로 확정된 경우도 트레일링·본절 잠금 동기화(부이 #426)
+        sync_half_tp_fill(code, info, applied)
         print(f"[잔고대사] {code} {side} 주문체결 조회 불가 → 잔고 변화로 체결 {applied}주 확인·반영")
     return True, applied
 
@@ -2136,7 +2152,41 @@ def adopt_open_order_for_uncertain(code: str, info: dict) -> bool:
     info["status"] = ORDER_STATUS_ACCEPTED
     print(f"[불확실주문-해소] {code} {want_side} → 계좌 미체결 단일 후보 주문번호 {info['order_no']} 채택")
     return True
-    return False
+
+
+def sync_half_tp_fill(code: str, info: dict, applied) -> bool:
+    """1차 절반 익절 매도가 '지연·부분 체결'로 뒤늦게 확정되면 트레일링·본절 잠금을 동기화한다(부이 #426).
+
+    즉시 체결 경로(monitor_positions)는 res["filled_qty"] > 0에서 half_sold·본절 잠금을 걸지만,
+    주문이 pending으로 남았다가 이후 순회에서 체결 확정되는 경로는 그 코드를 지나지 않아
+    half_sold가 False로 남는다. 그대로면 남은 절반이 트레일링·본절 잠금 없이 방치되고,
+    같은 1차 익절 매도가 매 순회 다시 나가려 한다.
+    반환: 이번에 상태를 새로 동기화했으면 True.
+    """
+    if not isinstance(info, dict) or str(info.get("side") or "") != "sell":
+        return False
+    if not info.get("is_half_tp"):
+        return False
+    try:
+        if int(applied) <= 0:
+            return False
+    except Exception:
+        return False
+    st = trailing_state.setdefault(
+        code, {"half_sold": False, "trailing_active": False, "peak_pnl": -999.0}
+    )
+    if info.get("half_tp_synced") and st.get("half_sold") and st.get("trailing_active"):
+        return False
+    newly = not st.get("half_sold")
+    st["half_sold"] = True
+    lock_breakeven_floor(st)          # 본절 잠금(최소 +0.3%)
+    st["trailing_active"] = True      # 남은 절반은 트레일링 감시
+    info["half_tp_synced"] = True
+    if newly:
+        record_learning_outcome(code, 1, "1차익절확정", track=track_of_code(code))
+        print(f"[1차익절확정] {code} 절반 매도 지연 체결 확인 → 트레일링 추적 시작"
+              f"(본절 잠금 +{BEP_LOCK_PCT}%)")
+    return True
 
 
 def confirm_pending_order(code: str, before_qty=None, out: dict = None) -> dict:
@@ -2238,6 +2288,8 @@ def confirm_pending_order(code: str, before_qty=None, out: dict = None) -> dict:
     )
     if applied > 0:
         count_stop_loss_once(code, info, applied)
+        # 1차 절반 익절 매도가 미체결로 남았다가 지금 체결된 경우 → half_sold·트레일링·본절 잠금 동기화(부이 #426)
+        sync_half_tp_fill(code, info, applied)
     # 지시서 3-2: 손절 체결 품질(요청→체결 소요시간·기준가 대비 슬리피지) 기록
     if applied > 0 and info.get("is_stop_loss"):
         record_stop_loss_fill_quality(code, info, applied, fill_price)
@@ -3013,7 +3065,8 @@ def get_holdings() -> dict:
 
 
 def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = "",
-                ref_price: float = 0, avg_price: float = 0.0, before_qty=None) -> dict:
+                ref_price: float = 0, avg_price: float = 0.0, before_qty=None,
+                is_half_tp: bool = False) -> dict:
     """주문을 보내고 '실제 체결'까지만 확인해서 반환한다.
     접수(응답)만으로는 보유 수량·평균단가·실현손익을 절대 갱신하지 않는다.
     반환: {"accepted", "filled_qty", "fill_price", "pending_qty", "order_no"}
@@ -3109,6 +3162,7 @@ def place_order(side: str, code: str, qty: int, price: int = 0, reason: str = ""
         "status": ORDER_STATUS_SUBMITTING,
         "intent_id": intent_id,
         "is_stop_loss": (side == "sell" and "손절" in reason),
+        "is_half_tp": bool(is_half_tp and side == "sell"),
         "stop_loss_counted": False,
     }
     last_order_ts[code] = time.time()
@@ -3267,11 +3321,44 @@ def _resolve_trail_floor(st: dict) -> float:
     return trail_floor
 
 
+def update_balance_zero_streaks(holdings: dict) -> None:
+    """잔고 목록에 없던 종목의 '연속 누락 횟수'를 이번 순회 기준으로 갱신한다(부이 #426).
+
+    수동 전량매도를 인정하는 근거는 ① 목록에 그 종목이 실제로 있었는데 수량 0
+    ② 목록에서 '연속 BALANCE_ZERO_CONFIRM회' 빠짐 — 둘 중 하나다. 한 번의 빈 잔고(브로커 일시 오류)로
+    bot_managed_qty·trailing_state를 지우면 손절·트레일링 감시가 끊긴다.
+    """
+    if not isinstance(holdings, dict):
+        return
+    watched = set(bot_managed_qty.keys()) | set(trailing_state.keys())
+    for code in list(balance_zero_streak.keys()):
+        if code in holdings or code not in watched:
+            balance_zero_streak.pop(code, None)
+    for code in watched:
+        if code in holdings:
+            continue
+        balance_zero_streak[code] = int(balance_zero_streak.get(code, 0) or 0) + 1
+
+
+def balance_zero_confirmed(code: str) -> bool:
+    """이번 순회 잔고가 '0으로 확정'됐는지(수동청산·포지션 정리 허용 여부)."""
+    return int(balance_zero_streak.get(code, 0) or 0) >= int(BALANCE_ZERO_CONFIRM)
+
+
+def _reset_balance_zero_streaks(reason: str = "") -> None:
+    """빈·불완전 잔고 응답에서는 '누락 연속'을 끊는다 — 누락 → 실패 → 누락을 2회로 합산하지 않는다."""
+    if balance_zero_streak:
+        balance_zero_streak.clear()
+        print(f"[잔고연속누락리셋] {reason or '응답 불완전'} → 누락 연속 카운트 초기화"
+              f"(수동청산은 연속 {BALANCE_ZERO_CONFIRM}회 확인 필요)")
+
+
 def sync_manual_liquidations(holdings: dict) -> int:
     """HTS/MTS에서 봇 관리 보유주를 직접 전량 매도한 경우 내부 포지션을 정리한다(지시서 3-3).
 
     조건: 계좌 잔고 0 확인(보유 목록에 없음) + 미체결/불확실 주문 없음 → 재매도 없이
     bot_managed_qty·trailing_state 만 정리하고 [수동청산동기화] 로그를 남긴다.
+    부이 #426: 목록에서 '빠진' 경우는 연속 BALANCE_ZERO_CONFIRM(2)회 확인 후에만 정리한다.
     """
     cleared = 0
     for code in list(bot_managed_qty.keys()):
@@ -3281,11 +3368,18 @@ def sync_manual_liquidations(holdings: dict) -> int:
         except Exception:
             qty = 0
         if qty > 0:
+            balance_zero_streak.pop(code, None)
             continue
         if is_order_pending(code) or is_sell_order_pending(code):
             continue
+        if code not in holdings and not balance_zero_confirmed(code):
+            # 잔고 응답에서 종목이 통째로 빠진 것을 '수동 전량매도'로 단정하지 않는다(브로커 일시 빈 잔고).
+            print(f"[수동청산보류] {code} 잔고 목록에서 빠짐(연속 {int(balance_zero_streak.get(code, 0) or 0)}"
+                  f"/{BALANCE_ZERO_CONFIRM}회) → 수동청산으로 단정하지 않고 포지션·트레일링 상태 보존")
+            continue
         had_qty = int(bot_managed_qty.pop(code, 0) or 0)
         had_state = trailing_state.pop(code, None) is not None
+        balance_zero_streak.pop(code, None)
         if had_qty <= 0 and not had_state:
             continue
         print(f"[수동청산동기화] {code} 계좌 잔고 0 확인(미체결 없음) → 재매도 없이 내부 포지션 정리 "
@@ -3537,9 +3631,10 @@ def monitor_positions(managed_holdings: dict):
         print(f"[보유] {code} {qty}주 | 평단 {avg:,.0f} | 현재 {cur:,} "
               f"({pnl:+.2f}%, 고점 {st['peak_pnl']:+.2f}%)")
 
-        def _sell(sell_qty: int, why: str) -> dict:
+        def _sell(sell_qty: int, why: str, half_tp: bool = False) -> dict:
             return place_order("sell", code, sell_qty, price=0, reason=why,
-                               ref_price=cur, avg_price=avg, before_qty=pos["qty"])
+                               ref_price=cur, avg_price=avg, before_qty=pos["qty"],
+                               is_half_tp=half_tp)
 
         # 장 마감 전(15:14~15:18) 당일 단타 정리 — 단타+스윙 겸용(2026-12-01)
         #  수익 중 상위 최대 2종목은 오버나잇 스윙으로 유지하고, 나머지(손실·하위 수익)는 정리해
@@ -3604,7 +3699,7 @@ def monitor_positions(managed_holdings: dict):
             if qty >= 2:
                 sell_qty = max(1, qty // 2)
                 print(f"🎯 {code} 1차 익절({tp1_pct:.2f}%, ATR 기반) -> {sell_qty}주 절반 매도")
-                res = _sell(sell_qty, f"1차익절 {pnl:+.2f}%")
+                res = _sell(sell_qty, f"1차익절 {pnl:+.2f}%", half_tp=True)
                 if res["filled_qty"] > 0:
                     st["half_sold"] = True
                     lock_breakeven_floor(st)      # 본절 잠금(최소 +0.3%)
@@ -4270,7 +4365,8 @@ def _run_bot_inner():
             synced = sync_unfilled_orders_from_account()
             if synced:
                 print(f"[재시작] 계좌 미체결 주문 {synced}건 반영 → 보유 한도 {MAX_HOLDINGS}종목 계산에 포함")
-            sync_manual_liquidations(initial)   # 지시서 3-3: HTS/MTS 수동 전량매도 → 내부 포지션 정리
+            update_balance_zero_streaks(initial)
+            sync_manual_liquidations(initial)   # 지시서 3-3: HTS/MTS 수동 전량매도 → 내부 포지션 정리(누락은 연속 2회 확인)
         save_state(today_str)
     except StateSaveError as e:
         print(f"[안전정지] 초기 상태 저장 실패로 봇을 종료합니다(주문 없음): {e}")
@@ -4310,6 +4406,7 @@ def _run_bot_inner():
                 continue
 
             holdings, available_cash = get_holdings_and_cash()
+            update_balance_zero_streaks(holdings)   # 부이 #426: 잔고 목록 누락 연속 횟수 갱신(수동청산은 2회 확인)
             reconcile_pending_orders(holdings)
             reconcile_parked_buy_orders()   # 부이 #310: 매도 때문에 보존한 매수 추적도 계속 대사
             reconcile_unresolved_side_orders()   # 부이 #337-5: side 미분류 보존 추적은 사람이 확인(10분 1회 경고)
@@ -4329,9 +4426,12 @@ def _run_bot_inner():
                 if c in pending_orders:
                     # 진입 직후 미체결·매도 미체결 상태 → tp1_pct·peak 등 상태를 지우지 않는다
                     continue
+                if c not in holdings and not balance_zero_confirmed(c):
+                    # 잔고 응답 누락 1회로 트레일링 상태를 지우지 않는다(부이 #426)
+                    continue
                 del trailing_state[c]
             for c in list(bot_managed_qty.keys()):
-                if c not in holdings and not is_order_pending(c):
+                if c not in holdings and not is_order_pending(c) and balance_zero_confirmed(c):
                     del bot_managed_qty[c]
 
             # 1. 봇이 실제 체결로 보유한 수량만 분할 익절 / 트레일링 스탑 / 손절 감시
@@ -4350,9 +4450,11 @@ def _run_bot_inner():
             return
         except NhplugError as e:
             consecutive_errors += 1
+            _reset_balance_zero_streaks(f"NH API 오류: {e}")
             print(f"[NH API 오류 ({consecutive_errors}회)] {e}")
         except Exception as e:
             consecutive_errors += 1
+            _reset_balance_zero_streaks(f"잔고·조회 오류: {e}")
             print(f"[오류 ({consecutive_errors}회)] {e}")
 
         if consecutive_errors >= 10:

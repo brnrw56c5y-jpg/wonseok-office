@@ -328,6 +328,8 @@ def reset():
     up.ignored_tickers.clear()
     up.stop_loss_cooldown.clear()   # 앞선 테스트의 24시간 쿨다운이 다음 테스트 후보를 건너뛰지 않게
     up.profit_exit_ts.clear()       # 익절 30분 재진입 잠금도 테스트 간 초기화
+    up.pnl_unresolved_block_buys = False   # 손익 미반영 매수 보류 플래그도 초기화(부이 #433)
+    up.pnl_unresolved_tickers.clear()
     up.dust_tickers.clear()
     # 부이 #310: 잔고 응답 방어·매수 추적 보존 상태도 테스트 간에 새로 시작한다
     up.parked_buy_orders.clear()
@@ -4120,8 +4122,17 @@ def _assert_rsi_fail_closed(pd):
     assert up.calc_wilder_rsi(nan_tail, 14) is None, "NaN 시계열인데 숫자를 돌려줌(예전 50.0 폴백)"
     inf_series = pd.Series([float("inf")] * 25)
     assert up.calc_wilder_rsi(inf_series, 14) is None, "inf 시계열인데 숫자를 돌려줌"
+    # 봉이 period보다 적으면 계산 불가 → None
+    assert up.calc_wilder_rsi(pd.Series([100.0, 101.0, 102.0]), 14) is None, "봉 부족인데 숫자를 돌려줌"
+    # 부이 #426: 무변동(avg_gain=avg_loss=0)은 결측이 아니라 중립 50.0
     flat = pd.Series([100.0] * 25)
-    assert up.calc_wilder_rsi(flat, 14) is None, "무변동(avg_loss=0)인데 숫자를 돌려줌"
+    val_flat = up.calc_wilder_rsi(flat, 14)
+    assert val_flat == 50.0, f"무변동(avg_loss=0·avg_gain=0)은 50.0이어야 함: {val_flat!r}"
+    # 부이 #426: 전부 상승(avg_loss == 0·avg_gain > 0)은 정상 100.0 — None이면 강종목 진입이 막힌다
+    rising = pd.Series([100.0 + i for i in range(25)])
+    assert up.calc_wilder_rsi(rising, 14) == 100.0, f"전부 상승인데 RSI가 100이 아님: {up.calc_wilder_rsi(rising, 14)!r}"
+    falling = pd.Series([100.0 - i for i in range(25)])
+    assert up.calc_wilder_rsi(falling, 14) == 0.0, f"전부 하락인데 RSI가 0이 아님: {up.calc_wilder_rsi(falling, 14)!r}"
     mixed = pd.Series([100.0 + (5.0 if i % 2 else -5.0) for i in range(40)])
     val = up.calc_wilder_rsi(mixed, 14)
     assert val is not None and 0.0 <= val <= 100.0, f"정상 시계열 RSI 계산 실패: {val!r}"
@@ -4135,6 +4146,176 @@ def _assert_rsi_fail_closed(pd):
              volume=pd.Series([1.0] * 40))
     assert up.is_downtrend_bounce_ready(df, None) is False, "RSI None인데 트랙 B 비교로 들어감"
     assert up.is_uptrend_pullback_ready(df, None) == (False, 0.0), "RSI None인데 트랙 A 판정 통과"
+
+
+def test_time_exit_trend_no_double_throttle_upbit():
+    """fetch_time_exit_trend는 계정용 API_THROTTLE을 타지 않고 공개 시세 스로틀(quote_ohlcv)만 쓴다(부이 #426)"""
+    reset()
+    up.reset_time_exit_trend_cache()
+    orig_real = up._is_real_upbit_client
+    orig_ohlcv = _pyupbit.get_ohlcv
+    orig_api_throttle = up.API_THROTTLE
+    orig_pub_throttle = up.PUBLIC_QUOTE_THROTTLE
+
+    class _Boom:
+        def wait(self):
+            raise AssertionError("공개 봉 조회에서 계정 API_THROTTLE.wait()을 탔다(이중 대기)")
+
+    waits = {"n": 0}
+
+    class _Pub:
+        def wait(self):
+            waits["n"] += 1
+            return 0.0
+
+    up._is_real_upbit_client = lambda: True
+    _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: _trend_df(30, 1_000.0)
+    up.API_THROTTLE = _Boom()
+    up.PUBLIC_QUOTE_THROTTLE = _Pub()
+    try:
+        snap = up.fetch_time_exit_trend("KRW-TT", 1_000.0)
+        assert snap is not None, "공개 시세 경로인데 스냅샷 계산이 실패"
+        assert waits["n"] == 2, f"공개 봉 조회 2회에 공개 스로틀 대기가 {waits['n']}회"
+    finally:
+        up._is_real_upbit_client = orig_real
+        _pyupbit.get_ohlcv = orig_ohlcv
+        up.API_THROTTLE = orig_api_throttle
+        up.PUBLIC_QUOTE_THROTTLE = orig_pub_throttle
+        up.reset_time_exit_trend_cache()
+
+
+def test_public_quote_get_counts_second_429_cooldown_upbit():
+    """public_quote_get 2차 429에서도 note_rate_limited()로 쿨다운을 누적한다(부이 #426)"""
+    reset()
+    orig_throttle = up.PUBLIC_QUOTE_THROTTLE
+    orig_session = up.quote_session
+
+    class _Resp:
+        def __init__(self, status):
+            self.status_code = status
+            self.headers = {}
+
+    calls = {"n": 0, "notes": 0}
+
+    class _Throttle:
+        def wait(self):
+            return 0.0
+
+        def note_rate_limited(self, retry_after=None):
+            calls["notes"] += 1
+            return 2.0
+
+    class _Sess:
+        def get(self, url, **kwargs):
+            calls["n"] += 1
+            return _Resp(429)
+
+    up.PUBLIC_QUOTE_THROTTLE = _Throttle()
+    up.quote_session = lambda: _Sess()
+    try:
+        out = capture_stdout(lambda: up.public_quote_get("https://api.upbit.com/test"))
+        assert out is not None and calls["n"] == 2, f"429 재시도 횟수가 1회가 아님: {calls}"
+        assert calls["notes"] == 2, f"2차 429에서 쿨다운을 기록하지 않음(기록 {calls['notes']}회)"
+        # 1차 429 후 정상 응답이면 재시도 후 반환하고 기록은 1회
+        calls.update(n=0, notes=0)
+
+        class _SessOK:
+            def get(self, url, **kwargs):
+                calls["n"] += 1
+                return _Resp(429 if calls["n"] == 1 else 200)
+
+        up.quote_session = lambda: _SessOK()
+        resp = capture_stdout(lambda: up.public_quote_get("https://api.upbit.com/test"))
+        assert resp is not None and calls["notes"] == 1, f"정상 복구 시 쿨다운 기록 {calls['notes']}회"
+    finally:
+        up.PUBLIC_QUOTE_THROTTLE = orig_throttle
+        up.quote_session = orig_session
+
+
+def test_delayed_target_or_trailing_fill_sets_profit_lock_upbit():
+    """목표익절·트레일링 매도가 pending → 지연 체결 확정되어도 30분 재진입 잠금(부이 #426)"""
+    reset()
+    for reason in ("목표익절 +15.20%", "트레일링 +4.80%", "1차익절 +3.10%"):
+        up.profit_exit_ts.clear()
+        info = {"side": "sell", "qty": 10.0, "remaining_qty": 10.0, "filled_qty": 0.0,
+                "ts": time.time(), "order_no": "O-PROFIT", "price_ref": 1_150.0,
+                "avg_price": 1_000.0, "reason": reason, "status": up.ORDER_STATUS_ACCEPTED}
+        assert up.is_profit_exit_reason(reason), f"익절 사유로 분류되지 않음: {reason}"
+        assert up.note_profit_exit_fill_once("KRW-PF", info) is True, f"{reason} 지연 체결 잠금이 안 걸림"
+        assert up.profit_reentry_blocked("KRW-PF") is True, f"{reason} 재진입 잠금 없음"
+        # 같은 주문의 추가 체결로 잠금 시각을 밀지 않는다
+        first = up.profit_exit_ts["KRW-PF"]
+        assert up.note_profit_exit_fill_once("KRW-PF", info) is False
+        assert up.profit_exit_ts["KRW-PF"] == first
+    # 손절·시간청산은 익절 잠금 대상이 아니다
+    for reason in ("손절 -2.60%", "시간청산 -0.20%"):
+        assert up.is_profit_exit_reason(reason) is False, reason
+        assert up.note_profit_exit_fill_once("KRW-NP", {"side": "sell", "reason": reason}) is False
+        assert up.profit_reentry_blocked("KRW-NP") is False
+
+    # confirm_pending_order 지연 체결 경로에서도 동일하게 걸린다
+    up.profit_exit_ts.clear()
+    fake = FakeUpbit(cash=0.0, balances={"PF": [10.0, 1_000.0]}, price=1_150.0)
+    fake.sell_behavior = "none"
+    up.upbit = fake
+    quotes({"KRW-PF": 1_150.0})
+    up.bot_managed_qty["KRW-PF"] = 10.0
+    up.trailing_state["KRW-PF"] = {"half_sold": False, "trailing_active": True,
+                                  "peak_pnl": 16.0, "trail_floor": 4.5, "entered_at": time.time()}
+    pos = {"KRW-PF": {"qty": 10.0, "avg_price": 1_000.0}}
+    capture_stdout(lambda: up.monitor_positions(pos))
+    info = up.pending_orders.get("KRW-PF")
+    assert info is not None, "목표익절 매도가 pending에 남지 않음"
+    assert up.profit_reentry_blocked("KRW-PF") is False, "아직 미체결인데 잠금이 걸림"
+    fake.fill_order(info["order_no"], 10.0)
+    out = capture_stdout(lambda: up.reconcile_pending_orders(pos))
+    assert up.profit_reentry_blocked("KRW-PF") is True, f"지연 체결된 목표익절에 잠금이 안 걸림: {out[-300:]}"
+    assert "익절잠금" in out or "회전잠금" in out, f"잠금 로그가 없음: {out[-300:]}"
+
+
+def test_sell_fill_without_avg_price_blocks_new_buys_upbit():
+    """매도 체결의 평단·체결가 미상 → [손익미반영] 경고 + 당일 신규 매수 보류(fail-closed, 부이 #433)"""
+    reset()
+    up.DRY_RUN = False
+    up.bot_managed_qty["KRW-NP"] = 100.0
+    first = _capture("sell_no_fill_price", lambda: up.record_fill(
+        "KRW-NP", "sell", 100.0, 0.0, avg_price=1_000.0, source="테스트"))
+    assert up.pnl_unresolved_block_buys is True, "평단·체결가 미상 매도인데 매수 보류 플래그가 안 섰음"
+    assert "KRW-NP" in up.pnl_unresolved_tickers
+    assert "[손익미반영]" in first, "경고 로그가 없음"
+    second = _capture("sell_no_avg_price", lambda: up.record_fill(
+        "KRW-NP2", "sell", 1.0, 1_000.0, avg_price=0.0, source="테스트"))
+    assert "[손익미반영]" in second, "평단 미상 경고가 없음"
+    assert up.daily_realized_pnl_krw == 0.0, "계산 불가인데 손익을 반영함"
+    # 신규 매수 순회는 즉시 중단
+    up.ignored_tickers.clear()
+    up.daily_buys = 0
+    blocked_out = _capture("scan_blocked", lambda: up.scan_and_buy({}, {}, 10_000_000, tickers=[]))
+    assert "[매수중단]" in blocked_out, f"순손익 미반영 상태인데 신규 매수 순회가 돌아감: {blocked_out[-300:]}"
+    assert up.scan_and_buy({}, {}, 10_000_000, tickers=[]) == 0
+    # 상태 파일에 보존되어 재시작해도 풀리지 않는다
+    up.save_state("2026-12-02")
+    saved = read_state()
+    assert saved.get("pnl_unresolved_block_buys") is True, "상태 파일에 보류 플래그가 없음"
+    assert "KRW-NP" in saved.get("pnl_unresolved_tickers", [])
+    # 정상 매도(평단·체결가 모두 유효)는 플래그를 세우지 않고 손익을 반영한다
+    reset()
+    up.bot_managed_qty["KRW-OK2"] = 1.0
+    capture_stdout(lambda: up.record_fill("KRW-OK2", "sell", 1.0, 1_010.0, avg_price=1_000.0, source="테스트"))
+    assert up.pnl_unresolved_block_buys is False, "정상 매도인데 매수 보류가 걸림"
+    assert up.daily_realized_pnl_krw != 0.0, "정상 매도의 손익이 반영되지 않음"
+
+
+def _capture(tag, fn):
+    """capture_stdout 결과를 문자열로 돌려주는 테스트 도우미."""
+    buf = io.StringIO()
+    old = sys.stdout
+    sys.stdout = buf
+    try:
+        fn()
+    finally:
+        sys.stdout = old
+    return buf.getvalue()
 
 
 def test_max_daily_buys_is_50_and_blocks_scan_upbit():
@@ -4301,6 +4482,12 @@ if __name__ == "__main__":
          test_note_profit_exit_only_on_confirmed_fill_upbit),
         ("㉗ RSI NaN → None(fail-closed)", test_calc_wilder_rsi_fails_closed_on_nan_upbit),
         ("㉘ 하루 매수 한도 50회(손절·손실 한도 불변)", test_max_daily_buys_is_50_and_blocks_scan_upbit),
+        ("㉙ 시간청산 추세 스냅샷 스로틀 이중 대기 제거", test_time_exit_trend_no_double_throttle_upbit),
+        ("㉙ 공개시세 2차 429도 쿨다운 누적", test_public_quote_get_counts_second_429_cooldown_upbit),
+        ("㉙ 목표익절·트레일링 지연 체결도 30분 재진입 잠금",
+         test_delayed_target_or_trailing_fill_sets_profit_lock_upbit),
+        ("㉙ 평단·체결가 미상 매도 → 손익미반영 경고·신규 매수 보류",
+         test_sell_fill_without_avg_price_blocks_new_buys_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

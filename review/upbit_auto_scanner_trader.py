@@ -182,6 +182,17 @@
      30분 재진입 잠금을 건다(주문 거절·미체결 상태에서 잠그면 팔지도 못한 코인을 30분간 다시 못 산다).
  74) `calc_wilder_rsi()` NaN·범위밖이면 `None`(fail-closed): 호출부는 `rsi is None`이면 진입을 건너뛴다.
      예전 50.0 폴백은 데이터 이상을 '중립 RSI'처럼 보이게 했다.
+- 제미나이 5파일 검증 → 셋톡 부이 #426·큐 #432·키링 #435 보완(2026-12-02):
+ 75) `calc_wilder_rsi()`: 하락이 한 번도 없는 정상 강종목(avg_loss == 0)은 결측이 아니다 —
+     avg_gain > 0 → 100.0, 둘 다 0(무변동) → 50.0, 전부 하락 → 0.0. 진짜 NaN/inf/봉 부족만 `None`.
+     (#74의 None 처리로 전부 상승 종목이 A·B 트랙 진입에서 통째로 빠지던 것 방지)
+ 76) `public_quote_get()` 2차 429에서도 `PUBLIC_QUOTE_THROTTLE.note_rate_limited()`로 쿨다운을 누적한다.
+ 77) `note_profit_exit_fill_once()`: 목표익절·트레일링·1차익절·기회비용회전 매도가 pending으로 남았다가
+     지연·부분 체결로 확정돼도 30분 재진입 잠금을 건다(`confirm_pending_order`·잔고 대사 경로).
+ 78) `fetch_time_exit_trend()`의 이중 대기 제거: 공개 봉 조회는 `quote_ohlcv()`의 `PUBLIC_QUOTE_THROTTLE`만 탄다.
+ 79) 매도 체결의 평단·체결가 미상(`avg_price <= 0` 또는 `fill_price <= 0`)이면 `[손익미반영]` 경고 후
+     `pnl_unresolved_block_buys`를 세워 신규 매수를 보류한다(일일 손실 한도 우회 방지). 플래그는 상태 파일에
+     보존되고, 당일 손익이 반영되거나 날짜가 바뀌면 해제된다.
 - 기본값: DRY_RUN = True (테스트 로그만 출력)
 - 설치: pip install pyupbit pandas python-dotenv requests
 """
@@ -423,6 +434,10 @@ daily_trades = []
 daily_buys = 0
 daily_stop_losses = 0
 daily_realized_pnl_krw = 0.0
+# 매도 체결의 평단·체결가를 몰라 순손익(일일 손실 한도)을 계산할 수 없는 상태(부이 #433·큐 #432·키링 #435).
+# 이 경우 오늘 손실이 한도를 넘었는지 알 수 없으므로 계산이 확정될 때까지 신규 매수를 보류한다(fail-closed).
+pnl_unresolved_block_buys = False
+pnl_unresolved_tickers = set()   # 손익 미반영이 발생한 코인(경고·수동확인 대상)
 summary_sent_date = None
 ignored_tickers = set()
 dust_tickers = set()      # 평가금액 DUST_MIN_KRW 미만 '먼지' 잔고 (보유 한도·보호목록 계산에서 제외)
@@ -524,6 +539,8 @@ def save_state(last_day_str: str):
         "daily_buys": daily_buys,
         "daily_stop_losses": daily_stop_losses,
         "daily_realized_pnl_krw": daily_realized_pnl_krw,
+        "pnl_unresolved_block_buys": bool(pnl_unresolved_block_buys),
+        "pnl_unresolved_tickers": sorted(pnl_unresolved_tickers),
         "summary_sent_date": summary_sent_date,
         "ignored_tickers": sorted(ignored_tickers),
         "bot_managed_qty": bot_managed_qty,
@@ -1246,8 +1263,8 @@ def reconcile_closed_order_with_balance(ticker: str, info: dict) -> tuple:
         elif info.get("is_half_tp"):
             mark_half_sold(ticker, info)
         if side == "sell":
-            # 주문조회가 안 돼 잔고 대사로 체결을 확정한 회전 청산도 30분 재진입 잠금 대상(부이 #361-2)
-            note_rotation_exit_fill_once(ticker, info)
+            # 주문조회가 안 돼 잔고 대사로 체결을 확정한 익절 청산도 30분 재진입 잠금 대상(부이 #361-2·#426)
+            note_profit_exit_fill_once(ticker, info)
         print(f"[잔고대사] {ticker} {side} 주문조회 불가 → 잔고 변화로 체결 {applied:.8f} 확인·반영")
     return True, applied
 
@@ -2108,6 +2125,31 @@ def log_exit_summary(ticker: str, reason: str, exit_price, qty, avg_price) -> st
     return line
 
 
+def mark_pnl_unresolved(ticker: str, side: str, filled_qty, fill_price, avg_price) -> None:
+    """매도 체결의 평단·체결가를 몰라 순손익을 계산할 수 없을 때 신규 매수를 보류한다(부이 #433).
+
+    일일 손실 한도(MAX_DAILY_LOSS_KRW)는 daily_realized_pnl_krw로만 판정한다. 그 계산이 불가능한 채
+    매도만 계속되면 실현 손익이 0으로 남아 손실을 내도 다음 매수가 계속 나간다(한도 우회).
+    그래서 계산 불가 사실을 잃지 않고 플래그를 세워, 대사로 손익이 반영될 때까지 신규 매수를 막는다.
+    """
+    global pnl_unresolved_block_buys
+    if str(side).lower() != "sell":
+        return
+    try:
+        fp = float(fill_price or 0)
+        ap = float(avg_price or 0)
+    except Exception:
+        fp, ap = 0.0, 0.0
+    if ap > 0 and fp > 0 and math.isfinite(ap) and math.isfinite(fp):
+        return
+    pnl_unresolved_block_buys = True
+    pnl_unresolved_tickers.add(ticker)
+    print(f"⚠️ [손익미반영] {ticker} 매도 {float(filled_qty or 0):.8f}주: 평단 {ap:,.2f}원·체결가 {fp:,.2f}원 "
+          f"→ 순손익(일일 손실 한도) 계산 불가 → 신규 매수 보류(fail-closed, 평단·체결가 확인 필요)")
+    print(f"[손익미반영] 보류 코인: {', '.join(sorted(pnl_unresolved_tickers))} — 업비트 주문내역에서 "
+          f"평단·체결가를 확인하면 다음 순회부터 한도 판정이 정상화됩니다")
+
+
 def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float = 0.0, source: str = "",
                 reason: str = "") -> float:
     """'실제 체결'된 수량만 보유 수량·실현손익에 반영한다. 체결 0이면 아무것도 바꾸지 않는다."""
@@ -2147,6 +2189,9 @@ def record_fill(ticker: str, side: str, filled_qty, fill_price, avg_price: float
             daily_realized_pnl_krw += gross - fees
             print(f"[손익반영] {ticker} 매도 {filled_qty:.8f} | 평가손익 {gross:+,.0f}원 - 수수료 {fees:,.0f}원"
                   f"(왕복 {UPBIT_ROUND_TRIP_FEE_RATE * 100:.2f}%) = 순 {gross - fees:+,.0f}원 → 오늘 누적 {daily_realized_pnl_krw:+,.0f}원")
+        else:
+            # 평단·체결가를 몰라 손익을 못 내면 일일 손실 한도가 우회된다 → 조용히 넘기지 않고 매수 보류(fail-closed)
+            mark_pnl_unresolved(ticker, side, filled_qty, fill_price, avg_price)
         if DRY_RUN:
             pos = dry_run_positions.get(ticker)
             if pos:
@@ -2297,8 +2342,8 @@ def confirm_pending_order(ticker: str, before_qty=None, out: dict = None) -> dic
             # 1차(절반) 익절이 지연 체결로 확정되면 half_sold=True로 올려 트레일링 추적
             mark_half_sold(ticker, info)
         if side == "sell":
-            # 30/45분 기회비용 회전 청산이 지연·부분 체결로 확정된 경우도 익절 마감 → 30분 재진입 잠금(부이 #361-2)
-            note_rotation_exit_fill_once(ticker, info)
+            # 익절(목표익절·트레일링·1차익절·회전) 매도가 지연·부분 체결로 확정된 경우도 30분 재진입 잠금(부이 #361-2·#426)
+            note_profit_exit_fill_once(ticker, info)
     info["filled_qty"] = already + applied
     remain = q.get("remaining_qty")
     if remain is None:
@@ -2456,6 +2501,12 @@ def calc_wilder_rsi(series, period: int = 14) -> float | None:
     - 트랙 A(`is_uptrend_pullback_ready`)는 RSI 62 이하만 보므로 통과했고
     - 트랙 B(`is_downtrend_bounce_ready`)는 이전 RSI와 비교하므로 조용히 미달로 처리됐다.
     호출부는 None이면 신규 진입을 건너뛰고 로그만 남긴다.
+
+    단 **하락이 한 번도 없는 정상 강종목(avg_loss == 0)** 은 결측이 아니다(부이 #426):
+    - avg_loss == 0 & avg_gain > 0 → 100.0(모두 상승)
+    - avg_gain == 0 & avg_loss > 0 → 0.0(모두 하락)
+    - 둘 다 0(완전 무변동) → 50.0
+    이때 None을 돌려주면 정상 상승 종목이 'RSI 계산 불가'로 A/B 트랙 진입에서 통째로 빠진다.
     """
     try:
         if series is None:
@@ -2465,14 +2516,19 @@ def calc_wilder_rsi(series, period: int = 14) -> float | None:
         loss = -delta.clip(upper=0)
         avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
         avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-        rs = avg_gain / avg_loss.replace(0, float("nan"))
-        rsi = 100 - (100 / (1 + rs))
-        val = rsi.iloc[-1]
+        g = float(avg_gain.iloc[-1])
+        l = float(avg_loss.iloc[-1])
     except Exception:
         return None
-    if not is_finite_number(val) or not (0.0 <= float(val) <= 100.0):
+    if not (math.isfinite(g) and math.isfinite(l)) or g < 0 or l < 0:
         return None
-    return float(val)
+    if l <= 0:
+        # 하락(분모)이 0 → RSI는 수학적으로 100(전부 상승) 또는 50(무변동)이다.
+        return 100.0 if g > 0 else 50.0
+    rsi = 100.0 - (100.0 / (1.0 + g / l))
+    if not is_finite_number(rsi) or not (0.0 <= rsi <= 100.0):
+        return None
+    return float(rsi)
 
 
 def _current_prices(tickers) -> dict:
@@ -2931,9 +2987,13 @@ def public_quote_get(url: str, **kwargs):
         PUBLIC_QUOTE_THROTTLE.wait()
         session = quote_session()
         resp = session.get(url, **kwargs) if session is not None else requests.get(url, **kwargs)
-        if _response_status(resp) != 429 or attempt:
+        if _response_status(resp) != 429:
             return resp
+        # 429는 1차·2차 모두 쿨다운에 누적한다(부이 #426): 2차 429를 그냥 돌려주면
+        # 같은 분 안의 다음 호출들이 다시 제한을 맞고, 재시도 직후에도 간격이 회복되지 않는다.
         cooldown = PUBLIC_QUOTE_THROTTLE.note_rate_limited(_retry_after_header(resp))
+        if attempt:
+            return resp
         print(f"[공개시세제한] 429 응답 → {cooldown:.1f}초 쿨다운 후 1회 재시도({url})")
     return resp
 
@@ -4012,10 +4072,10 @@ def fetch_time_exit_trend(ticker: str, cur_price: float = None, now_ts: float = 
                                 and (not snap.get("volume_ok")))
         return snap
     try:
-        # 공용 스로틀을 경유해 분당 6회 수준의 공개 봉 조회도 429 예방 간격을 지킨다(안전장치 일관성)
-        API_THROTTLE.wait()
+        # 공개 봉 조회는 quote_ohlcv가 PUBLIC_QUOTE_THROTTLE(0.12초)로 간격을 지킨다.
+        # 여기서 계정 API용 API_THROTTLE.wait()까지 타면 같은 요청에 이중 대기가 걸려
+        # 30초 감시 주기의 시간청산 판정이 불필요하게 늦어진다(부이 #426).
         df5 = quote_ohlcv(ticker, "minute5", TIME_EXIT_TREND_EMA_LEN + 10)
-        API_THROTTLE.wait()
         df15 = quote_ohlcv(ticker, "minute15", TIME_EXIT_TREND_EMA_LEN + 5)
     except Exception as e:
         print(f"[추세스냅샷] {ticker} 5분/15분봉 조회 실패({type(e).__name__}: {e}) → 시간청산은 기존 60분 규칙만 적용")
@@ -4594,29 +4654,48 @@ def note_profit_exit(ticker: str) -> None:
     profit_exit_ts[ticker] = time.time()
 
 
+# 익절로 마감한 매도 사유(지연 체결에서 재진입 잠금을 걸 대상)
+PROFIT_EXIT_REASON_KEYS = ("목표익절", "트레일링", "1차익절", "기회비용회전")
+
+
+def is_profit_exit_reason(reason) -> bool:
+    """매도 사유가 익절 마감(목표익절·트레일링·1차익절·기회비용회전)인지."""
+    text = str(reason or "")
+    return any(key in text for key in PROFIT_EXIT_REASON_KEYS)
+
+
+def note_profit_exit_fill_once(ticker: str, info: dict) -> bool:
+    """익절(목표익절·트레일링·1차익절·회전)이 '지연·부분 체결'로 뒤늦게 확정되면 30분 재진입 잠금을 건다.
+
+    매도가 즉시 체결되면 monitor_positions가 바로 note_profit_exit()을 부르지만, pending으로 남았다가
+    이후 순회의 주문/잔고 대사에서 체결이 확정되는 경로는 그 호출을 지나치지 않는다. 그 경로에서도
+    익절 마감과 같은 잠금이 걸리게 여기서 한 번만 기록한다(부분 체결이 반복돼도 잠금 시각을 미루지 않음).
+    반환: 이번에 잠금을 기록했으면 True.
+    """
+    if not isinstance(info, dict):
+        return False
+    if str(info.get("side") or "") != "sell" or not is_profit_exit_reason(info.get("reason")):
+        return False
+    if info.get("profit_lock_noted") or info.get("rotation_lock_noted"):
+        return False
+    info["profit_lock_noted"] = True
+    note_profit_exit(ticker)
+    label = "회전잠금" if is_rotation_exit_reason(info.get("reason")) else "익절잠금"
+    print(f"🔒 [{label}] {ticker} 익절({str(info.get('reason') or '').strip()}) 지연 체결 확인 "
+          f"→ {int(PROFIT_REENTRY_COOLDOWN_SEC // 60)}분 재진입 잠금 적용")
+    return True
+
+
 def is_rotation_exit_reason(reason) -> bool:
     """매도 사유가 30/45분 기회비용 회전 청산인지(체결 지연 시 잠금 대상을 식별)."""
     return "기회비용회전" in str(reason or "")
 
 
 def note_rotation_exit_fill_once(ticker: str, info: dict) -> bool:
-    """기회비용 회전 청산이 '지연·부분 체결'로 뒤늦게 확정되면 30분 재진입 잠금을 건다(셋톡 부이 #361-2).
-
-    회전 주문이 즉시 체결되면 monitor_positions가 바로 note_profit_exit()을 부르지만, pending으로 남았다가
-    이후 순회의 주문/잔고 대사에서 체결이 확정되는 경로는 그 호출을 지나치지 않는다. 그 경로에서도
-    익절 마감과 같은 잠금이 걸리게 여기서 한 번만 기록한다(부분 체결이 반복돼도 잠금 시각을 계속 미루지 않음).
-    반환: 이번에 잠금을 기록했으면 True.
-    """
-    if not isinstance(info, dict):
+    """(하위호환) 회전 청산 지연 체결 — 내부적으로 note_profit_exit_fill_once와 같은 잠금을 쓴다(셋톡 부이 #361-2)."""
+    if not isinstance(info, dict) or not is_rotation_exit_reason(info.get("reason")):
         return False
-    if str(info.get("side") or "") != "sell" or not is_rotation_exit_reason(info.get("reason")):
-        return False
-    if info.get("rotation_lock_noted"):
-        return False
-    info["rotation_lock_noted"] = True
-    note_profit_exit(ticker)
-    print(f"🔄 [회전잠금] {ticker} 회전 청산 지연 체결 확인 → 30분 재진입 잠금 적용")
-    return True
+    return note_profit_exit_fill_once(ticker, info)
 
 
 def profit_reentry_blocked(ticker: str, now_ts: float = None) -> bool:
@@ -4668,6 +4747,11 @@ def scan_and_buy(managed_positions: dict, all_positions: dict, krw_cash: float, 
     global daily_buys
     if consecutive_price_failures >= MAX_QUOTE_FAILURES:
         print(f"[매수중단] 시세 조회 연속 {consecutive_price_failures}회 실패 상태 → 신규 매수 스킵")
+        return 0
+    if pnl_unresolved_block_buys:
+        # 매도 손익을 계산하지 못해 오늘 손실 한도 판정이 불가능한 상태 → 한도 우회를 막기 위해 신규 매수 보류(부이 #433)
+        print(f"[매수중단] 순손익 미반영 매도 있음({', '.join(sorted(pnl_unresolved_tickers)) or '확인 필요'}) "
+              f"→ 일일 손실 한도 계산 불가 → 신규 매수 보류(평단·체결가 대사 후 해제)")
         return 0
     # 지시서 2-1: 손절 매도가 전송 중/미체결/불확실이면 잠정 손절 +1로 보고 신규 매수를 잠정 차단
     eff_stop_losses = get_effective_daily_stop_losses()
@@ -4939,6 +5023,7 @@ def _run_bot_inner():
     global summary_sent_date, ignored_tickers, bot_managed_qty, trailing_state, daily_trades
     global daily_buys, daily_stop_losses, daily_realized_pnl_krw, dry_run_positions, dry_run_cash
     global recent_outcomes_a, recent_outcomes_b, btc_cooldown_until
+    global pnl_unresolved_block_buys
     today_str = today_kst_str()   # 지시서 1: KST 기준 날짜
     print(f"[상태파일] 모드={current_mode_tag()} 파일={state_file_path()}")
     try:
@@ -4956,12 +5041,21 @@ def _run_bot_inner():
         daily_realized_pnl_krw = float(saved.get("daily_realized_pnl_krw", saved.get("daily_realized_loss_krw", 0.0)))
         summary_sent_date = saved.get("summary_sent_date")
         daily_trades = list(saved.get("daily_trades", []))
+        # 재시작으로 '순손익 미반영 → 매수 보류'가 풀리지 않게 같이 복원(부이 #433)
+        pnl_unresolved_block_buys = bool(saved.get("pnl_unresolved_block_buys", False))
+        pnl_unresolved_tickers.clear()
+        pnl_unresolved_tickers.update(str(t) for t in (saved.get("pnl_unresolved_tickers") or []))
+        if pnl_unresolved_block_buys:
+            print(f"[손익미반영-복원] {', '.join(sorted(pnl_unresolved_tickers)) or '확인 필요'} → "
+                  f"재시작 후에도 신규 매수 보류 유지(평단·체결가 대사 필요)")
     else:
         daily_buys = 0
         daily_stop_losses = 0
         daily_realized_pnl_krw = 0.0
         summary_sent_date = None
         daily_trades = []
+        pnl_unresolved_block_buys = False
+        pnl_unresolved_tickers.clear()
 
     ignored_tickers = set(saved.get("ignored_tickers", []))
     if mode_matches:
@@ -5082,6 +5176,13 @@ def _run_bot_inner():
                 daily_stop_losses = 0
                 daily_realized_pnl_krw = 0.0
                 daily_trades.clear()
+                if pnl_unresolved_block_buys:
+                    # 새 날은 손실 한도도 새로 시작한다 — 당일 미반영 손익이 한도 판정을 막지 않지만,
+                    # 확인이 필요하다는 사실은 로그로 남긴다(다음 날에도 평단 미상 매도가 반복되면 다시 잠근다).
+                    print(f"[손익미반영-일일리셋] {', '.join(sorted(pnl_unresolved_tickers))} 어제 순손익 미반영 "
+                          f"→ 새 날 손실 한도로 새로 판정(업비트 주문내역 확인 권장)")
+                    pnl_unresolved_block_buys = False
+                    pnl_unresolved_tickers.clear()
                 summary_sent_date = None
                 last_day = today
                 save_state(today_str)
