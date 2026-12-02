@@ -10,7 +10,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
-import FinanceDataReader as fdr\nimport yfinance as yf
+import FinanceDataReader as fdr
+import yfinance as yf
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "market_data" / "cache"
@@ -30,7 +31,13 @@ def upbit_get(path, params=None):
 
 def latest_krx_date():
     today = datetime.now(KST).date()
-    frame = yf.Ticker("^KS11").history(\n        start=(today - timedelta(days=10)).isoformat(), end=(today + timedelta(days=1)).isoformat(),\n        auto_adjust=True, timeout=15\n    )\n    if frame is None or frame.empty:\n        raise RuntimeError("Yahoo Finance KOSPI index data unavailable")\n    return pd.Timestamp(frame.index[-1]).strftime("%Y%m%d")
+    frame = yf.Ticker("^KS11").history(
+        start=(today - timedelta(days=10)).isoformat(), end=(today + timedelta(days=1)).isoformat(),
+        auto_adjust=True, timeout=15
+    )
+    if frame is None or frame.empty:
+        raise RuntimeError("Yahoo Finance KOSPI index data unavailable")
+    return pd.Timestamp(frame.index[-1]).strftime("%Y%m%d")
 
 
 def get_krx_universe(per_market=12):
@@ -57,7 +64,12 @@ def fetch_krx_daily(symbols, start, end):
     frames, errors = {}, []
     for ticker, market in symbols:
         try:
-            suffix = ".KS" if market == "KOSPI" else ".KQ"\n            f = yf.Ticker(f"{ticker}{suffix}").history(\n                start=f"{start[:4]}-{start[4:6]}-{start[6:]}",\n                end=f"{end[:4]}-{end[4:6]}-{end[6:]}",\n                auto_adjust=True, timeout=15\n            )
+            suffix = ".KS" if market == "KOSPI" else ".KQ"
+            f = yf.Ticker(f"{ticker}{suffix}").history(
+                start=f"{start[:4]}-{start[4:6]}-{start[6:]}",
+                end=f"{end[:4]}-{end[4:6]}-{end[6:]}",
+                auto_adjust=True, timeout=15
+            )
             if f is None or f.empty:
                 errors.append(f"{ticker}:empty")
                 continue
@@ -172,7 +184,9 @@ def regime(row):
 
 def simulate_portfolio(frames, label, fee_rt, slip_rt, initial_cash=1_000_000,
                        risk_fraction=0.006, allocation_cap=0.25,
-                       max_positions=4, max_hold=5, min_turnover=0,\n                       atr_mult=1.5, vol_min=1.5, contraction_max=0.75,\n                       sideways_min=85, bull_min=70):
+                       max_positions=4, max_hold=5, min_turnover=0,
+                       atr_mult=1.5, vol_min=1.5, contraction_max=0.75,
+                       sideways_min=85, bull_min=70):
     cost_rt = fee_rt + slip_rt
     side_cost = cost_rt / 2
     dates = sorted(set().union(*(set(f.index) for f in frames.values())))
@@ -535,7 +549,10 @@ def run():
         krx_frames = {}
         for market in ("KOSPI", "KOSDAQ"):
             benchmark_symbol = "KS11" if market == "KOSPI" else "KQ11"
-            yahoo_index = "^KS11" if market == "KOSPI" else "^KQ11"\n            bench_frame = yf.Ticker(yahoo_index).history(\n                start=start_iso, end=end_iso, auto_adjust=True, timeout=15\n            )
+            yahoo_index = "^KS11" if market == "KOSPI" else "^KQ11"
+            bench_frame = yf.Ticker(yahoo_index).history(
+                start=start_iso, end=end_iso, auto_adjust=True, timeout=15
+            )
             if bench_frame is None or bench_frame.empty:
                 errors.append(f"{market}: benchmark unavailable")
                 continue
@@ -549,7 +566,11 @@ def run():
                 min_turnover=3_000_000_000
             )
             results.append(s)
-            swing_grids["KRX_DAILY_SWING"] = run_swing_grid(\n                krx_frames, "KRX_DAILY_SWING", 0.0040, 0.0015,\n                min_turnover=3_000_000_000\n            )\n            pd.DataFrame(t).to_csv(OUT / "krx_swing_trades.csv", index=False)
+            swing_grids["KRX_DAILY_SWING"] = run_swing_grid(
+                krx_frames, "KRX_DAILY_SWING", 0.0040, 0.0015,
+                min_turnover=3_000_000_000
+            )
+            pd.DataFrame(t).to_csv(OUT / "krx_swing_trades.csv", index=False)
             pd.DataFrame(e).to_csv(OUT / "krx_swing_equity.csv", index=False)
         coverage["krx_daily_symbols"] = len(krx_frames)
     except Exception as exc:
@@ -577,20 +598,30 @@ def run():
                 daily_frames, "UPBIT_DAILY_SWING", 0.0030, 0.0015
             )
             results.append(s)
-            swing_grids["UPBIT_DAILY_SWING"] = run_swing_grid(\n                daily_frames, "UPBIT_DAILY_SWING", 0.0030, 0.0015\n            )\n            pd.DataFrame(t).to_csv(OUT / "upbit_swing_trades.csv", index=False)
+            swing_grids["UPBIT_DAILY_SWING"] = run_swing_grid(
+                daily_frames, "UPBIT_DAILY_SWING", 0.0030, 0.0015
+            )
+            pd.DataFrame(t).to_csv(OUT / "upbit_swing_trades.csv", index=False)
             pd.DataFrame(e).to_csv(OUT / "upbit_swing_equity.csv", index=False)
-        intraday = run_upbit_intraday(intraday_frames)\n        intraday_grid = run_intraday_grid(intraday_frames) if intraday_frames else {}\n        coverage["upbit_daily_symbols"] = len(daily_frames)
+        intraday = run_upbit_intraday(intraday_frames)
+        intraday_grid = run_intraday_grid(intraday_frames) if intraday_frames else {}
+        coverage["upbit_daily_symbols"] = len(daily_frames)
         coverage["upbit_5m_symbols"] = len(intraday_frames)
     except Exception as exc:
         errors.append(f"UPBIT:{type(exc).__name__}:{exc}")
-        intraday = {}\n        intraday_grid = {}\n        coverage["upbit_daily_symbols"] = 0
+        intraday = {}
+        intraday_grid = {}
+        coverage["upbit_daily_symbols"] = 0
         coverage["upbit_5m_symbols"] = 0
 
     report = {
         "generated_at_kst": datetime.now(KST).isoformat(),
         "latest_krx_session": end,
         "daily_swing": results,
-        "upbit_5m_intraday": intraday,\n        "swing_parameter_search": swing_grids,\n        "upbit_5m_parameter_search": intraday_grid,\n        "data_coverage": coverage,
+        "upbit_5m_intraday": intraday,
+        "swing_parameter_search": swing_grids,
+        "upbit_5m_parameter_search": intraday_grid,
+        "data_coverage": coverage,
         "errors": errors,
         "methodology": {
             "history": "up to 1,100 calendar days; current top-12 market-cap stocks per KOSPI/KOSDAQ and top-8 Upbit KRW pairs",
