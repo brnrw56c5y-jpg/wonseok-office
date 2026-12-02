@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from market_data_backtest import add_features, simulate_portfolio
+from market_data_backtest import (\n    add_features, simulate_portfolio, run_swing_grid, run_intraday_grid\n)
 
 
 class MarketBacktestTests(unittest.TestCase):
@@ -76,6 +76,28 @@ class MarketBacktestTests(unittest.TestCase):
         self.assertEqual(summary["sessions"], 140)
         self.assertEqual(summary["recent_60_sessions_start"], str(f.index[-60].date()))
         self.assertIn("recent_60_sessions_expectancy_krw", summary)
+
+    def test_swing_grid_has_out_of_sample_results(self):
+        f = self.make_frame(n=260)
+        result = run_swing_grid(
+            {"TEST": f}, "TEST", fee_rt=0.004, slip_rt=0.001
+        )
+        self.assertEqual(result["grid_variants"], 27)
+        self.assertEqual(len(result["training_top3"]), 3)
+        self.assertEqual(len(result["out_of_sample_top3"]), 3)
+
+    def test_intraday_grid_runs_walk_forward(self):
+        n = 1100
+        dates = pd.date_range("2026-01-01", periods=n, freq="5min")
+        close = np.linspace(100, 130, n)
+        frame = pd.DataFrame({
+            "open": close, "high": close + 0.5, "low": close - 0.5,
+            "close": close, "volume": np.full(n, 1000.0),
+            "turnover": np.full(n, 1_000_000.0),
+        }, index=dates)
+        result = run_intraday_grid({"KRW-TEST": frame})
+        self.assertEqual(result["grid_variants"], 27)
+        self.assertEqual(len(result["out_of_sample_top3"]), 3)
 
 
 if __name__ == "__main__":
