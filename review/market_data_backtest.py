@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from itertools import product
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -171,7 +172,7 @@ def regime(row):
 
 def simulate_portfolio(frames, label, fee_rt, slip_rt, initial_cash=1_000_000,
                        risk_fraction=0.006, allocation_cap=0.25,
-                       max_positions=4, max_hold=5, min_turnover=0):
+                       max_positions=4, max_hold=5, min_turnover=0,\n                       atr_mult=1.5, vol_min=1.5, contraction_max=0.75,\n                       sideways_min=85, bull_min=70):
     cost_rt = fee_rt + slip_rt
     side_cost = cost_rt / 2
     dates = sorted(set().union(*(set(f.index) for f in frames.values())))
@@ -262,8 +263,8 @@ def simulate_portfolio(frames, label, fee_rt, slip_rt, initial_cash=1_000_000,
                 if row["close"] > row["ma20"] > row["ma60"]: score += 20
                 if row["ma20"] > row["ma60"]: score += 10
                 if row["relative_strength"] > 0: score += 15
-                if row["contraction"] <= 0.75: score += 15
-                if bool(row["breakout"]) and row["vol_ratio"] >= 1.5: score += 25
+                if row["contraction"] <= contraction_max: score += 15
+                if bool(row["breakout"]) and row["vol_ratio"] >= vol_min: score += 25
                 score += 15  # daily OHLCV has no historic bid/ask; 0.15% spread proxy
                 if score >= (85 if rg == "sideways" else 70):
                     candidates.append((symbol, score, 1.5 * float(row["atr"])))
