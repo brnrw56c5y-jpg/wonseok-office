@@ -104,9 +104,10 @@ def get_upbit_universe(limit=8):
     return [x[0] for x in rows[:limit]]
 
 
-def fetch_upbit_candles(market, unit, start_utc, end_utc, max_pages=600):
+def fetch_upbit_candles(market, unit, start_utc, end_utc, max_pages=100):
     path = f"/candles/minutes/{unit}" if unit else "/candles/days"
     to = end_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    previous_oldest = None
     chunks = []
     for _ in range(max_pages):
         rows = upbit_get(path, {"market": market, "count": 200, "to": to})
@@ -117,7 +118,10 @@ def fetch_upbit_candles(market, unit, start_utc, end_utc, max_pages=600):
         oldest_dt = datetime.strptime(oldest, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
         if oldest_dt <= start_utc:
             break
-        to = oldest_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if previous_oldest is not None and oldest_dt >= previous_oldest:
+            break  # guard against a provider cursor that stops moving
+        previous_oldest = oldest_dt
+        to = (oldest_dt - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         time.sleep(0.12)
     if not chunks:
         return pd.DataFrame()
