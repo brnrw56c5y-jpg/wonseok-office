@@ -276,6 +276,19 @@ SELL_WALL_RATIO = 3.0            # 매도 1~5호가 잔량 > 매수 1~5호가 �
 SELL_WALL_DEPTH_MAX_AGE_SEC = 60 # 현재가 응답의 호가 잔량을 쓴 유효 시간(초)
 VWAP_MIN_BARS = 5                # 당일 1분봉 VWAP 계산 최소 확정봉 수
 
+# ── 신규 매수 상품 필터: ETF·ETN·스팩 제외 (2026-12-02 원석님 요구) ──────────────────
+# 단타 신규 매수는 '변동성 있는 개별 주도주'만 한다. ETF·ETN·스팩은 거래대금 상위에 늘 올라오지만
+#  지수·섹터를 따라 움직여 개별 주도주 눌림 전략의 대상이 아니다(12-02 봇이 KODEX 200·TIGER 200·
+#  TIGER 반도체TOP10·KODEX AI전력핵심설비를 매수한 뒤 사용자 요청).
+#  ※ 이미 보유 중인 ETF(069500·102110·396500 등)의 매도·트레일링·청산 감시는 이 필터와 무관하다!
+#    이 필터는 '신규 매수 후보 스캔'과 '매수 직전'에서만 쓰고, monitor_positions·place_order(sell)에는 쓰지 않는다.
+ETF_ETN_SPAC_HARD_KEYWORDS = ("ETF", "ETN", "스팩", "레버리지", "인버스", "합성", "선물", "채권")
+ETF_ETN_BRAND_KEYWORDS = (
+    "KODEX", "TIGER", "RISE", "ACE", "SOL", "PLUS", "HANARO", "KOSEF", "KIWOOM", "TIMEFOLIO",
+    "ARIRANG", "KBSTAR", "WOORI", "BNK", "FOCUS", "TREX", "마이다스", "히어로즈", "파워",
+)
+ETF_SKIP_LOG_INTERVAL_SEC = 1800  # 같은 종목 ETF 제외 로그는 30분에 1회만(60초 순회 로그 스팸 방지)
+
 # 체결 확인 (주문 '접수'와 '체결'은 다르다) - 접수 직후 이만큼 기다렸다가 실제 체결을 조회
 ORDER_FILL_WAIT_SEC = 2.0            # 주문 접수 후 첫 체결조회까지 대기 (초)
 ORDER_FILL_RETRIES = 3               # 체결조회 재시도 횟수
@@ -2570,6 +2583,41 @@ def is_market_panic() -> tuple[bool, str]:
     return False, ""
 
 
+def new_buy_exclusion_reason(name, end_type=None) -> str:
+    """ETF·ETN·스팩 등 '개별 주도주가 아닌 상품'이면 제외 사유 문자열, 개별주면 ''.
+
+    판단 순서(2026-12-02):
+      1) 네이버 `stockEndType` — 개별주는 'stock', ETF/ETN은 'etf'/'etn'. 가장 확실한 신호.
+      2) 이름의 상품 유형 키워드(ETF·ETN·스팩·레버리지·인버스·합성·선물·채권) — 유형 필드가 없어도 차단.
+      3) 이름의 운용사 브랜드(KODEX·TIGER·RISE·ACE·SOL …) — 유형 필드가 없을 때만 적용.
+         유형이 'stock'으로 확인된 실제 개별주는 브랜드 글자가 우연히 들어가도 통과시킨다(예: 'BNK금융지주').
+    오탐이 나면 신규 매수 후보를 놓칠 뿐이며, 보유 매도·청산은 이 함수를 타지 않는다.
+    """
+    et = str(end_type or "").strip().lower()
+    if et and et != "stock":
+        return f"종목유형={et}"
+    up = str(name or "").upper()
+    if not up:
+        return ""
+    for kw in ETF_ETN_SPAC_HARD_KEYWORDS:
+        if kw in up:
+            return f"이름 키워드({kw})"
+    if et == "stock":
+        return ""      # 유형이 개별주로 확인됨 → 브랜드 글자 우연 일치로 막지 않는다
+    for kw in ETF_ETN_BRAND_KEYWORDS:
+        if kw.upper() in up:
+            return f"운용사 브랜드({kw})"
+    return ""
+
+
+def log_new_buy_product_skip(code: str, name: str, reason: str) -> None:
+    """ETF·ETN·스팩 신규 매수 제외 로그(종목당 ETF_SKIP_LOG_INTERVAL_SEC에 1회)."""
+    warn_throttled(f"etf_skip_{code}",
+                   f"[ETF제외] {name or code}({code}) {reason} → 신규 매수 스킵"
+                   f"(보유 중이면 매도·트레일링·청산 감시는 정상)",
+                   ETF_SKIP_LOG_INTERVAL_SEC)
+
+
 def scan_leading_stocks(limit: int = 50) -> list[dict]:
     """네이버 금융 거래대금 상위 + 상승 상위(코스피+코스닥)에서 후보 스캔 (공개 시세 - DRY_RUN에서도 허용)"""
     candidates = []
@@ -2590,8 +2638,12 @@ def scan_leading_stocks(limit: int = 50) -> list[dict]:
                 name = str(s.get("stockName") or "").strip()
                 if not code or not code.isdigit() or len(code) != 6 or code in seen_codes:
                     continue
-                # ETN·스팩·인버스·레버리지·선물·채권 제외 (파생ETF 미등록 계좌 거절 방지)
-                if any(kw in name.upper() for kw in ("ETN", "인버스", "레버리지", "스팩", "선물", "채권")):
+                # ETF·ETN·스팩 제외(2026-12-02): 개별 주도주만 신규 매수 대상.
+                #  네이버 stockEndType(etf/etn)과 이름 키워드를 함께 본다. 보유 ETF 매도 감시는 별도 경로라 영향 없음.
+                end_type = str(s.get("stockEndType") or "").strip().lower()
+                skip_reason = new_buy_exclusion_reason(name, end_type)
+                if skip_reason:
+                    log_new_buy_product_skip(code, name, skip_reason)
                     continue
                 price = int(str(s.get("closePrice", "0")).replace(",", "") or 0)
                 chg = float(s.get("fluctuationsRatio", 0) or 0)
@@ -2607,7 +2659,8 @@ def scan_leading_stocks(limit: int = 50) -> list[dict]:
                 else:
                     continue
                 seen_codes.add(code)
-                candidates.append({"code": code, "name": name, "price": price, "chg": chg, "tval": tval, "track": track})
+                candidates.append({"code": code, "name": name, "price": price, "chg": chg, "tval": tval,
+                                   "track": track, "end_type": end_type})
         except Exception:
             continue
     # 거래대금이 많이 실린 주도주 순으로 1차 정렬
@@ -4081,6 +4134,12 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
             print(f"[한도] 하루 최대 매수 {MAX_DAILY_BUYS}회 도달 → 후보 순회 중단")
             break
         code = c["code"]
+        # ETF·ETN·스팩은 신규 매수 대상이 아니다(2026-12-02). 후보를 다른 경로에서 넘겨받아도 매수 직전에 다시 막는다.
+        #  보유 중 ETF의 매도·트레일링·청산은 monitor_positions가 이 필터 없이 그대로 감시한다.
+        skip_reason = new_buy_exclusion_reason(c.get("name"), c.get("end_type"))
+        if skip_reason:
+            log_new_buy_product_skip(code, str(c.get("name") or code), skip_reason)
+            continue
         if (code in all_holdings or code in ignored_codes or code in bot_managed_qty
                 or code in daily_stop_loss_codes or is_order_pending(code) or code in parked_buy_orders
                 or code in unresolved_side_orders):

@@ -3524,5 +3524,183 @@ class NhDryRunHalfTpTest(unittest.TestCase):
         self.assertFalse(st.get("trailing_active"), f"일반 매도인데 트레일링이 켜짐: {st}")
 
 
+class NhEtfExclusionTest(unittest.TestCase):
+    """2026-12-02: ETF·ETN·스팩 신규 매수 차단 + 보유 ETF 매도·청산 감시 유지 회귀 테스트."""
+
+    def setUp(self):
+        self.orig = {
+            "STATE_FILE": nh.STATE_FILE, "LOG_DIR": nh.LOG_DIR, "DRY_RUN": nh.DRY_RUN,
+            "get_nh_quote": nh.get_nh_quote, "get_nh_quote_full": nh.get_nh_quote_full,
+            "place_order": nh.place_order, "is_eod_close_window": nh.is_eod_close_window,
+            "is_opening_gap_window": nh.is_opening_gap_window,
+            "is_opening_early_window": nh.is_opening_early_window,
+            "is_opening_quiet_window": nh.is_opening_quiet_window,
+            "is_buy_window": nh.is_buy_window, "is_market_panic": nh.is_market_panic,
+            "check_5d_trend_and_surge": nh.check_5d_trend_and_surge,
+            "is_bounce_confirmed": nh.is_bounce_confirmed,
+            "entry_strategy_check_nh": nh.entry_strategy_check_nh,
+            "get_intraday_vwap_nh": nh.get_intraday_vwap_nh,
+            "requests": nh.requests,
+        }
+        self.tmpdir = tempfile.mkdtemp(prefix="nh_etf_")
+        nh.STATE_FILE = os.path.join(self.tmpdir, "bot_state_nh.json")
+        nh.LOG_DIR = pathlib.Path(self.tmpdir)
+        nh.DRY_RUN = True
+        for store in (nh.pending_orders, nh.parked_buy_orders, nh.unresolved_side_orders,
+                      nh.bot_managed_qty, nh.trailing_state, nh.last_order_ts):
+            store.clear()
+        nh.daily_trades.clear()
+        nh.daily_buys = 0
+        nh.daily_stop_losses = 0
+        nh.daily_stop_loss_codes.clear()
+        nh.ignored_codes.clear()
+        nh.daily_realized_pnl_krw = 0.0
+        nh.consecutive_price_failures = 0
+        nh._WARN_THROTTLE_TS.clear()
+        nh._LAST_QUOTE_DEPTH.clear()
+        nh._VWAP_CACHE.clear()
+        nh._OPENING_QUIET_LOGGED["logged"] = False
+        nh._NAVER_SESSION = None
+        nh._NAVER_SESSION_UNAVAILABLE = False
+        nh._NAVER_LAST_CALL = 0.0
+        nh.is_eod_close_window = lambda: False
+        nh.is_opening_gap_window = lambda: False
+        nh.is_opening_early_window = lambda: False
+        nh.is_opening_quiet_window = lambda: False
+        nh.is_buy_window = lambda: True
+        nh.is_market_panic = lambda: (False, "")
+        self.orders = []
+        nh.place_order = lambda side, code, qty, price=0, reason="", **kw: (
+            self.orders.append((side, code, qty, reason))
+            or {"accepted": True, "filled_qty": qty, "fill_price": float(kw.get("ref_price") or 0),
+                "pending_qty": 0})
+        nh.check_5d_trend_and_surge = lambda code, cur, vol=0: (True, 2.0)
+        nh.is_bounce_confirmed = lambda code, cur, pullback_volume=False: True
+        nh.get_intraday_vwap_nh = lambda code: None
+        nh.entry_strategy_check_nh = lambda code, price: (True, 3.0, "테스트")
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(nh, k, v)
+        for store in (nh.pending_orders, nh.parked_buy_orders, nh.unresolved_side_orders,
+                      nh.bot_managed_qty, nh.trailing_state, nh.last_order_ts):
+            store.clear()
+        nh._WARN_THROTTLE_TS.clear()
+        nh._LAST_QUOTE_DEPTH.clear()
+        nh._VWAP_CACHE.clear()
+
+    def _quiet(self, fn, *a, **k):
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            out = fn(*a, **k)
+        return out, buf.getvalue()
+
+    # ---------------- 필터 판정 ----------------
+    def test_exclusion_reason_for_held_etfs_and_etn_spac(self):
+        held = (("069500", "KODEX 200"), ("102110", "TIGER 200"), ("396500", "TIGER 반도체TOP10"),
+                ("487240", "KODEX AI전력핵심설비"))
+        for code, name in held:
+            self.assertTrue(nh.new_buy_exclusion_reason(name, "etf"),
+                            f"보유 ETF {name}({code})가 신규 매수 필터를 통과함")
+            self.assertTrue(nh.new_buy_exclusion_reason(name, ""),
+                            f"종목유형이 비어 있을 때 이름으로 ETF {name}({code})를 못 걸렀음")
+        for name, et in (("삼성 인버스 2X 코스닥150 선물 ETN", "etn"),
+                         ("미래에셋 인버스 2X 반도체 ETN", ""),
+                         ("하나스팩24호", "stock"), ("KB제9호스팩", ""),
+                         ("SOL 조선TOP3플러스", ""), ("RISE 2차전지", ""),
+                         ("ACE 테크", ""), ("PLUS 고배당주", "")):
+            self.assertTrue(nh.new_buy_exclusion_reason(name, et),
+                            f"ETF/ETN/스팩 {name!r}(유형 {et!r})가 필터를 통과함")
+        for name, et in (("대한전선", "stock"), ("삼성전자", "stock"), ("HD현대일렉트릭", ""),
+                         ("BNK금융지주", "stock"), ("SK하이닉스", "stock")):
+            self.assertEqual(nh.new_buy_exclusion_reason(name, et), "",
+                             f"개별 주도주 {name!r}를 ETF로 오판해 차단함")
+
+    # ---------------- 스캔 단계 제외 ----------------
+    def _fake_naver(self, stocks):
+        class _R:
+            def __init__(self, payload):
+                self._p = payload
+
+            def json(self):
+                return self._p
+
+        nh.requests = types.SimpleNamespace(get=lambda url, headers=None, timeout=None, **kw: _R({"stocks": stocks}))
+
+    def test_scan_excludes_etf_etn_spac_and_logs_skip(self):
+        base = {"closePrice": "20000", "fluctuationsRatio": 3.0, "accumulatedTradingValue": "90000"}
+        stocks = [
+            dict(base, itemCode="069500", stockName="KODEX 200", stockEndType="etf"),
+            dict(base, itemCode="102110", stockName="TIGER 200", stockEndType="etf"),
+            dict(base, itemCode="396500", stockName="TIGER 반도체TOP10", stockEndType="etf"),
+            dict(base, itemCode="487240", stockName="AI전력핵심설비", stockEndType="etf"),   # 이름만 봐선 모름
+            dict(base, itemCode="530107", stockName="삼성 인버스 2X 코스닥150 선물 ETN", stockEndType="etn"),
+            dict(base, itemCode="430690", stockName="하나스팩24호", stockEndType="stock"),
+            dict(base, itemCode="001440", stockName="대한전선", stockEndType="stock"),
+            dict(base, itemCode="010140", stockName="삼성중공업", stockEndType="stock"),
+        ]
+        self._fake_naver(stocks)
+        cands, log = self._quiet(nh.scan_leading_stocks, limit=50)
+        codes = [c["code"] for c in cands]
+        self.assertEqual(sorted(codes), ["001440", "010140"],
+                         f"ETF/ETN/스팩이 후보로 남음: {[(c['code'], c['name']) for c in cands]}")
+        self.assertIn("[ETF제외]", log, f"ETF 제외 스킵 로그가 없음: {log!r}")
+        self.assertIn("069500", log, "보유 ETF(KODEX 200) 제외 로그가 없음")
+        self.assertTrue(all(c.get("end_type") == "stock" for c in cands),
+                        f"후보에 종목유형이 전달되지 않음: {cands}")
+
+    # ---------------- 매수 직전 제외(이중 방어) ----------------
+    def test_scan_buy_blocks_etf_by_name_only(self):
+        nh.get_nh_quote_full = lambda code: (19_700, 20_000, 19_600, 19_650, 1_000_000)   # -1.5% 눌림
+        bought, log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                  [{"code": "069500", "name": "KODEX 200"}])
+        self.assertEqual(bought, 0, f"ETF(KODEX 200)를 신규 매수함: {self.orders}")
+        self.assertEqual(self.orders, [], f"ETF에 주문이 나감: {self.orders}")
+        self.assertIn("[ETF제외]", log, f"ETF 제외 스킵 로그가 없음: {log!r}")
+
+    def test_scan_buy_blocks_etf_by_end_type_only(self):
+        nh.get_nh_quote_full = lambda code: (27_600, 28_100, 27_500, 27_550, 1_000_000)
+        bought, log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                  [{"code": "487240", "name": "AI전력핵심설비", "end_type": "etf"}])
+        self.assertEqual(bought, 0, f"종목유형이 ETF인 종목을 매수함: {self.orders}")
+        self.assertIn("종목유형=etf", log, f"종목유형 제외 사유가 로그에 없음: {log!r}")
+
+    def test_scan_buy_still_buys_individual_leader(self):
+        nh.get_nh_quote_full = lambda code: (19_700, 20_000, 19_600, 19_650, 1_000_000)
+        bought, log = self._quiet(nh.scan_and_buy, {}, {}, 10_000_000,
+                                  [{"code": "010140", "name": "삼성중공업", "end_type": "stock"}])
+        self.assertEqual(bought, 1, f"개별 주도주 매수가 ETF 필터에 막힘: {self.orders} / {log!r}")
+        self.assertEqual([(s, c) for s, c, _, _ in self.orders], [("buy", "010140")])
+        self.assertNotIn("[ETF제외]", log)
+
+    # ---------------- 보유 ETF 매도·청산 감시는 그대로 ----------------
+    def test_held_etf_stop_loss_still_sells(self):
+        nh.get_nh_quote = lambda code: (81_900, 82_000)     # 평단 85,100 대비 -3.76% → 손절
+        out, log = self._quiet(nh.monitor_positions, {"069500": {"qty": 4, "avg_price": 85_100.0}})
+        self.assertEqual([(s, c) for s, c, _, _ in self.orders], [("sell", "069500")],
+                         f"보유 ETF(KODEX 200) 손절 매도가 막힘: {self.orders} / {log!r}")
+        self.assertIn("손절", self.orders[0][3])
+
+    def test_held_etf_trailing_still_sells(self):
+        nh.trailing_state["396500"] = {"half_sold": True, "trailing_active": True, "peak_pnl": 8.0,
+                                       "tp1_pct": 5.0, "track": "A", "entry_day": nh.today_str_now(),
+                                       "entered_at": time.time(), "name": "TIGER 반도체TOP10"}
+        nh.get_nh_quote = lambda code: (27_900, 28_000)     # 평단 28,100 대비 -0.71% (고점 8%→트레일링 발동)
+        out, log = self._quiet(nh.monitor_positions, {"396500": {"qty": 11, "avg_price": 28_100.0}})
+        self.assertEqual([(s, c) for s, c, _, _ in self.orders], [("sell", "396500")],
+                         f"보유 ETF(TIGER 반도체TOP10) 트레일링 매도가 막힘: {self.orders} / {log!r}")
+        self.assertIn("트레일링", self.orders[0][3])
+
+    def test_held_etf_half_take_profit_still_sells(self):
+        nh.trailing_state["102110"] = {"half_sold": False, "trailing_active": False, "peak_pnl": 3.0,
+                                       "tp1_pct": 3.0, "track": "A", "entry_day": nh.today_str_now(),
+                                       "entered_at": time.time(), "name": "TIGER 200"}
+        nh.get_nh_quote = lambda code: (87_500, 87_600)     # 평단 84,900 대비 +3.06% → 1차 절반 익절
+        out, log = self._quiet(nh.monitor_positions, {"102110": {"qty": 4, "avg_price": 84_900.0}})
+        self.assertEqual([(s, c) for s, c, _, _ in self.orders], [("sell", "102110")],
+                         f"보유 ETF(TIGER 200) 1차 익절이 막힘: {self.orders} / {log!r}")
+
+
 if __name__ == "__main__":
     unittest.main()
