@@ -3586,6 +3586,11 @@ def test_time_exit_weak_cleanup_and_grace_two_branches_upbit():
     # 경계값: -0.3%는 정리, -0.29%는 유지
     assert up.evaluate_time_exit(st, -0.3, 46 * 60, trend=dead)["action"] == "exit"
     assert up.evaluate_time_exit(st, -0.29, 46 * 60, trend=dead)["action"] == "hold"
+    # 15분 거래대금 비교값을 못 읽었으면(vol_ratio None) '거래량 감소'를 확인한 것이 아니므로 ① 발동 금지(부이 #418)
+    dead_unknown_vol = {"ema_alive": False, "volume_ok": False, "alive": False, "dead": True,
+                        "vol_ratio": None, "volume_known": False}
+    assert up.evaluate_time_exit(st, -0.5, 46 * 60, trend=dead_unknown_vol)["action"] == "hold", \
+        "거래대금을 못 읽었는데 무탄력 조기 정리가 발동함(EMA 아래만으로 정리)"
 
     # ② 60분·고점 +0.4%·현재 -0.1%(본절 부근) + 추세 생존 → 1회 유예
     st2 = {"half_sold": False, "peak_pnl": 0.4}
@@ -3660,6 +3665,15 @@ def test_time_exit_trend_snapshot_confirmed_bars_and_cache_upbit():
         assert up.fetch_time_exit_trend("KRW-B", 1_000.0) is None
         assert up.fetch_time_exit_trend("KRW-B", 1_000.0) is None
         assert len(calls) == before + 1, f"실패 캐시가 없어 매번 조회함: {calls[before:]}"
+        # ⑤ 15분봉에 거래대금(value)이 없으면 volume_known=False → EMA 아래여도 dead=True가 아니다(부이 #418)
+        up.reset_time_exit_trend_cache()
+        state["raise"] = False
+        _pyupbit.get_ohlcv = lambda t, interval="minute15", count=60: (
+            _TestDF({"close": [1_000.0] * 25}) if interval == "minute15" else _trend_df(30, 1_000.0))
+        snap4 = up.fetch_time_exit_trend("KRW-C", 995.0)
+        assert snap4 and snap4["vol_ratio"] is None and snap4["volume_known"] is False, snap4
+        assert snap4["ema_alive"] is False and snap4["dead"] is False, \
+            f"거래대금 미확인인데 dead=True(EMA 아래만으로 정리 근거가 생김): {snap4}"
     finally:
         up._is_real_upbit_client = orig_real
         _pyupbit.get_ohlcv = orig_ohlcv
@@ -3705,6 +3719,20 @@ def test_monitor_time_exit_two_branches_upbit():
     finally:
         up.TIME_EXIT_TREND_FN = None
     up.reset_time_exit_trend_cache()
+
+
+def test_time_exit_weak_skips_when_volume_unknown_upbit():
+    """부이 #418: 15분 거래대금을 못 읽었으면 '거래량 감소' 미확인이므로 EMA 아래만으로 조기 정리 금지"""
+    reset()
+    st = {"half_sold": False, "peak_pnl": 0.2}
+    unknown = {"ema_alive": False, "volume_ok": False, "alive": False, "dead": True,
+               "vol_ratio": None, "volume_known": False}
+    ok = up.evaluate_time_exit(st, -0.5, 46 * 60, trend=unknown)
+    assert ok["action"] == "hold", f"거래대금 미확인 상태에서 무탄력 정리 발동: {ok}"
+    known = {"ema_alive": False, "volume_ok": False, "alive": False, "dead": True,
+             "vol_ratio": 0.4, "volume_known": True}
+    fired = up.evaluate_time_exit(st, -0.5, 46 * 60, trend=known)
+    assert fired["action"] == "exit" and fired["kind"] == "weak", fired
 
 
 def test_query_order_by_intent_retries_transient_parse_error_upbit():
@@ -4031,6 +4059,7 @@ if __name__ == "__main__":
          test_time_exit_weak_cleanup_and_grace_two_branches_upbit),
         ("㉕ 추세 스냅샷 확정봉·TTL 캐시·실패 폴백", test_time_exit_trend_snapshot_confirmed_bars_and_cache_upbit),
         ("㉕ monitor 무탄력 정리·유예 반영", test_monitor_time_exit_two_branches_upbit),
+        ("㉖ 부이#418 거래대금 미확인 시 조기정리 금지", test_time_exit_weak_skips_when_volume_unknown_upbit),
     ]
     for name, fn in tests:
         check(name, fn)

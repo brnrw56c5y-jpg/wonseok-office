@@ -165,6 +165,8 @@
         (`시간청산-유예` → 120분 상한에서 `시간청산-유예만료`). 어제 TRUMP·ENSO처럼 1시간 횡보 뒤
         급등하는 경우를 버리지 않기 위한 장치다.
      추세·거래량 데이터를 못 읽으면 두 갈래를 모두 적용하지 않고 기존 60분 규칙 그대로 동작한다(fail-safe).
+     특히 15분 거래대금 비교값을 못 구하면(vol_ratio None) '거래량 감소'를 확인하지 못한 것이므로
+     5분/15분 EMA 아래이기만 해서는 ① 조기 정리를 발동하지 않는다(부이 #418).
      유예 중에도 하드 손절 -2.5%·45분 회전(+0.5%)·① 정리 규칙은 그대로 먼저 적용된다.
  69) 주문 POST 응답 JSON 파싱 실패는 `{}`로 삼키지 않고 예외로 올린다(부이 #414): `{}`는 호출부에서
      '빈 응답=주문 거부'로 오인돼 uncertain 잠금 없이 지나갈 수 있었다. 이제 접수 여부 불명으로 처리한다.
@@ -3860,7 +3862,8 @@ def fetch_time_exit_trend(ticker: str, cur_price: float = None, now_ts: float = 
 
     - ema_alive: 현재가가 5분봉 EMA20 또는 15분봉 EMA20 위 (단기 추세 살아 있음)
     - volume_ok: 최근 확정 15분 거래대금 >= 직전 확정 15분 거래대금 × TIME_EXIT_TREND_VOL_RATIO
-    - dead: EMA 아래이면서 거래량도 감소 → 무탄력 정리 근거
+    - volume_known: 15분 거래대금 비교값(vol_ratio)을 실제로 구했는지 — 못 구하면 ① 정리 근거로 쓰지 않는다
+    - dead: EMA 아래이면서 **거래대금 감소까지 확인된** 경우만 True (volume_known False면 절대 True 아님)
     - alive: ema_alive 또는 volume_ok (원석님 지시 "5분/15분 EMA 위 또는 거래량 유지")
     확정봉만 쓰고, TTL(TIME_EXIT_TREND_TTL_SEC) 캐시로 30초 감시에서 API 호출을 1분 1회로 줄인다.
     실계좌 클라이언트가 없거나(테스트·DRY_RUN) 조회·계산에 실패하면 None → 호출부는 기존 60분 규칙만 쓴다.
@@ -3880,7 +3883,8 @@ def fetch_time_exit_trend(ticker: str, cur_price: float = None, now_ts: float = 
             snap["ema_alive"] = bool((snap.get("ema5") and px >= snap["ema5"]) or
                                      (snap.get("ema15") and px >= snap["ema15"]))
             snap["alive"] = bool(snap["ema_alive"] or snap.get("volume_ok"))
-            snap["dead"] = bool((not snap["ema_alive"]) and (not snap.get("volume_ok")))
+            snap["dead"] = bool((not snap["ema_alive"]) and bool(snap.get("volume_known"))
+                                and (not snap.get("volume_ok")))
         return snap
     try:
         # 공용 스로틀을 경유해 분당 6회 수준의 공개 봉 조회도 429 예방 간격을 지킨다(안전장치 일관성)
@@ -3906,13 +3910,14 @@ def fetch_time_exit_trend(ticker: str, cur_price: float = None, now_ts: float = 
     vol_ratio = None
     if len(values15) >= 2 and values15[-2] > 0:
         vol_ratio = values15[-1] / values15[-2]
-    volume_ok = bool(vol_ratio is not None and vol_ratio >= TIME_EXIT_TREND_VOL_RATIO)
+    volume_known = vol_ratio is not None
+    volume_ok = bool(volume_known and vol_ratio >= TIME_EXIT_TREND_VOL_RATIO)
     ema_alive = bool(price >= ema5 or price >= ema15)
     snap = {
         "ema5": ema5, "ema15": ema15, "price": price, "vol_ratio": vol_ratio,
-        "ema_alive": ema_alive, "volume_ok": volume_ok,
+        "volume_known": volume_known, "ema_alive": ema_alive, "volume_ok": volume_ok,
         "alive": bool(ema_alive or volume_ok),
-        "dead": bool((not ema_alive) and (not volume_ok)),
+        "dead": bool((not ema_alive) and volume_known and (not volume_ok)),
     }
     _TIME_EXIT_TREND_CACHE[ticker] = {"ts": now_ts, "snap": dict(snap)}
     return snap
@@ -3939,9 +3944,10 @@ def evaluate_time_exit(st: dict, pnl: float, elapsed_sec: float, trend: dict = N
     if not math.isfinite(pnl):
         return {"action": "hold", "reason": "", "log": "", "kind": ""}
     # ① 무탄력/약세 조기 정리 — 45분이 지나도 고점 미미 + 손실 + 추세·거래량 모두 죽음
+    #    거래대금 비교값을 못 읽었으면(vol_ratio None) '거래량 감소'를 확인한 것이 아니므로 발동하지 않는다(부이 #418).
     if (trend is not None and elapsed_sec >= TIME_EXIT_WEAK_START_SEC
             and peak < TIME_EXIT_MIN_PEAK_PCT and float(pnl) <= TIME_EXIT_WEAK_PNL_PCT
-            and bool(trend.get("dead"))):
+            and trend.get("vol_ratio") is not None and bool(trend.get("dead"))):
         ratio = trend.get("vol_ratio")
         ratio_txt = f"{ratio:.2f}배" if isinstance(ratio, (int, float)) else "확인불가"
         return {
