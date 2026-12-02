@@ -4257,7 +4257,7 @@ def scan_and_buy(managed_holdings: dict, all_holdings: dict, available_cash: int
         if not ok_entry:
             continue
         # VI(변동성완화장치)·정리매매 종목은 신규 매수 제외(2026-12-01). 단일가매매 구간 진입은 미체결·중복주문 위험이 크다.
-        #  실제 응답(UNT)의 vi_type_code·sltr_yn만 보고, 필드가 없거나 조회 실패면 기존 필터 유지([VI미확인]).
+        #  실제 응답(UNT)의 vi_type_code·sltr_yn만 보고, 필드가 없거나 조회 실패면 신규 진입을 막는다([VI미확인차단], fail-closed).
         vi = check_vi_halt_nh(code)
         if vi["halted"]:
             print(f"[VI발동제외] {c.get('name', code)}({code}) {vi['note']} → 신규 매수 스킵(보유 감시·매도는 정상)")
