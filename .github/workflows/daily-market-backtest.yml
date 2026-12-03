@@ -1,0 +1,49 @@
+# Research code is checked out from feature/unified-swing-paper-20261202; no live bot is invoked. Latest branch revision is used on every run; this commit triggers a fresh data run after pagination hardening, verified FinanceDataReader source, walk-forward grid and position-level trade aggregation.\nname: Daily paper market backtest
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/daily-market-backtest.yml
+  schedule:
+    # 21:30 KST on weekdays, after the KRX/NXT close.
+    - cron: "30 12 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-paper-market-backtest-v2
+  cancel-in-progress: true
+
+jobs:
+  paper-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout research branch (never production bot)
+        uses: actions/checkout@v4
+        with:
+          ref: feature/unified-swing-paper-20261202
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: review/requirements-backtest.txt
+      - name: Install research-only dependencies
+        run: python -m pip install -r review/requirements-backtest.txt
+      - name: Run current-market data backtest
+        run: python review/market_data_backtest.py
+      - name: Upload report and trade ledgers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-market-backtest-${{ github.run_number }}
+          path: |
+            review/market_data/reports/**
+            review/market_data/cache/**
+          if-no-files-found: warn
+          retention-days: 30
