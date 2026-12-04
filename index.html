@@ -1670,7 +1670,7 @@
     if (v === null || v === undefined || !isFinite(n)) return "-";
     var sign = n > 0 ? "+" : (n < 0 ? "-" : "");
     var body = ccy === "USD" ? ("$" + Math.abs(n).toFixed(2)) : (bwComma(n) + "원");
-    return sign + body + (scope === "cum" ? " 누적" : "");
+    return (scope === "cum" ? "누적 " : "") + sign + body;
   }
   function bwPct(v){
     var n = Number(v);
@@ -1724,7 +1724,8 @@
     if (kind) li.appendChild(bwEl("span", "bw-kind bw-kind--" + kind, BW_KIND[kind] || kind));
     var body = bwEl("span", "bw-item-body");
     if (head) body.appendChild(bwEl("b", "", head));
-    body.appendChild(bwEl("span", "", text || ""));
+    var t = String(text || "");
+    body.appendChild(bwEl("span", "", t.length > 120 ? t.slice(0, 119) + "…" : t));
     li.appendChild(body);
     return li;
   }
@@ -1791,7 +1792,7 @@
       });
     }
 
-    bwFoot.textContent = (d.note || "") + " 1분마다 자동 갱신";
+    bwFoot.textContent = (d.note || "") + " · 1분마다 자동 갱신";
   }
 
   function bwFail(){
