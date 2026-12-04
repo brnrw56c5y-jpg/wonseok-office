@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "generated_at": "2026-12-04T12:17:44+09:00",
- "generated_label": "12.04 12:17",
+ "generated_at": "2026-12-04T15:51:43+09:00",
+ "generated_label": "12.04 15:51",
  "stale_after_min": 30,
  "source": "oracle VM · 봇 상태 파일",
  "summary": {
@@ -12,7 +12,7 @@
   "live_pnl_krw": -68500.0,
   "dry_pnl_krw": -9959.95,
   "us_pnl_usd": 0,
-  "positions": 1
+  "positions": 3
  },
  "kill_switch": {
   "level": "observe",
@@ -43,7 +43,7 @@
     "11:37:59 SELL 058470 5주 체결 @56,100 손절(56,100≤56,160)",
     "11:42:26 SELL 005935 1주 체결 @166,600 손절(166,600≤166,628)"
    ],
-   "updated_at": "2026-12-04T12:17:41+09:00",
+   "updated_at": "2026-12-04T15:35:48+09:00",
    "state_ok": true
   },
   {
@@ -62,7 +62,7 @@
    "positions": [],
    "last_trade": null,
    "trades": [],
-   "updated_at": "2026-12-04T12:17:32+09:00",
+   "updated_at": "2026-12-04T15:30:53+09:00",
    "state_ok": true
   },
   {
@@ -82,7 +82,7 @@
     {
      "symbol": "006340",
      "name": "대원전선",
-     "ret_pct": -9.02
+     "ret_pct": -11.19
     }
    ],
    "last_trade": "11:39:50 [DRY_RUN] SELL 456010 5주 (시장가) 조기본절 +0.12%",
@@ -90,7 +90,7 @@
     "11:39:50 [청산요약] 456010 아이씨티케이 [Track=B] 진입 34,009 → 청산 33,990 | 보유 21분 | 사유=미상 | 순손익 -469원",
     "11:39:50 [DRY_RUN] SELL 456010 5주 (시장가) 조기본절 +0.12%"
    ],
-   "updated_at": "2026-12-04T12:17:04+09:00",
+   "updated_at": "2026-12-04T15:35:55+09:00",
    "state_ok": true
   },
   {
@@ -112,7 +112,7 @@
     "12:09:53 [손절집계] KRW-NEAR 4.97167618 체결 → 오늘 손절 3회",
     "12:09:53 [DRY_RUN] SELL KRW-NEAR 4.97167618 (손절 -1R -3.42%)"
    ],
-   "updated_at": "2026-12-04T12:17:24+09:00",
+   "updated_at": "2026-12-04T15:51:26+09:00",
    "state_ok": true
   },
   {
@@ -131,7 +131,7 @@
    "positions": [],
    "last_trade": null,
    "trades": [],
-   "updated_at": "2026-12-04T11:53:46+09:00",
+   "updated_at": "2026-12-04T15:23:52+09:00",
    "state_ok": true
   },
   {
@@ -150,7 +150,7 @@
    "positions": [],
    "last_trade": null,
    "trades": [],
-   "updated_at": "2026-12-04T12:17:30+09:00",
+   "updated_at": "2026-12-04T15:51:34+09:00",
    "state_ok": true
   },
   {
@@ -166,10 +166,21 @@
    "pnl": 0.0,
    "pnl_ccy": "KRW",
    "pnl_scope": "today",
-   "positions": [],
+   "positions": [
+    {
+     "symbol": "000660",
+     "name": "000660",
+     "ret_pct": 2423.67
+    },
+    {
+     "symbol": "034020",
+     "name": "034020",
+     "ret_pct": 126.03
+    }
+   ],
    "last_trade": null,
    "trades": [],
-   "updated_at": "2026-12-04T12:17:22+09:00",
+   "updated_at": "2026-12-04T15:51:26+09:00",
    "state_ok": true
   },
   {
@@ -188,7 +199,7 @@
    "positions": [],
    "last_trade": null,
    "trades": [],
-   "updated_at": "2026-12-04T12:17:33+09:00",
+   "updated_at": "2026-12-04T15:35:41+09:00",
    "state_ok": true
   }
  ],
@@ -198,7 +209,21 @@
    "mode": "DRY",
    "symbol": "006340",
    "name": "대원전선",
-   "ret_pct": -9.02
+   "ret_pct": -11.19
+  },
+  {
+   "bot": "NXT 시간외",
+   "mode": "DRY",
+   "symbol": "000660",
+   "name": "000660",
+   "ret_pct": 2423.67
+  },
+  {
+   "bot": "NXT 시간외",
+   "mode": "DRY",
+   "symbol": "034020",
+   "name": "034020",
+   "ret_pct": 126.03
   }
  ],
  "events": [
