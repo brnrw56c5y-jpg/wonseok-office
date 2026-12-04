@@ -1,0 +1,275 @@
+{
+ "schema": 1,
+ "generated_at": "2026-12-04T12:10:59+09:00",
+ "generated_label": "12.04 12:10",
+ "stale_after_min": 30,
+ "source": "oracle VM · 봇 상태 파일",
+ "summary": {
+  "total": 8,
+  "running": 8,
+  "live_count": 2,
+  "dry_count": 6,
+  "live_pnl_krw": -68500.0,
+  "dry_pnl_krw": -9959.95,
+  "us_pnl_usd": 0,
+  "positions": 1
+ },
+ "kill_switch": {
+  "level": "observe",
+  "label": "관찰 모드",
+  "detail": "워치독 관찰 중(자동 정지 없음) · 섀도 원장 정상",
+  "watchdog": true,
+  "shadow": true,
+  "flags": [],
+  "halted": []
+ },
+ "bots": [
+  {
+   "id": "morning",
+   "label": "NH 아침픽",
+   "mode": "LIVE",
+   "desc": "아침픽 09:05 선정 · 15:14 청산",
+   "running": true,
+   "service": "running",
+   "restarts": "0",
+   "halted": false,
+   "halt_reason": "",
+   "pnl": -68500.0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "11:42:26 SELL 005935 1주 체결 @166,600 손절(166,600≤166,628)",
+   "trades": [
+    "11:37:59 SELL 058470 5주 체결 @56,100 손절(56,100≤56,160)",
+    "11:42:26 SELL 005935 1주 체결 @166,600 손절(166,600≤166,628)"
+   ],
+   "updated_at": "2026-12-04T12:10:58+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "swing",
+   "label": "NH 스윙",
+   "mode": "LIVE",
+   "desc": "스윙 · 60일 돌파 · 슬롯 분할",
+   "running": true,
+   "service": "running",
+   "restarts": "0",
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0.0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": null,
+   "trades": [],
+   "updated_at": "2026-12-04T12:10:29+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "nh",
+   "label": "NH 단타",
+   "mode": "DRY",
+   "desc": "단타 신호·체결 모의 수집",
+   "running": true,
+   "service": "running",
+   "restarts": "0",
+   "halted": false,
+   "halt_reason": "",
+   "pnl": -8816.92,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [
+    {
+     "symbol": "006340",
+     "name": "대원전선",
+     "ret_pct": -8.35
+    }
+   ],
+   "last_trade": "11:39:50 [DRY_RUN] SELL 456010 5주 (시장가) 조기본절 +0.12%",
+   "trades": [
+    "11:39:50 [청산요약] 456010 아이씨티케이 [Track=B] 진입 34,009 → 청산 33,990 | 보유 21분 | 사유=미상 | 순손익 -469원",
+    "11:39:50 [DRY_RUN] SELL 456010 5주 (시장가) 조기본절 +0.12%"
+   ],
+   "updated_at": "2026-12-04T12:10:01+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "upbit",
+   "label": "업비트 15분",
+   "mode": "DRY",
+   "desc": "15분봉 주도눌림 · DRY",
+   "running": true,
+   "service": "running",
+   "restarts": "0",
+   "halted": false,
+   "halt_reason": "",
+   "pnl": -1143.03,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "12:09:53 [DRY_RUN] SELL KRW-NEAR 4.97167618 (손절 -1R -3.42%)",
+   "trades": [
+    "12:09:53 [손절집계] KRW-NEAR 4.97167618 체결 → 오늘 손절 3회",
+    "12:09:53 [DRY_RUN] SELL KRW-NEAR 4.97167618 (손절 -1R -3.42%)"
+   ],
+   "updated_at": "2026-12-04T12:10:54+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "upbit4h",
+   "label": "업비트 4시간",
+   "mode": "DRY",
+   "desc": "4시간봉 돌파 스윙 · DRY",
+   "running": true,
+   "service": "running",
+   "restarts": "0",
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0.0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "cum",
+   "positions": [],
+   "last_trade": null,
+   "trades": [],
+   "updated_at": "2026-12-04T11:53:46+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "us",
+   "label": "미장 모의",
+   "mode": "DRY",
+   "desc": "미장 로테이션 · 합성 시세",
+   "running": true,
+   "service": "running",
+   "restarts": "0",
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0.0,
+   "pnl_ccy": "USD",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": null,
+   "trades": [],
+   "updated_at": "2026-12-04T12:11:00+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "nxt",
+   "label": "NXT 시간외",
+   "mode": "DRY",
+   "desc": "NXT 시간외 · 합성 시세",
+   "running": true,
+   "service": "running",
+   "restarts": "0",
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0.0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": null,
+   "trades": [],
+   "updated_at": "2026-12-04T12:10:52+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "morning_dry",
+   "label": "아침픽 모의",
+   "mode": "DRY",
+   "desc": "양봉반등+2% 익절 관측",
+   "running": true,
+   "service": "running",
+   "restarts": "0",
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0.0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": null,
+   "trades": [],
+   "updated_at": "2026-12-04T12:11:00+09:00",
+   "state_ok": true
+  }
+ ],
+ "positions": [
+  {
+   "bot": "NH 단타",
+   "mode": "DRY",
+   "symbol": "006340",
+   "name": "대원전선",
+   "ret_pct": -8.35
+  }
+ ],
+ "events": [
+  {
+   "time": "12:09:53",
+   "bot": "업비트 15분",
+   "mode": "DRY",
+   "kind": "stop",
+   "text": "[청산요약] KRW-NEAR [Track=A] 진입 4,731.0 → 청산 4,569.0 | 보유 69분 | 사유=손절 -1R -3.42% | 순손익 -829원 (-3.52%)"
+  },
+  {
+   "time": "11:52:44",
+   "bot": "업비트 15분",
+   "mode": "DRY",
+   "kind": "stop",
+   "text": "[청산요약] KRW-ETH [Track=A] 진입 2,203,000.0 → 청산 2,156,000.0 | 보유 188분 | 사유=손절 -1R -2.13% | 순손익 -410원 (-"
+  },
+  {
+   "time": "11:42:26",
+   "bot": "NH 아침픽",
+   "mode": "LIVE",
+   "kind": "stop",
+   "text": "SELL 005935 1주 체결 @166,600 손절(166,600≤166,628)"
+  },
+  {
+   "time": "11:39:50",
+   "bot": "NH 단타",
+   "mode": "DRY",
+   "kind": "take",
+   "text": "SELL 456010 5주 (시장가) 조기본절 +0.12%"
+  },
+  {
+   "time": "11:39:50",
+   "bot": "NH 단타",
+   "mode": "DRY",
+   "kind": "log",
+   "text": "[청산요약] 456010 아이씨티케이 [Track=B] 진입 34,009 → 청산 33,990 | 보유 21분 | 사유=미상 | 순손익 -469원 (-0.28%)"
+  },
+  {
+   "time": "11:37:59",
+   "bot": "NH 아침픽",
+   "mode": "LIVE",
+   "kind": "stop",
+   "text": "SELL 058470 5주 체결 @56,100 손절(56,100≤56,160)"
+  }
+ ],
+ "notes": [
+  {
+   "time": "10:18",
+   "bot": "NH 아침픽",
+   "code": "058470",
+   "name": "리노공업",
+   "kind": "buy",
+   "reason": "전일 외인+2.9만·기관+8.2만 양매수, 시가 위(+1.59%) + 고점 대비 -1.20% 눌림(원석님 후자 선택)"
+  },
+  {
+   "time": "10:09",
+   "bot": "NH 아침픽",
+   "code": "005935",
+   "name": "삼성전자우",
+   "kind": "take",
+   "reason": "09:49 본절잠금(+1R) 후 +1.8% 1차 절반 익절(1주 @173,100원), 잔여 1주 트레일링 보유"
+  },
+  {
+   "time": "10:06",
+   "bot": "NH 아침픽",
+   "code": "240810",
+   "name": "원익IPS",
+   "kind": "buy",
+   "reason": "전일 외인+2.6만·기관+4.1만 양매수, 시가 위(+0.38%) + 고점 대비 -2.57% 눌림(원석님 선택)"
+  }
+ ],
+ "note": "계좌번호·API 키·원금은 싣지 않아요. 숫자는 봇이 남긴 상태 파일 기준이고, 모의(DRY)는 실제 주문이 나가지 않아요."
+}

@@ -18,6 +18,7 @@
 """
 
 import io
+import json
 import os
 import re
 import sys
@@ -209,13 +210,13 @@ def main():
         ("미리캔버스 15종 심사", "15종 심사 대기"),
         ("어도비 15종 업로드", "15종 업로드 완료"),
         ("어도비 정산 대기", "정산 수단 연결 대기"),
-        ("트레이딩 실전 2 모의 2", "봇 · 실전 2 / 모의 2"),
+        ("트레이딩 8종 실전 2 모의 6", "봇 · 실전 2 / 모의 6"),
     ]
     for name, needle in must:
         check(needle in src, "현황 숫자 누락/불일치: %s → '%s'" % (name, needle))
     for old in ("Live 4", "승인 대기 17", "판매중 6 · ", "판매중 11 · 승인 전 9", "권 · 승인·판매개시 2", "3전 3승", "파마리서치 1주"):
         check(old not in src, "옛 표기(%s)가 남아 있음" % old)
-    notes.append("현황 숫자 최신 기준 반영 — KDP 8(7/1) · 유페이퍼 4(3/1) · 크몽 24(12/12) · 스톡 15×2 · 봇 실전 2/모의 2")
+    notes.append("현황 숫자 최신 기준 반영 — KDP 8(7/1) · 유페이퍼 4(3/1) · 크몽 24(12/12) · 스톡 15×2 · 봇 8(실전 2/모의 6)")
 
     # 11) 민감정보 패턴
     patterns = {
@@ -261,6 +262,40 @@ def main():
     check(src.count('role="tabpanel"') == 5, "tabpanel 5개 아님")
     check(src.count('class="tab') >= 5, "탭 버튼 부족")
     check(src.count('aria-pressed=') >= 10, "aria-pressed 상태 표시 부족")
+
+    # 14) 📡 실시간 봇 관제 패널
+    check(bool(root.xpath('//section[@id="botwatch"]')), "실시간 봇 관제 패널 없음")
+    check("data/bot_status.json" in src, "관제 데이터 경로(data/bot_status.json) 없음")
+    check(bool(root.xpath('//button[@id="bwToggle"]')), "관제 패널 토글 버튼 없음")
+    check(bool(root.xpath('//button[@id="bwJump"]')), "관제 바로가기 칩 없음")
+    for bid in ("bwBody", "bwMeta", "bwStrip", "bwGrid", "bwHold", "bwEvents", "bwNotes", "bwFoot"):
+        check(bool(root.xpath('//*[@id="%s"]' % bid)), "관제 패널 요소 없음: %s" % bid)
+    check(not root.xpath('//*[@id="botwatch"]//svg'), "관제 패널에 인라인 SVG")
+    check("setInterval(bwLoad" in src, "관제 자동 갱신(1분) 없음")
+    notes.append("실시간 봇 관제 패널 — 8봇·보유 수익률·최근 매수/손절·이유 노트 + 1분 자동 갱신")
+
+    # 15) data/bot_status.json 공개 배포 점검 (계좌·키·원금 금지)
+    dpath = os.path.join(ROOT, "data", "bot_status.json")
+    if os.path.isfile(dpath):
+        try:
+            with open(dpath, encoding="utf-8") as f:
+                bd = json.load(f)
+        except Exception as e:  # noqa
+            problems.append("bot_status.json 파싱 실패: %s" % e)
+            bd = None
+        if isinstance(bd, dict):
+            txt = json.dumps(bd, ensure_ascii=False)
+            for name, pat in patterns.items():
+                hits = re.findall(pat, txt)
+                if hits:
+                    problems.append("bot_status.json 민감정보 의심(%s): %s" % (name, hits[:3]))
+            for key in ("account", "api_key", "secret", "app_key", "seed_krw"):
+                check('"%s"' % key not in txt.lower(), "bot_status.json 금지 키: %s" % key)
+            nb = len(bd.get("bots") or [])
+            check(nb == 8, "bot_status.json 봇 8개 아님: %d" % nb)
+            notes.append("bot_status.json — 봇 %d개 · 민감정보 0건" % nb)
+    else:
+        notes.append("bot_status.json 없음(동기화 전)")
 
     report()
 

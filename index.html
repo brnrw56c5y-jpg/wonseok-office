@@ -443,6 +443,75 @@
   }
   .memo-error a{color:#A23B3B;font-weight:700}
 
+  /* ── 📡 실시간 봇 관제 (전광판) ─────────── */
+  .botwatch{
+    position:relative;margin-top:15px;padding:0;overflow:hidden;border:0;color:#E9F0F7;
+    background:
+      radial-gradient(520px 180px at 6% -10%, rgba(34,197,94,.20), transparent 70%),
+      radial-gradient(560px 240px at 104% 112%, rgba(59,130,246,.20), transparent 70%),
+      linear-gradient(165deg,#132132 0%,#0E1A28 54%,#0B1420 100%);
+    box-shadow:0 16px 36px rgba(9,18,29,.30);
+  }
+  .bw-head{display:flex;align-items:center;gap:11px;padding:15px 16px 13px;border-bottom:1px solid rgba(255,255,255,.08);flex-wrap:wrap}
+  .bw-ico{
+    width:38px;height:38px;flex:0 0 auto;border-radius:12px;display:flex;align-items:center;justify-content:center;
+    background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.10);font-size:18px;
+  }
+  .bw-title{flex:1 1 160px;min-width:0}
+  .bw-title h2{margin:0;font-size:clamp(15.5px,4vw,17.5px);letter-spacing:-.02em;display:flex;align-items:center;gap:8px}
+  .bw-title p{margin:3px 0 0;font-size:11.6px;color:#93A4B8;line-height:1.4;word-break:keep-all}
+  .bw-dot{width:7px;height:7px;border-radius:50%;background:#34D27B;box-shadow:0 0 0 3px rgba(52,210,123,.18);animation:bwPulse 2.2s ease-out infinite}
+  @keyframes bwPulse{0%,100%{opacity:1}50%{opacity:.4}}
+  .bw-toggle{
+    flex:0 0 auto;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:#DCE7F2;
+    font-size:12px;font-weight:700;padding:8px 12px;border-radius:11px;cursor:pointer;transition:.16s ease;
+  }
+  .bw-toggle:hover{background:rgba(255,255,255,.13)}
+  .bw-toggle:focus-visible{outline:2.5px solid #7ED0A0;outline-offset:2px}
+  .bw-body[hidden]{display:none}
+  .bw-strip{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;padding:12px 14px 2px}
+  @media (min-width:620px){ .bw-strip{grid-template-columns:repeat(4,minmax(0,1fr))} }
+  .bw-cell{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);border-radius:12px;padding:9px 11px;min-width:0}
+  .bw-cell b{display:block;font-family:var(--mono);font-size:14.5px;letter-spacing:-.01em;line-height:1.25;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .bw-cell span{display:block;font-size:10.6px;color:#8FA1B5;margin-top:2px}
+  .bw-up{color:#5CE39B}
+  .bw-down{color:#FF9A9A}
+  .bw-flat{color:#C9D5E2}
+  .bw-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:12px 14px 2px}
+  @media (min-width:760px){ .bw-grid{grid-template-columns:repeat(4,minmax(0,1fr))} }
+  .bw-bot{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.075);border-radius:13px;padding:10px 11px;min-width:0}
+  .bw-bot.is-off{border-color:rgba(255,120,120,.38);background:rgba(255,90,90,.07)}
+  .bw-bot-top{display:flex;align-items:center;gap:6px;margin-bottom:5px}
+  .bw-bot-top b{font-size:12.6px;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .bw-mode{flex:0 0 auto;margin-left:auto;font-size:9.5px;font-weight:800;letter-spacing:.03em;padding:2px 6px;border-radius:6px}
+  .bw-mode--live{background:rgba(52,210,123,.16);color:#6EE7A6;border:1px solid rgba(52,210,123,.35)}
+  .bw-mode--dry{background:rgba(120,160,220,.14);color:#9FC0EA;border:1px solid rgba(120,160,220,.30)}
+  .bw-state{display:flex;align-items:center;gap:5px;font-size:10.6px;color:#93A4B8;margin-bottom:6px}
+  .bw-state i{width:6px;height:6px;border-radius:50%;background:#34D27B;display:block;box-shadow:0 0 0 2px rgba(52,210,123,.16)}
+  .bw-state.is-off i{background:#EF6B6B;box-shadow:0 0 0 2px rgba(239,107,107,.16)}
+  .bw-pnl{font-family:var(--mono);font-size:15px;font-weight:750;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .bw-hold{font-size:10.6px;color:#A9BACD;margin-top:5px;line-height:1.45;word-break:break-word}
+  .bw-sec{padding:13px 14px 0}
+  .bw-sec h3{margin:0 0 7px;font-size:10.6px;letter-spacing:.09em;text-transform:uppercase;color:#7E90A5;font-weight:800}
+  .bw-list{list-style:none;margin:0;padding:0;display:grid;gap:5px}
+  .bw-item{display:flex;gap:8px;align-items:flex-start;font-size:12.2px;line-height:1.5;color:#D3DEEC;background:rgba(255,255,255,.04);border-radius:10px;padding:7px 9px;min-width:0}
+  .bw-item time{flex:0 0 auto;font-family:var(--mono);font-size:10.6px;color:#8B9DB2;padding-top:2px;font-variant-numeric:tabular-nums}
+  .bw-item-body{flex:1;min-width:0;word-break:keep-all}
+  .bw-item-body b{font-size:11.6px;color:#EDF4FB;font-weight:750;margin-right:5px}
+  .bw-item-body span{color:#B9C8DA}
+  .bw-item--empty{color:#8FA1B5;font-size:11.8px;justify-content:center;text-align:center;display:block;padding:9px 10px}
+  .bw-item--row{align-items:center}
+  .bw-ret{flex:0 0 auto;font-family:var(--mono);font-size:12.6px;font-weight:750;font-variant-numeric:tabular-nums;align-self:center}
+  .bw-kind{flex:0 0 auto;font-size:9.5px;font-weight:800;padding:2px 6px;border-radius:6px;margin-top:1px;white-space:nowrap}
+  .bw-kind--buy{background:rgba(59,130,246,.18);color:#9CC4FF}
+  .bw-kind--stop{background:rgba(239,107,107,.18);color:#FFB0B0}
+  .bw-kind--take{background:rgba(52,210,123,.16);color:#7FE7AC}
+  .bw-kind--sell,.bw-kind--log{background:rgba(255,255,255,.10);color:#C7D4E3}
+  .bw-foot{padding:11px 14px 13px;margin-top:10px;font-size:10.8px;color:#7E90A5;line-height:1.55;border-top:1px solid rgba(255,255,255,.07)}
+  .bw-fail{margin:12px 14px 0;padding:12px 13px;font-size:12.2px;line-height:1.55;color:#FFD2D2;background:rgba(239,107,107,.10);border:1px solid rgba(239,107,107,.28);border-radius:12px}
+  .chip--bot{background:var(--green-soft);border-color:#CFEBD9;color:#128046;font-weight:750}
+  button.chip--bot:hover{border-color:#A9DDBD;background:#E1F6EA}
+
   footer{margin-top:26px;text-align:center;font-size:11.5px;color:#A3ADB8;line-height:1.7}
   footer b{color:#8A95A1;font-weight:650}
 
@@ -487,6 +556,7 @@
         <span class="chip chip--mono">AI 8</span>
         <span class="chip">구역 4곳</span>
         <span class="chip chip--mono">24h</span>
+        <button class="chip chip--bot" id="bwJump" type="button">📡 봇 관제</button>
       </div>
 
       <div class="office-layout">
@@ -527,6 +597,35 @@
             <p class="stamp">오피스 맵의 자리 핀이나 구역 핀을 누르면 파트별 현황이 열려요.</p></div>
         </div>
       </div>
+
+      <!-- ══ 📡 실시간 봇 관제 ═══════════════ -->
+      <section class="card botwatch" id="botwatch" aria-labelledby="bwTitle">
+        <div class="bw-head">
+          <div class="bw-ico" aria-hidden="true">📡</div>
+          <div class="bw-title">
+            <h2 id="bwTitle"><span class="bw-dot" aria-hidden="true"></span>실시간 봇 관제</h2>
+            <p id="bwMeta">오라클 VM · 관제 데이터 불러오는 중…</p>
+          </div>
+          <button class="bw-toggle" id="bwToggle" type="button" aria-expanded="true" aria-controls="bwBody">접기</button>
+        </div>
+        <div class="bw-body" id="bwBody">
+          <div class="bw-strip" id="bwStrip"></div>
+          <div class="bw-grid" id="bwGrid"></div>
+          <div class="bw-sec">
+            <h3>보유 종목 · 수익률</h3>
+            <ul class="bw-list" id="bwHold"></ul>
+          </div>
+          <div class="bw-sec">
+            <h3>최근 매수 · 손절</h3>
+            <ul class="bw-list" id="bwEvents"></ul>
+          </div>
+          <div class="bw-sec">
+            <h3>매수 이유 노트</h3>
+            <ul class="bw-list" id="bwNotes"></ul>
+          </div>
+          <div class="bw-foot" id="bwFoot">봇 상태 파일 기준 · 1분마다 자동 갱신</div>
+        </div>
+      </section>
 
       <div class="card team" id="teamCard">
         <div class="team-head">
@@ -818,15 +917,15 @@
         <article class="card kpi">
           <div class="kpi-head">
             <div class="kpi-ico">📈</div>
-            <div><h3>자동매매 4종</h3><span>오라클 VM · 실전 2 / 모의 2</span></div>
+            <div><h3>자동매매 8종</h3><span>오라클 VM · 실전 2 / 모의 6</span></div>
           </div>
-          <div class="kpi-big"><b>4</b><i>봇 · 실전 2 / 모의 2</i></div>
-          <div class="bar"><i style="width:50%"></i></div>
+          <div class="kpi-big"><b>8</b><i>봇 · 실전 2 / 모의 6</i></div>
+          <div class="bar"><i style="width:25%"></i></div>
           <ul>
-            <li><span>NH 아침픽</span><b>실전 · 종목당 50만</b></li>
-            <li><span>NH 스윙 S2</span><b>실전 · 5슬롯</b></li>
-            <li><span>NH 단타</span><b>모의 · 데이터 수집</b></li>
-            <li><span>업비트 4시간봉</span><b>모의 · 12/17 점검</b></li>
+            <li><span>실전</span><b>NH 아침픽 · NH 스윙</b></li>
+            <li><span>모의 국내</span><b>NH 단타 · 아침픽 모의</b></li>
+            <li><span>모의 코인</span><b>업비트 15분 · 4시간</b></li>
+            <li><span>모의 해외</span><b>미장 · NXT 시간외</b></li>
           </ul>
         </article>
 
@@ -846,7 +945,7 @@
         </article>
 
       </div>
-      <p class="note">이 화면은 자동으로 실시간 갱신되지 않아요. 피클이 확인해서 업데이트할 때 숫자가 바뀌고, 매매 주문·결제·출금은 대표님 손으로만 해요.</p>
+      <p class="note">부업 숫자는 피클이 확인해서 업데이트할 때 바뀌고, <b>자동매매 봇 수치만 위 ‘📡 실시간 봇 관제’에서 1분마다 갱신</b>돼요. 매매 주문·결제·출금은 대표님 손으로만 해요.</p>
     </section>
 
     <!-- ══ 메모 ═════════════════════════════ -->
@@ -911,7 +1010,7 @@
 
   <footer>
     <b>Wonseok Office</b> · 피클 &amp; AI 비서실 · 팀원 8명 · 구역 4곳<br>
-    마지막 화면 갱신 2026.12.03 17:30 · 부업·봇 숫자는 12.03 확인 기준
+    부업 숫자는 2026.12.03 확인 기준 · 봇 수치는 관제판이 실시간 동기화
   </footer>
 </div>
 
@@ -1081,20 +1180,21 @@
     },
     trading: {
       name: "트레이딩 룸",
-      role: "자동매매 4종 · 오라클 VM 관제",
+      role: "자동매매 8종 · 오라클 VM 관제",
       icon: "📈",
-      badge: ["실전 2 · 모의 2", "green"],
-      stats: [["2", "실전 LIVE"], ["2", "모의 DRY"], ["24h", "서버 가동"]],
+      badge: ["실전 2 · 모의 6", "green"],
+      stats: [["2", "실전 LIVE"], ["6", "모의 DRY"], ["24h", "서버 가동"]],
       now: [
-        "NH 아침픽 — 종목당 50만 원, 09:05 자동 선정·15:14 청산, 실전",
-        "NH ETF 스윙 S2 — 5슬롯 60일 돌파, 실전 전환",
-        "NH 단타 — 모의 계좌로 신호·체결 데이터 수집",
-        "업비트 4시간봉 돌파 — 가상 시드 100만 원 모의, 12/17 중간 점검"
+        "실전 — NH 아침픽(09:05 선정·15:14 청산), NH 스윙(60일 돌파·슬롯)",
+        "모의 국내 — NH 단타, 아침픽 관측(양봉반등·2% 익절)",
+        "모의 코인 — 업비트 15분 주도눌림, 4시간봉 돌파 스윙",
+        "모의 해외 — 미장 로테이션, NXT 시간외(합성 시세)",
+        "실시간 손익·보유 수익률은 오피스 위 ‘📡 실시간 봇 관제’에서 확인"
       ],
       next: [
         "실전 2종의 일일 손익·승률을 주간으로 정리",
-        "모의 2종은 표본 20~30건 쌓이기 전 실주문 금지",
-        "지수 급락·BTC 급락 방어 가드 유지"
+        "모의 6종은 표본이 쌓이기 전 실주문 금지",
+        "지수 급락·BTC 급락 방어 가드, 킬스위치 관찰 모드 유지"
       ]
     },
     kmong: {
@@ -1527,12 +1627,214 @@
     if (ev.key === "Enter"){ ev.preventDefault(); $("#ghBody").focus(); }
   });
 
+  /* ── 📡 실시간 봇 관제 (data/bot_status.json) ─────────────── */
+  var BW_URL = "data/bot_status.json";
+  var BW_KEY = "wonseokOffice.botwatch.v1";
+  var bwBody = $("#bwBody");
+  var bwToggle = $("#bwToggle");
+  var bwMeta = $("#bwMeta");
+  var bwStrip = $("#bwStrip");
+  var bwGrid = $("#bwGrid");
+  var bwHold = $("#bwHold");
+  var bwEvents = $("#bwEvents");
+  var bwNotes = $("#bwNotes");
+  var bwFoot = $("#bwFoot");
+  var bwLoaded = false;
+  var bwFailBox = null;
+
+  var BW_KIND = { buy: "매수", stop: "손절", take: "익절", sell: "매도", log: "기록" };
+
+  function bwEl(tag, cls, txt){
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (txt !== undefined && txt !== null) el.textContent = String(txt);
+    return el;
+  }
+  function bwSetOpen(on){
+    bwBody.hidden = !on;
+    bwToggle.textContent = on ? "접기" : "펼치기";
+    bwToggle.setAttribute("aria-expanded", on ? "true" : "false");
+    try{ window.localStorage.setItem(BW_KEY, on ? "1" : "0"); }catch(e){}
+  }
+  function bwWantOpen(){
+    try{
+      var v = window.localStorage.getItem(BW_KEY);
+      return v === null ? true : v === "1";
+    }catch(e){ return true; }
+  }
+  function bwComma(n){
+    return String(Math.round(Math.abs(n))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+  function bwMoney(v, ccy, scope){
+    var n = Number(v);
+    if (v === null || v === undefined || !isFinite(n)) return "-";
+    var sign = n > 0 ? "+" : (n < 0 ? "-" : "");
+    var body = ccy === "USD" ? ("$" + Math.abs(n).toFixed(2)) : (bwComma(n) + "원");
+    return sign + body + (scope === "cum" ? " 누적" : "");
+  }
+  function bwPct(v){
+    var n = Number(v);
+    if (v === null || v === undefined || !isFinite(n)) return null;
+    return (n > 0 ? "+" : (n < 0 ? "-" : "")) + Math.abs(n).toFixed(1) + "%";
+  }
+  function bwTone(v){
+    var n = Number(v);
+    if (v === null || v === undefined || !isFinite(n) || n === 0) return "bw-flat";
+    return n > 0 ? "bw-up" : "bw-down";
+  }
+
+  function bwCell(label, value, sub, tone){
+    var cell = bwEl("div", "bw-cell");
+    cell.appendChild(bwEl("b", tone || "", value));
+    cell.appendChild(bwEl("span", "", sub ? label + " · " + sub : label));
+    return cell;
+  }
+
+  function bwTile(bot){
+    var pnl = bot.pnl === undefined ? bot.pnl_today_krw : bot.pnl;
+    var tile = bwEl("div", "bw-bot" + (bot.running ? "" : " is-off"));
+
+    var top = bwEl("div", "bw-bot-top");
+    top.appendChild(bwEl("b", "", bot.label));
+    top.appendChild(bwEl("span", "bw-mode bw-mode--" + (bot.mode === "LIVE" ? "live" : "dry"),
+      bot.mode === "LIVE" ? "실전" : "모의"));
+    tile.appendChild(top);
+
+    var st = bwEl("div", "bw-state" + (bot.running ? "" : " is-off"));
+    st.appendChild(bwEl("i", ""));
+    st.appendChild(bwEl("span", "", bot.running ? (bot.halted ? "정지 표시" : "가동 중") : "중지"));
+    tile.appendChild(st);
+
+    tile.appendChild(bwEl("div", "bw-pnl " + bwTone(pnl), bwMoney(pnl, bot.pnl_ccy || "KRW", bot.pnl_scope)));
+
+    var holdTxt = "보유 없음";
+    if (bot.positions && bot.positions.length){
+      holdTxt = bot.positions.map(function(p){
+        var r = bwPct(p.ret_pct);
+        return (p.name || p.symbol) + (r ? " " + r : "");
+      }).join(" · ");
+    }
+    tile.appendChild(bwEl("div", "bw-hold", holdTxt));
+    return tile;
+  }
+
+  function bwItem(time, kind, head, text){
+    var li = bwEl("li", "bw-item");
+    li.appendChild(bwEl("time", "", time || "--:--"));
+    if (kind) li.appendChild(bwEl("span", "bw-kind bw-kind--" + kind, BW_KIND[kind] || kind));
+    var body = bwEl("span", "bw-item-body");
+    if (head) body.appendChild(bwEl("b", "", head));
+    body.appendChild(bwEl("span", "", text || ""));
+    li.appendChild(body);
+    return li;
+  }
+
+  function bwRender(d){
+    var s = d.summary || {};
+    var k = d.kill_switch || {};
+    bwLoaded = true;
+    if (bwFailBox && bwFailBox.parentNode){ bwFailBox.parentNode.removeChild(bwFailBox); bwFailBox = null; }
+
+    var meta = (d.source || "오라클 VM") + " · " + (d.generated_label || "-") +
+      " · 봇 " + (s.total || 0) + "개";
+    var when = new Date(d.generated_at || "");
+    if (!isNaN(when.getTime())){
+      var mins = Math.max(0, Math.round((Date.now() - when.getTime()) / 60000));
+      var limit = Number(d.stale_after_min) || 30;
+      meta += " · " + (mins < 1 ? "방금" : mins + "분 전") + (mins > limit ? " (지연)" : "");
+    }
+    bwMeta.textContent = meta;
+
+    bwStrip.innerHTML = "";
+    bwStrip.appendChild(bwCell("실전 손익(오늘)", bwMoney(s.live_pnl_krw, "KRW"), "", bwTone(s.live_pnl_krw)));
+    bwStrip.appendChild(bwCell("모의 손익(오늘)", bwMoney(s.dry_pnl_krw, "KRW"), "", bwTone(s.dry_pnl_krw)));
+    bwStrip.appendChild(bwCell("가동", (s.running || 0) + " / " + (s.total || 0),
+      "실전 " + (s.live_count || 0) + " · 모의 " + (s.dry_count || 0)));
+    bwStrip.appendChild(bwCell("킬스위치", k.label || "-", "",
+      k.level === "fired" ? "bw-down" : (k.level === "observe" ? "bw-flat" : "")));
+
+    bwGrid.innerHTML = "";
+    (d.bots || []).forEach(function(b){ bwGrid.appendChild(bwTile(b)); });
+
+    bwHold.innerHTML = "";
+    var pos = d.positions || [];
+    if (!pos.length){
+      bwHold.appendChild(bwEl("li", "bw-item bw-item--empty", "지금 보유 중인 종목이 없어요 (전량 청산)"));
+    } else {
+      pos.forEach(function(p){
+        var li = bwEl("li", "bw-item bw-item--row");
+        var left = bwEl("span", "bw-item-body");
+        left.appendChild(bwEl("b", "", p.name || p.symbol));
+        left.appendChild(bwEl("span", "", p.bot + (p.mode === "DRY" ? " · 모의" : " · 실전")));
+        li.appendChild(left);
+        li.appendChild(bwEl("span", "bw-ret " + bwTone(p.ret_pct), bwPct(p.ret_pct) || "-"));
+        bwHold.appendChild(li);
+      });
+    }
+
+    bwEvents.innerHTML = "";
+    var evs = d.events || [];
+    if (!evs.length){
+      bwEvents.appendChild(bwEl("li", "bw-item bw-item--empty", "오늘 남은 체결 기록이 없어요"));
+    } else {
+      evs.forEach(function(e){ bwEvents.appendChild(bwItem(e.time, e.kind, e.bot, e.text)); });
+    }
+
+    bwNotes.innerHTML = "";
+    var notes = d.notes || [];
+    if (!notes.length){
+      bwNotes.appendChild(bwEl("li", "bw-item bw-item--empty", "오늘 남긴 매수 이유 노트가 없어요"));
+    } else {
+      notes.forEach(function(n){
+        var head = n.name ? (n.name + " · " + n.bot) : n.bot;
+        bwNotes.appendChild(bwItem(n.time, n.kind, head, n.reason));
+      });
+    }
+
+    bwFoot.textContent = (d.note || "") + " 1분마다 자동 갱신";
+  }
+
+  function bwFail(){
+    bwMeta.textContent = "관제 데이터를 불러오지 못했어요";
+    if (bwLoaded || bwFailBox) return;
+    bwFailBox = bwEl("div", "bw-fail",
+      "data/bot_status.json 을 읽지 못했어요. 잠시 뒤 새로고침하거나 피클에게 동기화를 요청해 주세요.");
+    bwGrid.parentNode.insertBefore(bwFailBox, bwGrid);
+  }
+
+  function bwLoad(){
+    if (!window.fetch){ bwFail(); return; }
+    window.fetch(BW_URL + "?v=" + Date.now(), { cache: "no-store" })
+      .then(function(res){
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function(d){ bwRender(d); })
+      .catch(function(){ bwFail(); });
+  }
+
+  function bwInit(){
+    bwSetOpen(bwWantOpen());
+    bwToggle.addEventListener("click", function(){ bwSetOpen(bwBody.hidden); });
+    var jump = $("#bwJump");
+    if (jump){
+      jump.addEventListener("click", function(){
+        bwSetOpen(true);
+        var panel = $("#botwatch");
+        if (panel){ try{ panel.scrollIntoView({ behavior: "smooth", block: "start" }); }catch(e){ panel.scrollIntoView(); } }
+      });
+    }
+    bwLoad();
+    window.setInterval(bwLoad, 60000);
+  }
+
   /* ── 시작 ────────────────────────────────────────────────── */
   function init(){
     renderDetail("hq");
     memos = loadMemos();
     renderMemos();
     ghLoad();
+    bwInit();
 
     // 주소 해시로 바로 열기 (#memo 등)
     var hash = (location.hash || "").replace("#", "");
