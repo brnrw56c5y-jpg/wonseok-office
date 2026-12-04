@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "generated_at": "2026-12-04T12:13:10+09:00",
- "generated_label": "12.04 12:13",
+ "generated_at": "2026-12-04T12:16:10+09:00",
+ "generated_label": "12.04 12:16",
  "stale_after_min": 30,
  "source": "oracle VM · 봇 상태 파일",
  "summary": {
@@ -43,7 +43,7 @@
     "11:37:59 SELL 058470 5주 체결 @56,100 손절(56,100≤56,160)",
     "11:42:26 SELL 005935 1주 체결 @166,600 손절(166,600≤166,628)"
    ],
-   "updated_at": "2026-12-04T12:12:59+09:00",
+   "updated_at": "2026-12-04T12:16:00+09:00",
    "state_ok": true
   },
   {
@@ -62,7 +62,7 @@
    "positions": [],
    "last_trade": null,
    "trades": [],
-   "updated_at": "2026-12-04T12:12:30+09:00",
+   "updated_at": "2026-12-04T12:15:31+09:00",
    "state_ok": true
   },
   {
@@ -82,7 +82,7 @@
     {
      "symbol": "006340",
      "name": "대원전선",
-     "ret_pct": -8.27
+     "ret_pct": -8.94
     }
    ],
    "last_trade": "11:39:50 [DRY_RUN] SELL 456010 5주 (시장가) 조기본절 +0.12%",
@@ -90,7 +90,7 @@
     "11:39:50 [청산요약] 456010 아이씨티케이 [Track=B] 진입 34,009 → 청산 33,990 | 보유 21분 | 사유=미상 | 순손익 -469원",
     "11:39:50 [DRY_RUN] SELL 456010 5주 (시장가) 조기본절 +0.12%"
    ],
-   "updated_at": "2026-12-04T12:13:02+09:00",
+   "updated_at": "2026-12-04T12:16:03+09:00",
    "state_ok": true
   },
   {
@@ -112,7 +112,7 @@
     "12:09:53 [손절집계] KRW-NEAR 4.97167618 체결 → 오늘 손절 3회",
     "12:09:53 [DRY_RUN] SELL KRW-NEAR 4.97167618 (손절 -1R -3.42%)"
    ],
-   "updated_at": "2026-12-04T12:12:54+09:00",
+   "updated_at": "2026-12-04T12:15:54+09:00",
    "state_ok": true
   },
   {
@@ -150,7 +150,7 @@
    "positions": [],
    "last_trade": null,
    "trades": [],
-   "updated_at": "2026-12-04T12:13:00+09:00",
+   "updated_at": "2026-12-04T12:16:00+09:00",
    "state_ok": true
   },
   {
@@ -169,7 +169,7 @@
    "positions": [],
    "last_trade": null,
    "trades": [],
-   "updated_at": "2026-12-04T12:12:52+09:00",
+   "updated_at": "2026-12-04T12:15:52+09:00",
    "state_ok": true
   },
   {
@@ -188,7 +188,7 @@
    "positions": [],
    "last_trade": null,
    "trades": [],
-   "updated_at": "2026-12-04T12:13:01+09:00",
+   "updated_at": "2026-12-04T12:16:03+09:00",
    "state_ok": true
   }
  ],
@@ -198,7 +198,7 @@
    "mode": "DRY",
    "symbol": "006340",
    "name": "대원전선",
-   "ret_pct": -8.27
+   "ret_pct": -8.94
   }
  ],
  "events": [
