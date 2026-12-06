@@ -94,6 +94,15 @@
     "tag": "부업",
     "short": "코끼리"
   },
+  "poly": {
+    "kind": "mate",
+    "left": 50.0,
+    "top": 62.0,
+    "label": "폴리",
+    "tag": "이슈·검증",
+    "ava": "🦜",
+    "short": "폴리"
+  },
   "queue": {
     "kind": "mate",
     "left": 51.0,

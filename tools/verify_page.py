@@ -7,7 +7,7 @@
  3) <script> 자바스크립트 문법(esprima)
  4) JS 가 참조하는 id/element 가 HTML 에 실제로 있는지
  원칙: 정적 3D 클레이 오피스 — 움직이는 캐릭터 SVG·애니메이션·회의실 모이기·모션 토글이 없어야 한다.
- 5) 핀 12개(자리 8 + 구역 4) ↔ PARTS 키 일치, 좌표 범위, 라벨
+ 5) 핀 13개(자리 9 + 구역 4) ↔ PARTS 키 일치, 좌표 범위, 라벨
  6) 캐릭터 SVG·키프레임·회의실·모션 장치가 남아 있지 않은지
  7) AI 비서실 팀 자리 타일 8개 ↔ 자리 핀 일치
  8) 역할 최종본(큐=서버랙·코드 검증 / 키링=자료실·문서) 반영 여부
@@ -33,7 +33,7 @@ ROOT = os.path.normpath(os.path.join(HERE, ".."))
 PATH = os.path.join(ROOT, "index.html")
 BG_REL = "assets/office_bg_engineering.png"
 
-MATE_KEYS = {"hq", "queue", "kiring", "gemini", "bui", "hark", "instinct", "throne"}
+MATE_KEYS = {"hq", "queue", "kiring", "gemini", "bui", "hark", "instinct", "throne", "poly"}
 ROOM_KEYS = {"gayang", "kmong", "trading", "lounge"}
 
 problems = []
@@ -107,14 +107,14 @@ def main():
     check(not missing, "JS 가 찾는 id 가 HTML 에 없음: %s" % missing)
     notes.append("JS 참조 id %d개 확인" % len(used))
 
-    # 5) 핀 12개 (자리 8 + 구역 4)
+    # 5) 핀 13개 (자리 9 + 구역 4)
     pins = root.xpath('//button[contains(@class,"pin")]')
     keys = [p.get("data-part") for p in pins]
-    check(len(pins) == 12, "핀 12개가 아님: %d" % len(pins))
+    check(len(pins) == 13, "핀 13개가 아님: %d" % len(pins))
     check(len(set(keys)) == len(keys), "핀 data-part 중복: %s" % keys)
     mates = [p for p in pins if "pin--mate" in (p.get("class") or "")]
     rooms = [p for p in pins if "pin--mate" not in (p.get("class") or "")]
-    check(len(mates) == 8, "자리 핀(pin--mate) 8개가 아님: %d" % len(mates))
+    check(len(mates) == 9, "자리 핀(pin--mate) 9개가 아님: %d" % len(mates))
     check(len(rooms) == 4, "구역 핀 4개가 아님: %d" % len(rooms))
     check({p.get("data-part") for p in mates} == MATE_KEYS,
           "자리 핀 키 불일치: %s" % sorted({p.get("data-part") for p in mates} ^ MATE_KEYS))
@@ -136,7 +136,7 @@ def main():
         check(bool(p.get("aria-label")), "핀 aria-label 없음(%s)" % key)
         if "pin--mate" in (p.get("class") or ""):
             check(bool(p.xpath('.//span[contains(@class,"mate-ava")]')), "자리 핀 얼굴(mate-ava) 없음(%s)" % key)
-    notes.append("핀 12개 — 자리 8(피클·큐·키링·제미나이·부이·하크·인스팅트·쓰론) + 구역 4(코끼리시트실·가양 퀵샵실·트레이딩 룸·휴게 라운지)")
+    notes.append("핀 13개 — 자리 9(피클·큐·키링·제미나이·부이·하크·인스팅트·쓰론·폴리) + 구역 4(코끼리시트실·가양 퀵샵실·트레이딩 룸·휴게 라운지)")
 
     # 6) 캐릭터·애니메이션·회의실·모션 장치 제거 확인
     check(not root.xpath('//*[contains(@class,"char")]'), "캐릭터 요소(class=char…)가 남아 있음")
@@ -150,11 +150,11 @@ def main():
 
     # 7) AI 비서실 팀 타일 ↔ 자리 핀
     tiles = root.xpath('//button[contains(@class,"team-tile")]')
-    check(len(tiles) == 8, "팀 자리 타일 8개가 아님: %d" % len(tiles))
+    check(len(tiles) == 9, "팀 자리 타일 9개가 아님: %d" % len(tiles))
     tile_keys = [t.get("data-part") for t in tiles]
     check(len(set(tile_keys)) == len(tile_keys), "팀 자리 타일 data-part 중복: %s" % tile_keys)
     check(set(tile_keys) == MATE_KEYS, "팀 타일 키 불일치: %s" % sorted(set(tile_keys) ^ MATE_KEYS))
-    notes.append("팀 자리 타일 8개 · 자리 핀 8개 일치")
+    notes.append("팀 자리 타일 9개 · 자리 핀 9개 일치")
 
     # 8) 역할 최종본 (큐 ↔ 키링 교체 반영)
     def part(block, field):
@@ -186,13 +186,13 @@ def main():
         check("자리 A" in tile_txt, "%s 팀 타일에 자리 표기 없음: %s" % (key, tile_txt[:60]))
     notes.append("역할 최종본 확인 — 큐=코드·서버·보안 검증(A2 서버랙) / 키링=스킬·문서·체크리스트(A3 자료실)")
     notes.append("신규 3명 확인 — 하크(퀀트 감사·OOS 백테스트) · 인스팅트(시스템 아키텍트) · 쓰론(투자 애널리스트)")
-    # 8명 전원 카드에 '강점' 표기
+    # 9명 전원 카드에 '강점' 표기
     for key in sorted(MATE_KEYS):
         check(bool(part(key, "power")), "%s 카드에 강점(power) 없음" % key)
     check("맥락" in part("bui", "power"), "부이 강점에 '맥락 기억' 없음: %s" % part("bui", "power"))
     check("공시" in part("throne", "power"), "쓰론 강점에 '공시·재무' 없음: %s" % part("throne", "power"))
     check("과최적화" in part("hark", "role"), "하크 역할에 '과최적화 차단' 없음: %s" % part("hark", "role"))
-    notes.append("8명 강점(power) 표기 확인 · 부이=맥락 기억 · 쓰론=공시/재무")
+    notes.append("9명 강점(power) 표기 확인 · 부이=맥락 기억 · 쓰론=공시/재무 · 폴리=이슈 요약·팩트체크")
 
     # 9) 유지해야 할 장치
     check(root.xpath('//button[@id="stageBig"]'), "무대 크게 버튼 없음")
@@ -286,13 +286,13 @@ def main():
 
     # 14-2) AI 팀원 작업 현황 (공개해도 되는 문구)
     team_lines = root.xpath('//*[contains(@class,"team-now")]')
-    check(len(team_lines) == 8, "팀 작업현황 줄(.team-now) 8개 아님: %d" % len(team_lines))
+    check(len(team_lines) == 9, "팀 작업현황 줄(.team-now) 9개 아님: %d" % len(team_lines))
     check({el.get("data-team") for el in team_lines} == MATE_KEYS,
           "팀 작업현황 data-team 불일치: %s" % sorted({el.get("data-team") for el in team_lines} ^ MATE_KEYS))
     check("renderTeam(" in js, "팀 작업현황 렌더 함수 없음")
     check("d.team" in js, "bot_status.json 의 team 을 읽지 않음")
     check(bool(root.xpath('//*[@id="teamAsOf"]')), "팀 작업현황 기준시각 자리 없음")
-    notes.append("AI 팀원 작업현황 8명 — 자리 핀·타일·상세 카드에 표시(손익·종목 0건)")
+    notes.append("AI 팀원 작업현황 9명 — 자리 핀·타일·상세 카드에 표시(손익·종목 0건)")
 
     # 15) data/bot_status.json 공개 배포 점검 (계좌·키·원금 금지)
     dpath = os.path.join(ROOT, "data", "bot_status.json")
@@ -327,7 +327,7 @@ def main():
                   "실전 표기 봇이 2종이 아님: %s" % got_modes)
             team = bd.get("team") or {}
             members = team.get("members") or []
-            check(len(members) == 8, "bot_status.json 팀 작업현황 8명 아님: %d" % len(members))
+            check(len(members) == 9, "bot_status.json 팀 작업현황 9명 아님: %d" % len(members))
             check({m.get("id") for m in members} == MATE_KEYS,
                   "팀 작업현황 id 불일치: %s" % sorted({m.get("id") for m in members} ^ MATE_KEYS))
             for m in members:
