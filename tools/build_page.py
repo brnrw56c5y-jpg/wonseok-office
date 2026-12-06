@@ -31,7 +31,7 @@ DEFAULT_DETAIL = """<div class="detail-head">
 
 def art_tag():
     return ('<img src="%s" width="%d" height="%d" '
-            'alt="AI 비서실 8명이 일하는 3D 엔지니어링 랩 오피스">' % (BG_REL, BG_W, BG_H))
+            'alt="AI 비서실 9명이 일하는 3D 엔지니어링 랩 오피스">' % (BG_REL, BG_W, BG_H))
 
 
 def build_pins(pins):
