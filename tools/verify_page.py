@@ -276,6 +276,16 @@ def main():
     check("setInterval(bwLoad" in src, "관제 자동 갱신(1분) 없음")
     notes.append("실시간 봇 관제 패널 — 8봇·보유 수익률·최근 매수/손절·이유 노트 + 1분 자동 갱신")
 
+    # 14-2) AI 팀원 작업 현황 (공개해도 되는 문구)
+    team_lines = root.xpath('//*[contains(@class,"team-now")]')
+    check(len(team_lines) == 8, "팀 작업현황 줄(.team-now) 8개 아님: %d" % len(team_lines))
+    check({el.get("data-team") for el in team_lines} == MATE_KEYS,
+          "팀 작업현황 data-team 불일치: %s" % sorted({el.get("data-team") for el in team_lines} ^ MATE_KEYS))
+    check("renderTeam(" in js, "팀 작업현황 렌더 함수 없음")
+    check("d.team" in js, "bot_status.json 의 team 을 읽지 않음")
+    check(bool(root.xpath('//*[@id="teamAsOf"]')), "팀 작업현황 기준시각 자리 없음")
+    notes.append("AI 팀원 작업현황 8명 — 자리 핀·타일·상세 카드에 표시(손익·종목 0건)")
+
     # 15) data/bot_status.json 공개 배포 점검 (계좌·키·원금 금지)
     dpath = os.path.join(ROOT, "data", "bot_status.json")
     if os.path.isfile(dpath):
@@ -295,7 +305,18 @@ def main():
                 check('"%s"' % key not in txt.lower(), "bot_status.json 금지 키: %s" % key)
             nb = len(bd.get("bots") or [])
             check(nb == 8, "bot_status.json 봇 8개 아님: %d" % nb)
-            notes.append("bot_status.json — 봇 %d개 · 민감정보 0건" % nb)
+            team = bd.get("team") or {}
+            members = team.get("members") or []
+            check(len(members) == 8, "bot_status.json 팀 작업현황 8명 아님: %d" % len(members))
+            check({m.get("id") for m in members} == MATE_KEYS,
+                  "팀 작업현황 id 불일치: %s" % sorted({m.get("id") for m in members} ^ MATE_KEYS))
+            for m in members:
+                check(bool(str(m.get("task") or "").strip()),
+                      "팀 작업현황 task 비어 있음: %s" % m.get("id"))
+                check(m.get("state") in ("working", "done", "waiting"),
+                      "팀 작업현황 state 이상(%s): %s" % (m.get("id"), m.get("state")))
+            check(bool(str(team.get("as_of") or "").strip()), "팀 작업현황 기준시각(as_of) 없음")
+            notes.append("bot_status.json — 봇 %d개 · 팀 작업현황 %d명 · 민감정보 0건" % (nb, len(members)))
     else:
         notes.append("bot_status.json 없음(동기화 전)")
 

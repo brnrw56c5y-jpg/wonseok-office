@@ -185,6 +185,15 @@
   .pin--mate.is-active .mate-ava{background:rgba(255,255,255,.2)}
   .pin--mate .sub{color:#7F8B84;font-weight:700}
   .pin--mate.is-active .sub{color:#AFD9C2}
+  /* 자리 핀 작업 상태 점 — 작업 중(초록) · 완료(파랑) · 대기(회색) */
+  .pin--mate .mate-ava{position:relative}
+  .pin--mate .mate-ava::after{
+    content:"";position:absolute;top:-1px;right:-1px;width:6px;height:6px;border-radius:50%;
+    background:#C9D3CE;border:1.5px solid #fff;
+  }
+  .pin--mate[data-tstate="working"] .mate-ava::after{background:#22C55E}
+  .pin--mate[data-tstate="done"] .mate-ava::after{background:#3B82F6}
+  .pin--mate[data-tstate="waiting"] .mate-ava::after{background:#C9D3CE}
   @media (max-width:480px){
     .pin--mate{padding:3px 7px 3px 3px;min-height:22px;gap:4px}
     .pin--mate .mate-ava{width:15px;height:15px;font-size:9px}
@@ -253,6 +262,14 @@
   }
   .team-body > span{display:block;font-size:11.8px;color:#5C6876;margin-top:2px;line-height:1.35}
   .team-body em{display:block;font-style:normal;font-size:10.8px;color:var(--muted-2);margin-top:3px}
+  .team-body > span.team-now{
+    display:flex;align-items:center;gap:5px;margin-top:5px;
+    font-size:11.4px;font-weight:700;color:#2C5A44;line-height:1.35;
+  }
+  .team-now::before{content:"";width:6px;height:6px;border-radius:50%;background:#C9D3CE;flex:0 0 auto}
+  .team-now.is-working::before{background:#22C55E}
+  .team-now.is-done::before{background:#3B82F6}
+  .team-now.is-waiting{color:#7A857F;font-weight:600}
   .team-tile .badge{flex:0 0 auto}
   .team-note{font-size:11.5px;color:var(--muted-2);margin:12px 2px 0;line-height:1.55}
 
@@ -267,6 +284,16 @@
   .detail-head > div:not(.detail-ico){min-width:0}
   .detail-head h3{margin:0;font-size:17px;letter-spacing:-.02em;word-break:keep-all}
   .detail-head p{margin:2px 0 0;font-size:12.5px;color:var(--muted);word-break:keep-all;line-height:1.45}
+  .detail-now{
+    display:flex;align-items:center;gap:7px;margin:0 0 13px;padding:9px 11px;border-radius:11px;
+    background:var(--green-soft);border:1px solid #C6EBD7;
+    font-size:12.3px;font-weight:700;color:#1E5B3C;line-height:1.4;word-break:keep-all;
+  }
+  .detail-now i{width:7px;height:7px;border-radius:50%;background:#22C55E;flex:0 0 auto}
+  .detail-now.is-waiting{background:#F3F6F4;border-color:#E2E8E4;color:#5C6876}
+  .detail-now.is-waiting i{background:#B9C4BE}
+  .detail-now.is-done{background:#EDF3FF;border-color:#CFDDFB;color:#1E468C}
+  .detail-now.is-done i{background:#3B82F6}
   .badge{
     display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:750;
     padding:5px 10px;border-radius:999px;letter-spacing:.01em;
@@ -631,7 +658,7 @@
         <div class="team-head">
           <div>
             <h2>AI 비서실 · 자리</h2>
-            <p>팀장 피클 + 팀원 7명 · 자리를 누르면 담당 역할과 상태가 열려요</p>
+            <p>팀장 피클 + 팀원 7명 · <span id="teamAsOf">작업 문구 확인 중</span></p>
           </div>
           <span class="badge badge--green">8명</span>
         </div>
@@ -639,56 +666,56 @@
           <li>
             <button class="team-tile is-lead" type="button" data-part="hq">
               <span class="team-ava" aria-hidden="true">🥒</span>
-              <span class="team-body"><b>피클 <i>팀장</i></b><span>총괄·실전 배포·본업/부업/생활 실행</span><em>자리 A1 · 지휘실</em></span>
+              <span class="team-body"><b>피클 <i>팀장</i></b><span>총괄·실전 배포·본업/부업/생활 실행</span><em>자리 A1 · 지휘실</em><span class="team-now is-working" data-team="hq">VM 8종 오류 감시 · DART 필터·자금 분리 배포</span></span>
               <span class="badge badge--green">가동 중</span>
             </button>
           </li>
           <li>
             <button class="team-tile" type="button" data-part="queue">
               <span class="team-ava" aria-hidden="true">🧩</span>
-              <span class="team-body"><b>큐</b><span>코드·서버·안전장치 검증 QA</span><em>자리 A2 · 서버랙</em></span>
+              <span class="team-body"><b>큐</b><span>코드·서버·안전장치 검증 QA</span><em>자리 A2 · 서버랙</em><span class="team-now is-waiting" data-team="queue">안전모듈·DART 필터 교차검증</span></span>
               <span class="badge badge--amber">대기</span>
             </button>
           </li>
           <li>
             <button class="team-tile" type="button" data-part="kiring">
               <span class="team-ava" aria-hidden="true">🔑</span>
-              <span class="team-body"><b>키링</b><span>문서·스킬·체크리스트·생활 예약 보조</span><em>자리 A3 · 자료실</em></span>
+              <span class="team-body"><b>키링</b><span>문서·스킬·체크리스트·생활 예약 보조</span><em>자리 A3 · 자료실</em><span class="team-now is-waiting" data-team="kiring">문서·체크리스트·해시 대조</span></span>
               <span class="badge badge--amber">대기</span>
             </button>
           </li>
           <li>
             <button class="team-tile" type="button" data-part="gemini">
               <span class="team-ava" aria-hidden="true">✨</span>
-              <span class="team-body"><b>제미나이</b><span>전략 기획·대용량 분석·레퍼런스 리서치</span><em>자리 A4 · 리뷰 테이블</em></span>
+              <span class="team-body"><b>제미나이</b><span>전략 기획·대용량 분석·레퍼런스 리서치</span><em>자리 A4 · 리뷰 테이블</em><span class="team-now is-done" data-team="gemini">안전모듈 이식 · 리드래그 감사 완료</span></span>
               <span class="badge badge--blue">검토 중</span>
             </button>
           </li>
           <li>
             <button class="team-tile" type="button" data-part="bui">
               <span class="team-ava" aria-hidden="true">🎈</span>
-              <span class="team-body"><b>부이</b><span>자료 조사·맥락 기억·일정/모임 조율</span><em>자리 A5 · 리서치 코너</em></span>
+              <span class="team-body"><b>부이</b><span>자료 조사·맥락 기억·일정/모임 조율</span><em>자리 A5 · 리서치 코너</em><span class="team-now is-waiting" data-team="bui">07:30 시황 브리핑 · 교차검증 대기</span></span>
               <span class="badge badge--amber">대기</span>
             </button>
           </li>
           <li>
             <button class="team-tile" type="button" data-part="hark">
               <span class="team-ava" aria-hidden="true">🦉</span>
-              <span class="team-body"><b>하크</b><span>퀀트 감사·OOS 백테스트·과최적화 차단</span><em>자리 A6 · 감사 데스크</em></span>
+              <span class="team-body"><b>하크</b><span>퀀트 감사·OOS 백테스트·과최적화 차단</span><em>자리 A6 · 감사 데스크</em><span class="team-now is-waiting" data-team="hark">OOS 백테스트 감사 대기</span></span>
               <span class="badge badge--tech">감사 중</span>
             </button>
           </li>
           <li>
             <button class="team-tile" type="button" data-part="instinct">
               <span class="team-ava" aria-hidden="true">🧠</span>
-              <span class="team-body"><b>인스팅트</b><span>시스템 아키텍트·공통 모듈·협업 조율</span><em>자리 A7 · 아키텍처 랩</em></span>
+              <span class="team-body"><b>인스팅트</b><span>시스템 아키텍트·공통 모듈·협업 조율</span><em>자리 A7 · 아키텍처 랩</em><span class="team-now is-working" data-team="instinct">ETF 풀확장·차등배팅 백테스트</span></span>
               <span class="badge badge--tech">설계 중</span>
             </button>
           </li>
           <li>
             <button class="team-tile" type="button" data-part="throne">
               <span class="team-ava" aria-hidden="true">👑</span>
-              <span class="team-body"><b>쓰론</b><span>투자 애널리스트·공시·재무·보유종목 감시</span><em>자리 A8 · 애널리스트 데스크</em></span>
+              <span class="team-body"><b>쓰론</b><span>투자 애널리스트·공시·재무·보유종목 감시</span><em>자리 A8 · 애널리스트 데스크</em><span class="team-now is-waiting" data-team="throne">공시·재무 감시</span></span>
               <span class="badge badge--tech">분석 중</span>
             </button>
           </li>
@@ -1303,6 +1330,11 @@
     html += '<span class="badge badge--' + p.badge[1] + '">' + esc(p.badge[0]) + '</span>';
     html += '</div>';
 
+    var tm = teamById[key];
+    if (tm){
+      html += '<p class="detail-now is-' + esc(tm.state || "waiting") + '"><i></i>' + esc(tm.task) + '</p>';
+    }
+
     html += '<div class="stats">';
     p.stats.forEach(function(s){
       html += '<div class="stat"><b>' + esc(s[0]) + '</b><span>' + esc(s[1]) + '</span></div>';
@@ -1641,6 +1673,7 @@
   var bwFoot = $("#bwFoot");
   var bwLoaded = false;
   var bwFailBox = null;
+  var teamById = {};
 
   var BW_KIND = { buy: "매수", stop: "손절", take: "익절", sell: "매도", log: "기록" };
 
@@ -1730,8 +1763,41 @@
     return li;
   }
 
+  /* ── AI 팀원 작업 현황 (bot_status.json team — 공개해도 되는 문구만) ── */
+  function renderTeam(team){
+    if (!team || !team.members || !team.members.length) return;
+    var changed = false;
+    team.members.forEach(function(m){
+      var prev = teamById[m.id];
+      if (!prev || prev.task !== m.task || prev.state !== m.state || prev.status !== m.status) changed = true;
+      teamById[m.id] = m;
+      var line = document.querySelector('.team-now[data-team="' + m.id + '"]');
+      if (line){
+        line.textContent = m.task;
+        line.className = "team-now is-" + (m.state || "waiting");
+      }
+      var pin = document.querySelector('.pin--mate[data-part="' + m.id + '"]');
+      if (pin) pin.setAttribute("data-tstate", m.state || "waiting");
+      var tile = document.querySelector('.team-tile[data-part="' + m.id + '"]');
+      if (tile){
+        var badge = tile.querySelector('.badge');
+        if (badge){
+          var tone = m.state === "working" ? "green" : (m.state === "done" ? "blue" : "amber");
+          badge.textContent = m.status || "";
+          badge.className = "badge badge--" + tone;
+        }
+      }
+    });
+    var asOf = $("#teamAsOf");
+    if (asOf && team.as_of) asOf.textContent = team.as_of + " 기준";
+    // 상세 카드가 이미 열려 있고 문구가 바뀌었으면 바로 다시 그린다.
+    var open = $(".pin.is-active");
+    if (changed && open) renderDetail(open.getAttribute("data-part"));
+  }
+
   function bwRender(d){
     var s = d.summary || {};
+    renderTeam(d.team);
     var k = d.kill_switch || {};
     bwLoaded = true;
     if (bwFailBox && bwFailBox.parentNode){ bwFailBox.parentNode.removeChild(bwFailBox); bwFailBox = null; }

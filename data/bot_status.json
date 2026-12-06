@@ -1,12 +1,12 @@
 {
  "schema": 1,
- "generated_at": "2026-12-04T15:51:52+09:00",
- "generated_label": "12.04 15:51",
+ "generated_at": "2026-12-06T14:41:42+09:00",
+ "generated_label": "12.06 14:41",
  "stale_after_min": 30,
  "source": "oracle VM · 봇 상태 파일",
  "summary": {
   "total": 8,
-  "running": 8,
+  "running": 4,
   "live_count": 2,
   "dry_count": 6,
   "live_pnl_krw": 0,
@@ -15,13 +15,17 @@
   "positions": 0
  },
  "kill_switch": {
-  "level": "observe",
-  "label": "관찰 모드",
-  "detail": "워치독 관찰 중(자동 정지 없음) · 섀도 원장 정상",
+  "level": "fired",
+  "label": "킬스위치 발동",
+  "detail": "워치독 관찰 중(자동 정지 없음) · 섀도 원장 정상 · 플래그 1개: KILL_FUND.observe.upbit_swing4h.json · 정지 표시: NXT 시간외",
   "watchdog": true,
   "shadow": true,
-  "flags": [],
-  "halted": []
+  "flags": [
+   "KILL_FUND.observe.upbit_swing4h.json"
+  ],
+  "halted": [
+   "NXT 시간외"
+  ]
  },
  "bots": [
   {
@@ -67,8 +71,8 @@
    "label": "NH 단타",
    "mode": "DRY",
    "desc": "단타 신호·체결 모의 수집",
-   "running": true,
-   "service": "running",
+   "running": false,
+   "service": "dead",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -86,8 +90,8 @@
    "label": "업비트 15분",
    "mode": "DRY",
    "desc": "15분봉 주도눌림 · DRY",
-   "running": true,
-   "service": "running",
+   "running": false,
+   "service": "dead",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -97,7 +101,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-04T15:51:26+09:00",
+   "updated_at": "2026-12-04T17:53:28+09:00",
    "state_ok": true
   },
   {
@@ -124,8 +128,8 @@
    "label": "미장 모의",
    "mode": "DRY",
    "desc": "미장 로테이션 · 합성 시세",
-   "running": true,
-   "service": "running",
+   "running": false,
+   "service": "dead",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -135,7 +139,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-04T15:51:34+09:00",
+   "updated_at": "2026-12-04T17:53:39+09:00",
    "state_ok": true
   },
   {
@@ -143,18 +147,18 @@
    "label": "NXT 시간외",
    "mode": "DRY",
    "desc": "NXT 시간외 · 합성 시세",
-   "running": true,
-   "service": "running",
+   "running": false,
+   "service": "dead",
    "restarts": "0",
-   "halted": false,
-   "halt_reason": "",
+   "halted": true,
+   "halt_reason": "당일 손절 1회 — 장외 매매 중단",
    "pnl": 0,
    "pnl_ccy": "KRW",
    "pnl_scope": "today",
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-04T15:51:26+09:00",
+   "updated_at": "2026-12-04T17:53:39+09:00",
    "state_ok": true
   },
   {
@@ -177,6 +181,75 @@
    "state_ok": true
   }
  ],
+ "team": {
+  "as_of": "2026-12-06 15:00",
+  "members": [
+   {
+    "id": "hq",
+    "name": "피클",
+    "role": "팀장 · 배포·감시",
+    "state": "working",
+    "status": "작업 중",
+    "task": "VM 8종 오류 감시 · DART 필터·자금 분리 배포"
+   },
+   {
+    "id": "instinct",
+    "name": "인스팅트",
+    "role": "백테스트 전담",
+    "state": "working",
+    "status": "검증 중",
+    "task": "ETF 풀확장·차등배팅 백테스트"
+   },
+   {
+    "id": "bui",
+    "name": "부이",
+    "role": "시황·자료 조사",
+    "state": "waiting",
+    "status": "대기",
+    "task": "07:30 시황 브리핑 · 교차검증 대기"
+   },
+   {
+    "id": "queue",
+    "name": "큐",
+    "role": "코드·서버 검증",
+    "state": "waiting",
+    "status": "대기",
+    "task": "안전모듈·DART 필터 교차검증"
+   },
+   {
+    "id": "kiring",
+    "name": "키링",
+    "role": "문서·원자료 대조",
+    "state": "waiting",
+    "status": "대기",
+    "task": "문서·체크리스트·해시 대조"
+   },
+   {
+    "id": "gemini",
+    "name": "제미나이",
+    "role": "안전·감사",
+    "state": "done",
+    "status": "완료",
+    "task": "안전모듈 이식 · 리드래그 감사 완료"
+   },
+   {
+    "id": "hark",
+    "name": "하크",
+    "role": "퀀트 감사",
+    "state": "waiting",
+    "status": "대기",
+    "task": "OOS 백테스트 감사 대기"
+   },
+   {
+    "id": "throne",
+    "name": "쓰론",
+    "role": "투자 분석",
+    "state": "waiting",
+    "status": "대기",
+    "task": "공시·재무 감시"
+   }
+  ]
+ },
  "positions": [],
  "events": [],
  "notes": [],
