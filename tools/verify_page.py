@@ -216,9 +216,17 @@ def main():
     ]
     for name, needle in must:
         check(needle in src, "현황 숫자 누락/불일치: %s → '%s'" % (name, needle))
+    # 실전/모의 봇 이름도 VM 기준(실전=NH 아침픽·업비트 4시간 스윙)
+    check("<b>NH 아침픽·업비트 4시간 스윙은 실전</b>" in src,
+          "실전 봇 표기가 VM 기준(NH 아침픽·업비트 4시간 스윙)이 아님")
+    check("<b>NH 스윙·아침픽 모의·ETF 단타·리드-래그 스캘퍼·미장 RSI2·안전자산 로테이션 6종은 모의</b>" in src,
+          "모의 6종 표기가 VM 기준이 아님")
+    check("NH 스윙은 실전" not in src and "4시간봉은 모의" not in src,
+          "옛 표기(NH 스윙=실전 / 업비트 4시간=모의)가 남아 있음")
     for old in ("Live 4", "승인 대기 17", "판매중 6 · ", "판매중 11 · 승인 전 9", "권 · 승인·판매개시 2", "3전 3승", "파마리서치 1주"):
         check(old not in src, "옛 표기(%s)가 남아 있음" % old)
     notes.append("현황 숫자 최신 기준 반영 — KDP 8(7/1) · 유페이퍼 4(3/1) · 크몽 24(12/12) · 스톡 15×2 · 봇 8(실전 2/모의 6)")
+    notes.append("봇 실전/모의 표기 VM 기준 — 실전: NH 아침픽·업비트 4시간 스윙 / 모의: NH 스윙·아침픽 모의·ETF 단타·리드-래그·미장 RSI2·안전자산")
 
     # 11) 민감정보 패턴
     patterns = {
@@ -305,6 +313,18 @@ def main():
                 check('"%s"' % key not in txt.lower(), "bot_status.json 금지 키: %s" % key)
             nb = len(bd.get("bots") or [])
             check(nb == 8, "bot_status.json 봇 8개 아님: %d" % nb)
+            # 실전/모의 표기는 오라클 VM systemd 유닛의 DRY_RUN 환경값 기준(2026-12-06)과
+            # 똑같아야 한다 — 예전에 스윙/4시간 표기가 뒤바뀌어 있던 것을 되돌리지 않게 고정.
+            expect_modes = {
+                "NH 아침픽": "LIVE", "업비트 4시간 스윙": "LIVE",
+                "NH 스윙": "DRY", "아침픽 모의": "DRY", "ETF 단타": "DRY",
+                "리드-래그 스캘퍼": "DRY", "미장 RSI2": "DRY", "안전자산 로테이션": "DRY",
+            }
+            got_modes = {b.get("label"): b.get("mode") for b in bd.get("bots") or []}
+            diff = sorted(set(got_modes.items()) ^ set(expect_modes.items()))
+            check(not diff, "봇 실전/모의 표기가 VM 기준과 다름: %s" % diff)
+            check(sum(1 for v in got_modes.values() if v == "LIVE") == 2,
+                  "실전 표기 봇이 2종이 아님: %s" % got_modes)
             team = bd.get("team") or {}
             members = team.get("members") or []
             check(len(members) == 8, "bot_status.json 팀 작업현황 8명 아님: %d" % len(members))
