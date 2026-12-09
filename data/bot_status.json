@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "generated_at": "2026-12-07T15:38:03+09:00",
- "generated_label": "12.07 15:38",
+ "generated_at": "2026-12-09T15:47:15+09:00",
+ "generated_label": "12.09 15:47",
  "stale_after_min": 30,
  "source": "oracle VM · 봇 상태 파일",
  "summary": {
@@ -40,7 +40,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-07T15:35:54+09:00",
+   "updated_at": "2026-12-09T15:35:40+09:00",
    "state_ok": true
   },
   {
@@ -59,7 +59,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-07T15:16:09+09:00",
+   "updated_at": "2026-12-09T15:45:03+09:00",
    "state_ok": true
   },
   {
@@ -78,7 +78,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-07T15:30:19+09:00",
+   "updated_at": "2026-12-09T15:30:19+09:00",
    "state_ok": true
   },
   {
@@ -97,7 +97,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-07T15:35:40+09:00",
+   "updated_at": "2026-12-09T15:35:33+09:00",
    "state_ok": true
   },
   {
@@ -116,7 +116,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-07T15:37:40+09:00",
+   "updated_at": "2026-12-09T15:47:15+09:00",
    "state_ok": true
   },
   {
@@ -135,7 +135,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-06T14:51:31+09:00",
+   "updated_at": "2026-12-09T06:15:00+09:00",
    "state_ok": true
   },
   {
@@ -154,7 +154,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-06T14:59:14+09:00",
+   "updated_at": "2026-12-09T06:15:05+09:00",
    "state_ok": true
   },
   {
@@ -173,7 +173,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-07T09:05:10+09:00",
+   "updated_at": "2026-12-09T09:05:07+09:00",
    "state_ok": true
   }
  ],
