@@ -234,6 +234,140 @@
   /* .view 의 fade 애니메이션이 fixed 자식의 기준을 바꾸기 때문에 클 때는 꺼 둡니다 */
   body.is-stagebig .view{animation:none;transform:none}
 
+  /* ── 3D 자율 오피스 ──────────────────── */
+  .office-hero{display:flex;gap:18px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+  .oh-copy{min-width:0;flex:1 1 320px}
+  .oh-stats{display:flex;gap:8px;flex:0 0 auto}
+  .oh-stats > div{background:#F8FAF9;border:1px solid var(--line);border-radius:14px;padding:9px 14px;text-align:center;min-width:70px}
+  .oh-stats b{display:block;font-size:19px;letter-spacing:-.02em;line-height:1.1}
+  .oh-stats span{font-size:10.5px;color:var(--muted);font-weight:700}
+  @media (max-width:620px){ .oh-stats{display:none} }
+
+  .map--3d{aspect-ratio:16 / 10.6;background:
+    radial-gradient(900px 520px at 72% 4%, #FDF4E8 0%, rgba(253,244,232,0) 62%),
+    radial-gradient(760px 460px at 12% 96%, #EDF6F0 0%, rgba(237,246,240,0) 64%),
+    linear-gradient(165deg,#FCFAF6 0%,#F4F1EC 100%)}
+  .map--3d::after{display:none}
+  @media (max-width:680px){ .map--3d{aspect-ratio:4 / 3.15} }
+  .stage-title,.stage-legend,.rotate-hint{display:none}
+  .map-card.is-big .stage-title{
+    display:block;position:absolute;left:clamp(16px,3vw,40px);top:clamp(14px,3vh,34px);z-index:6;pointer-events:none;
+  }
+  .map-card.is-big .stage-title b{display:block;font-size:clamp(15px,2.4vw,24px);letter-spacing:.02em;color:var(--ink)}
+  .map-card.is-big .stage-title span{display:block;margin-top:3px;font-size:clamp(10px,1.3vw,12.5px);color:var(--muted);font-weight:650;letter-spacing:.02em}
+  .map-card.is-big .stage-legend{
+    display:flex;position:absolute;left:0;right:0;bottom:clamp(12px,2.4vh,26px);z-index:6;
+    justify-content:center;gap:7px;flex-wrap:wrap;padding:0 54px;pointer-events:none;
+  }
+  .map-card.is-big .stage-legend span{
+    background:rgba(255,255,255,.86);border:1px solid rgba(15,29,46,.07);border-radius:999px;
+    padding:6px 12px;font-size:clamp(9.5px,1.15vw,11.5px);font-weight:750;color:var(--ink-2);
+    box-shadow:0 3px 12px rgba(16,24,40,.06);backdrop-filter:blur(6px);
+  }
+  @media (max-width:820px) and (orientation:portrait){
+    .map-card.is-big .rotate-hint{
+      display:inline-flex;position:absolute;left:50%;transform:translateX(-50%);top:clamp(58px,11vh,120px);z-index:6;
+      background:rgba(255,255,255,.86);border:1px solid rgba(15,29,46,.06);border-radius:999px;
+      padding:7px 13px;font-size:10.5px;font-weight:700;color:var(--muted);white-space:nowrap;
+      box-shadow:0 3px 12px rgba(16,24,40,.06);
+    }
+    .map-card.is-big .stage-legend{display:none}
+  }
+  .office3d,.office-canvas-wrap{position:absolute;inset:0;width:100%;height:100%}
+  .office-canvas-wrap{overflow:hidden;border-radius:inherit}
+  #officeCanvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab;outline:none}
+  #officeCanvas:active{cursor:grabbing}
+  .office3d.is-fallback #officeCanvas{display:none}
+  .office-fallback{display:none}
+  .office3d.is-fallback .office-fallback{
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;
+    position:absolute;inset:0;color:var(--muted);font-size:12.5px;text-align:center;padding:24px;
+    background:linear-gradient(160deg,#FCFAF6,#F1EEE8);
+  }
+  .office-fallback b{color:var(--ink-2);font-size:14px}
+
+  .o-corner{position:absolute;z-index:3;display:inline-flex;align-items:center;gap:6px;
+    background:rgba(255,255,255,.82);border:1px solid rgba(15,29,46,.07);backdrop-filter:blur(6px);
+    color:var(--ink-2);font-size:10.5px;font-weight:800;letter-spacing:.04em;padding:6px 10px;border-radius:999px;
+    box-shadow:0 4px 14px rgba(16,24,40,.08);pointer-events:none}
+  .o-corner--tl{left:12px;top:12px}
+  .o-corner--br{right:12px;bottom:12px;font-weight:650;letter-spacing:-.01em;color:var(--muted);font-size:10px}
+  .o-live{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px rgba(34,197,94,.16)}
+  @media (max-width:560px){ .o-corner--br{display:none} .o-corner--tl{left:8px;top:8px;font-size:9.5px} }
+
+  .obubbles{position:absolute;inset:0;pointer-events:none;z-index:4;overflow:hidden}
+  .obub{
+    position:absolute;left:0;top:0;transform-origin:50% 100%;
+    will-change:transform;display:none;
+    background:rgba(255,255,255,.95);border:1px solid rgba(15,29,46,.07);
+    border-radius:9px;padding:2px 6px 3px;line-height:1.12;white-space:nowrap;
+    box-shadow:0 5px 14px rgba(16,24,40,.13);text-align:center;
+    transition:opacity .25s ease;backdrop-filter:blur(2px);
+  }
+  .obub::after{content:"";position:absolute;left:50%;bottom:-5px;width:8px;height:8px;
+    background:inherit;border-right:1px solid rgba(15,29,46,.07);border-bottom:1px solid rgba(15,29,46,.07);
+    transform:translateX(-50%) rotate(45deg)}
+  .obub .obub-name{display:none;font-style:normal;font-size:7.4px;font-weight:800;color:var(--muted-2);letter-spacing:.04em}
+  .obub .obub-state{display:block;font-size:9.6px;font-weight:800;color:var(--ink-2);letter-spacing:-.02em}
+  .obub--rest{background:rgba(255,248,230,.97);border-color:rgba(245,158,11,.22)}
+  .obub--rest .obub-state{color:#A16207}
+  .obub--move{background:rgba(240,246,255,.97);border-color:rgba(59,130,246,.2)}
+  .obub--move .obub-state{color:#2F5FA8}
+  .obub.is-pop{animation:obpop .32s ease}
+  @keyframes obpop{0%{opacity:.35;margin-top:4px}100%{opacity:1;margin-top:0}}
+  @media (max-width:620px){
+    .obub{padding:2px 5px 3px;border-radius:8px}
+    .obub .obub-name{display:none}
+    .obub .obub-state{font-size:8.6px}
+  }
+
+  .office-tip{
+    position:absolute;z-index:7;left:0;top:0;transform:translate(-50%,-100%);
+    background:rgba(24,32,42,.92);color:#fff;border-radius:9px;padding:4px 9px;pointer-events:none;
+    font-size:10.5px;font-weight:750;white-space:nowrap;opacity:0;transition:opacity .12s ease;
+    box-shadow:0 5px 16px rgba(16,24,40,.25);
+  }
+  .office-tip.is-on{opacity:1}
+  .office-tip b{font-size:11px;font-weight:800}
+  .office-tip span{margin-left:6px;color:#B9C6C0;font-weight:650;font-size:10px}
+  .office-live .team-asof{font-size:10px;color:var(--muted-2);font-weight:650;letter-spacing:-.01em}
+  .office-live{display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:center;
+    margin:10px 4px 2px;font-size:11.5px;color:var(--muted);font-weight:600;min-height:17px}
+  .office-live b{color:var(--ink-2);font-weight:800}
+  .office-live .ol-dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px rgba(34,197,94,.15);flex:0 0 auto}
+  .office-live .ol-sep{width:1px;height:11px;background:var(--line);margin:0 2px}
+  @media (max-width:560px){ .office-live{font-size:10.5px;gap:5px} }
+
+  .zone-bar{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin:11px 2px 0}
+  @media (max-width:760px){ .zone-bar{grid-template-columns:repeat(2,minmax(0,1fr))} }
+  .zone-btn{
+    display:flex;align-items:center;gap:6px;flex-wrap:wrap;text-align:left;cursor:pointer;
+    background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px 10px;
+    font:inherit;color:inherit;transition:border-color .15s ease, background .15s ease, transform .15s ease;
+  }
+  .zone-btn:hover{border-color:#D6E8DD;background:#FAFCFB;transform:translateY(-1px)}
+  .zone-btn b{font-size:11.5px;letter-spacing:-.02em;font-weight:800}
+  .zone-btn i{font-style:normal;font-size:9.5px;color:var(--muted-2);font-weight:600;
+    flex-basis:100%;margin-left:12px;margin-top:-1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .zb-dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto}
+  .zone-btn--dev .zb-dot{background:#6BBE93}
+  .zone-btn--sec .zb-dot{background:#9B84D6}
+  .zone-btn--res .zb-dot{background:#E39A6E}
+  .zone-btn--trade .zb-dot{background:#6B9FD0}
+  .zone-btn--con .zb-dot{background:#DB88AC}
+  .zone-btn--lounge .zb-dot{background:#D9A94B}
+  .zone-btn--etc .zb-dot{background:#8FA0B2}
+  .zone-btn.is-now{border-color:#BFE3CD;background:#F5FBF7}
+
+  .stage-btn--ghost{font-weight:700;color:var(--muted);border-color:#EEF0F3}
+  .stage-btn--ghost.is-on{background:#FFF8E8;border-color:#F2DDAF;color:#9A6B10}
+
+  .map-card.is-big .o-corner{display:none}
+  .map-card.is-big .map{width:96vw;height:92vh;max-width:1680px;aspect-ratio:auto;border-radius:0;background:#F8F5F0}
+  @media (max-width:520px){
+    .map-card.is-big .map{width:100vw;height:100vh}
+  }
+
   /* ── AI 비서실 팀 자리 ────────────────── */
   .team{margin-top:15px;padding:17px}
   .team-head{display:flex;align-items:flex-start;justify-content:space-between;gap:11px;margin-bottom:12px}
@@ -555,7 +689,7 @@
       <div class="logo" aria-hidden="true">W</div>
       <div>
         <h1>Wonseok Office</h1>
-        <p>피클 &amp; AI 비서실 · 팀원 9명 · 구역 4곳 · 24h 관제</p>
+        <p>피클 &amp; AI 비서실 · 팀 5 + 휴게실 · 자율 캐릭터 12명 · 24h 관제</p>
       </div>
     </div>
     <div class="live"><i aria-hidden="true"></i>LIVE</div>
@@ -572,16 +706,23 @@
   <main>
     <!-- ══ 오피스 ══════════════════════════ -->
     <section class="view is-active" id="view-office" role="tabpanel" aria-labelledby="tab-office" tabindex="0">
-      <div class="card status">
-        <span class="eyebrow">Engineering Lab</span>
-        <h2>대표님, 넓어진 3D 엔지니어링 오피스에 AI 9명이 모였어요</h2>
-        <p>관제 월·유리 데이터 랩·공학 작업대·홀로그램 설계 테이블을 갖춘 랩 오피스예요. 자리 핀 9개와 구역 핀 4개를 누르면 담당 역할과 현황이 오른쪽(모바일은 아래) 카드에 열려요.</p>
+      <div class="card status office-hero">
+        <div class="oh-copy">
+          <span class="eyebrow">Live 3D Office · Autonomous</span>
+          <h2>AI 9명 + 관제 로봇 3기가 스스로 일하고, 쉬고, 회의하는 3D 오피스</h2>
+          <p>개발 · 보안검증 · 리서치 · 매매관제 · 부업콘텐츠 5개 팀과 휴게실이 있는 아이소메트릭 오피스예요. 캐릭터는 책상에서 일하다가 커피를 타러 가고, 소파에 앉아 쉬고, 회의 테이블에 모입니다. 캐릭터나 구역을 누르면 담당 역할과 현황이 열려요.</p>
+        </div>
+        <div class="oh-stats" aria-hidden="true">
+          <div><b>12</b><span>캐릭터</span></div>
+          <div><b>5+1</b><span>팀·휴게실</span></div>
+          <div><b>24h</b><span>자율 행동</span></div>
+        </div>
       </div>
 
       <div class="chips">
-        <span class="chip chip--on">3D ENG LAB</span>
-        <span class="chip chip--mono">AI 9</span>
-        <span class="chip">구역 4곳</span>
+        <span class="chip chip--on">3D LIVE</span>
+        <span class="chip chip--mono">AI 12</span>
+        <span class="chip">팀 5 · 휴게실</span>
         <span class="chip chip--mono">24h</span>
         <button class="chip chip--bot" id="bwJump" type="button">📡 봇 관제</button>
       </div>
@@ -590,30 +731,42 @@
         <div>
           <div class="stage-bar">
             <button class="stage-btn" id="stageBig" type="button" aria-pressed="false">무대 크게</button>
-            <span class="stage-hint">핀 13개 · 자리 9 + 구역 4</span>
+            <button class="stage-btn stage-btn--ghost" id="camReset" type="button">시점 초기화</button>
+            <button class="stage-btn stage-btn--ghost" id="actPause" type="button" aria-pressed="false">⏸ 자동 행동</button>
+            <span class="stage-hint">드래그 회전 · 휠/핀치 확대 · 캐릭터 클릭</span>
           </div>
-          <div class="card map-card">
+          <div class="card map-card" id="officeMapCard">
             <button class="stage-close" id="stageClose" type="button" aria-label="무대 크게 보기 닫기">✕</button>
-            <div class="map" id="officeMap">
-              <div class="map-inner" id="officeArt">
-                <img src="assets/office_bg_engineering.png" width="1402" height="1122" alt="AI 비서실 9명이 일하는 3D 엔지니어링 랩 오피스">
+            <div class="stage-title"><b>WONSEOK OFFICE</b><span>AI 12명 · 팀 5 + 휴게실 · 자율 행동</span></div>
+            <div class="stage-legend"><span>🛠 개발</span><span>🛡️ 보안·검증</span><span>📊 리서치</span><span>📈 매매·관제</span><span>🎨 부업·콘텐츠</span><span>☕ 휴게실</span></div>
+            <div class="rotate-hint">↻ 폰을 가로로 돌리면 오피스가 더 넓게 보여요</div>
+            <div class="map map--3d" id="officeMap">
+              <div class="office3d" id="office3d">
+                <div class="office-canvas-wrap">
+                  <canvas id="officeCanvas" aria-label="자율 행동하는 AI 캐릭터들이 있는 3D 오피스"></canvas>
+                  <div class="office-fallback" role="img" aria-label="3D 오피스 미리보기">
+                    <b>3D 오피스를 표시할 수 없어요</b>
+                    <span>브라우저의 WebGL을 켜면 캐릭터들이 움직여요.</span>
+                  </div>
+                  <div class="obubbles" id="officeBubbles" aria-hidden="true"></div>
+                  <div class="office-tip" id="officeTip" aria-hidden="true"></div>
+                  <div class="o-corner o-corner--tl"><span class="o-live"></span>LIVE 3D</div>
+                  <div class="o-corner o-corner--br">개발팀 · 보안검증 · 리서치 · 매매관제 · 콘텐츠 · 휴게실</div>
+                </div>
               </div>
-              <button class="pin" type="button" data-part="trading" aria-pressed="false" style="left:14.0%;top:15.5%" aria-label="트레이딩 룸 현황 보기"><span class="dot" aria-hidden="true"></span><span class="pin-name">트레이딩 룸</span><span class="pin-name-short">트레이딩</span><span class="sub">관제</span></button>
-              <button class="pin pin--mate" type="button" data-part="instinct" aria-pressed="false" style="left:62.3%;top:25.0%" aria-label="인스팅트 현황 보기"><span class="mate-ava" aria-hidden="true">🧠</span><span class="pin-name">인스팅트</span><span class="sub">설계</span></button>
-              <button class="pin pin--mate" type="button" data-part="throne" aria-pressed="false" style="left:31.8%;top:25.5%" aria-label="쓰론 현황 보기"><span class="mate-ava" aria-hidden="true">👑</span><span class="pin-name">쓰론</span><span class="sub">시황</span></button>
-              <button class="pin pin--mate" type="button" data-part="hq" aria-pressed="false" style="left:45.8%;top:40.5%" aria-label="피클 현황 보기"><span class="mate-ava" aria-hidden="true">🥒</span><span class="pin-name">피클</span><span class="sub">팀장</span></button>
-              <button class="pin pin--mate" type="button" data-part="gemini" aria-pressed="false" style="left:77.8%;top:52.0%" aria-label="제미나이 현황 보기"><span class="mate-ava" aria-hidden="true">✨</span><span class="pin-name">제미나이</span><span class="sub">리뷰</span></button>
-              <button class="pin pin--mate" type="button" data-part="hark" aria-pressed="false" style="left:14.8%;top:54.0%" aria-label="하크 현황 보기"><span class="mate-ava" aria-hidden="true">🦉</span><span class="pin-name">하크</span><span class="sub">감사</span></button>
-              <button class="pin pin--mate" type="button" data-part="poly" aria-pressed="false" style="left:50.0%;top:62.0%" aria-label="폴리 현황 보기"><span class="mate-ava" aria-hidden="true">🦜</span><span class="pin-name">폴리</span><span class="sub">이슈·검증</span></button>
-              <button class="pin" type="button" data-part="lounge" aria-pressed="false" style="left:87.5%;top:63.5%" aria-label="휴게 라운지 현황 보기"><span class="dot" aria-hidden="true"></span><span class="pin-name">휴게 라운지</span><span class="pin-name-short">라운지</span><span class="sub">홈트</span></button>
-              <button class="pin pin--mate" type="button" data-part="bui" aria-pressed="false" style="left:62.8%;top:69.5%" aria-label="부이 현황 보기"><span class="mate-ava" aria-hidden="true">🎈</span><span class="pin-name">부이</span><span class="sub">리서치</span></button>
-              <button class="pin pin--mate" type="button" data-part="kiring" aria-pressed="false" style="left:27.8%;top:70.0%" aria-label="키링 현황 보기"><span class="mate-ava" aria-hidden="true">🔑</span><span class="pin-name">키링</span><span class="sub">문서</span></button>
-              <button class="pin" type="button" data-part="gayang" aria-pressed="false" style="left:86.0%;top:78.5%" aria-label="가양 퀵샵실 현황 보기"><span class="dot" aria-hidden="true"></span><span class="pin-name">가양 퀵샵실</span><span class="pin-name-short">가양</span><span class="sub">BPS</span></button>
-              <button class="pin" type="button" data-part="kmong" aria-pressed="false" style="left:14.0%;top:84.0%" aria-label="코끼리시트실 현황 보기"><span class="dot" aria-hidden="true"></span><span class="pin-name">코끼리시트실</span><span class="pin-name-short">코끼리</span><span class="sub">부업</span></button>
-              <button class="pin pin--mate" type="button" data-part="queue" aria-pressed="false" style="left:51.0%;top:88.0%" aria-label="큐 현황 보기"><span class="mate-ava" aria-hidden="true">🧩</span><span class="pin-name">큐</span><span class="sub">코드검증</span></button>
             </div>
           </div>
-          <p class="map-hint">자리 핀 9개 + 구역 핀 4개 · 핀을 누르면 현황 카드가 열려요</p>
+          <p class="office-live" id="officeLive"><span class="ol-dot"></span>지금 오피스 불러오는 중…</p>
+
+          <div class="zone-bar" role="group" aria-label="팀 구역 선택">
+            <button class="zone-btn zone-btn--dev" type="button" data-part="hq"><span class="zb-dot"></span><b>개발팀</b><i>피클 · 코드 허브</i></button>
+            <button class="zone-btn zone-btn--sec" type="button" data-part="queue"><span class="zb-dot"></span><b>보안·검증팀</b><i>큐 · 인스팅트 · 하크</i></button>
+            <button class="zone-btn zone-btn--res" type="button" data-part="gemini"><span class="zb-dot"></span><b>리서치팀</b><i>제미나이 · 부이 · 폴리</i></button>
+            <button class="zone-btn zone-btn--trade" type="button" data-part="trading"><span class="zb-dot"></span><b>매매·관제팀</b><i>국장 · 미장 · 코인 봇</i></button>
+            <button class="zone-btn zone-btn--con" type="button" data-part="kmong"><span class="zb-dot"></span><b>부업·콘텐츠팀</b><i>키링 · 크몽/KDP</i></button>
+            <button class="zone-btn zone-btn--lounge" type="button" data-part="lounge"><span class="zb-dot"></span><b>휴게실</b><i>소파 · 커피 · 티테이블</i></button>
+            <button class="zone-btn zone-btn--etc" type="button" data-part="gayang"><span class="zb-dot"></span><b>가양 퀵샵</b><i>상품화 · 마감</i></button>
+          </div>
         </div>
 
         <div class="detail-col">
@@ -622,7 +775,7 @@
               <div><h3>지휘실</h3><p>피클 · 팀장 · 총괄·실전 배포</p></div>
               <span class="badge badge--green">가동 중</span>
             </div>
-            <p class="stamp">오피스 맵의 자리 핀이나 구역 핀을 누르면 파트별 현황이 열려요.</p></div>
+            <p class="stamp">오피스의 캐릭터나 구역을 누르면 팀별 현황이 열려요.</p></div>
         </div>
       </div>
 
@@ -659,7 +812,7 @@
         <div class="team-head">
           <div>
             <h2>AI 비서실 · 자리</h2>
-            <p>팀장 피클 + 팀원 8명 · <span id="teamAsOf">작업 문구 확인 중</span></p>
+            <p>팀장 피클 + 팀원 8명 + 관제 로봇 3기 · <span id="teamAsOf">작업 문구 확인 중</span></p>
           </div>
           <span class="badge badge--green">9명</span>
         </div>
@@ -899,7 +1052,7 @@
     <section class="view" id="view-kpi" role="tabpanel" aria-labelledby="tab-kpi" tabindex="0">
       <div class="section-title">
         <h2>현황</h2>
-        <span>2026.12.03 17:30 기준</span>
+        <span>2026.12.03 확인 기준</span>
       </div>
       <div class="stack two">
 
@@ -1050,6 +1203,8 @@
   </footer>
 </div>
 
+<script src="assets/vendor/three.min.js"></script>
+<script src="app/office3d.js?v=20261209b"></script>
 <script>
 (function(){
   "use strict";
@@ -1065,10 +1220,10 @@
       care: "일일 사용량 한도",
       icon: "🥒",
       badge: ["가동 중", "green"],
-      stats: [["9", "AI 팀원"], ["13", "핀 좌표"], ["24h", "오라클 관제"]],
+      stats: [["9", "AI 팀원"], ["6", "팀 구역"], ["12", "3D 캐릭터"]],
       now: [
         "오늘 17:30 오피스를 엔지니어링 랩으로 확장 — 하크·인스팅트·쓰론 합류, 자리·구역 핀 재정렬",
-        "오늘 폴리 합류 — 실시간 이슈·섹터 요약, 팀 결론 팩트체크, 크몽·인스타·KDP 부업 리서치 담당",
+        "폴리 합류 — 실시간 이슈·섹터 요약, 팀 결론 팩트체크, 크몽·인스타·KDP 부업 리서치 담당",
         "오라클 VM에서 NH 아침픽·업비트 4시간 스윙은 실전, 나머지 6종(NH 스윙·아침픽 모의·ETF 단타·리드-래그·미장 RSI2·안전자산)은 모의로 가동",
         "하크 리뷰 1~7번과 인스팅트 안전장치 2건을 봇 코드에 반영 — 전체 테스트 1,109건 통과",
         "정기 루틴 14개 상시 가동 — 아침 브리핑·반납 확인·크몽 점검·장 마감·홈트 알림"
@@ -1327,6 +1482,7 @@
   var views = $all(".view");
 
   function showView(key){
+    if (key === "memo" && !ghLoaded) { ghLoaded = true; ghLoad(); }
     tabs.forEach(function(t){
       var on = t.getAttribute("data-view") === key;
       t.classList.toggle("is-active", on);
@@ -1398,7 +1554,12 @@
       el.classList.toggle("is-now", on);
       el.setAttribute("aria-pressed", on ? "true" : "false");
     });
+    $all(".zone-btn").forEach(function(el){
+      el.classList.toggle("is-now", el.getAttribute("data-part") === key);
+    });
   }
+
+  window.officeShowDetail = renderDetail;
 
   function scrollToDetail(){
     if (window.innerWidth < 940){
@@ -1559,6 +1720,7 @@
   var ghCount = $("#ghCount");
   var ghError = $("#ghError");
   var ghRefresh = $("#ghRefresh");
+  var ghLoaded = false;
   var ghBusy = false;
 
   function ghPad(n){ return (n < 10 ? "0" : "") + n; }
@@ -1930,7 +2092,6 @@
     renderDetail("hq");
     memos = loadMemos();
     renderMemos();
-    ghLoad();
     bwInit();
 
     // 주소 해시로 바로 열기 (#memo 등)
