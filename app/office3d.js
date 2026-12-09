@@ -2434,6 +2434,8 @@
           liveTeam = {};
           d.team.members.forEach(function (m) { liveTeam[m.id] = m; });
           teamAsOf = d.team.as_of || "";
+          var asEl = document.getElementById("teamAsOf");
+          if (asEl && teamAsOf) asEl.textContent = teamAsOf + " 기준";
           chars.forEach(function (a) {
             if (a.state === "work") setBubble(a, workBubble(a), "");
           });
