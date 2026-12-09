@@ -503,8 +503,8 @@
     { id: "security", part: "queue", name: "보안·검증팀", icon: "security", color: COL.lilac, edge: 0xB0A0DC, sign: 0x8168B7, rect: [-4.85, -9.45, 0.45, -4.55], signPos: [-2.2, 3.12, -6.9] },
     { id: "research", part: "gemini", name: "리서치팀", icon: "research", color: COL.peach, edge: 0xE5A87F, sign: 0xC47A4E, rect: [0.95, -9.45, 6.6, -4.55], signPos: [3.75, 2.96, -6.9] },
     { id: "content", part: "kmong", name: "부업·콘텐츠팀", icon: "content", color: COL.rose, edge: 0xE69BB6, sign: 0xB35C86, rect: [-12.5, -2.45, -7.3, 3.6], signPos: [-9.9, 2.9, 0.5] },
-    { id: "trading", part: "trading", name: "매매·관제팀", icon: "trading", color: COL.sky, edge: 0x94BCD9, sign: 0x3F76A8, rect: [3.3, -3.25, 12.45, 2.55], signPos: [7.9, 3.0, -0.2] },
-    { id: "lounge", part: "lounge", name: "휴게실", icon: "lounge", color: COL.butter, edge: 0xE9BE61, sign: 0xBA8A38, rect: [-6.7, 3.15, 0.75, 8.8], signPos: [-3.0, 3.2, 5.6] }
+    { id: "trading", part: "trading", name: "매매·관제팀", icon: "trading", color: COL.sky, edge: 0x94BCD9, sign: 0x3F76A8, rect: [3.3, -3.25, 12.45, 2.55], signPos: [7.9, 3.2, 1.9] },
+    { id: "lounge", part: "lounge", name: "휴게실", icon: "lounge", color: COL.butter, edge: 0xE9BE61, sign: 0xBA8A38, rect: [-6.7, 3.15, 0.75, 8.8], signPos: [-3.0, 3.35, 5.9] }
   ];
 
   function buildZones() {
@@ -520,7 +520,7 @@
       inner.userData.part = z.part; inner.userData.zone = z.id;
       scene.add(inner);
       clickables.push(inner);
-      if (z.id !== "lounge") addZoneSign(z);
+      addZoneSign(z);
     });
     buildMeetingArea();
   }
@@ -1258,6 +1258,25 @@
     scene.add(plantTall(11.6, 8.7, 1.05));
     scene.add(plant(9.9, 4.7, 0.75));
     scene.add(plant(10.8, 9.0, 0.7));
+    // 조용한 작업 코너 (오른쪽 앞)
+    var quietRugTex = canvasTex(256, 220, function (c, w, h) {
+      c.fillStyle = "#F1E2E7"; c.fillRect(0, 0, w, h);
+      c.strokeStyle = "#E3CBD4"; c.lineWidth = 10; c.strokeRect(6, 6, w - 12, h - 12);
+      c.strokeStyle = "#EAD7DE"; c.lineWidth = 5;
+      for (var qx = 30; qx < w - 20; qx += 40) { c.beginPath(); c.moveTo(qx, 18); c.lineTo(qx, h - 18); c.stroke(); }
+    });
+    var quietRug = new T.Mesh(new T.PlaneGeometry(3.2, 2.7), new T.MeshStandardMaterial({ map: quietRugTex, roughness: 1 }));
+    quietRug.rotation.x = -Math.PI / 2; quietRug.position.set(10.3, 0.087, 7.0); quietRug.receiveShadow = true;
+    scene.add(quietRug);
+    scene.add(desk(10.5, 8.0, 2.0, 0.8, 0, 0xF8F1E7));
+    scene.add(simpleChair(10.5, 7.25, 0, 0xE2D8EC));
+    scene.add(laptop(10.2, 7.95, 0.25, monitorTexture("code", 8)));
+    blockers.push([9.45, 7.55, 11.55, 8.45]);
+    scene.add(bookshelf(12.15, 6.0, -Math.PI / 2, 2.2, 1.6));
+    blockers.push([11.7, 4.85, 12.45, 7.15]);
+    scene.add(plantTall(12.1, 9.0, 1.0));
+    scene.add(plant(9.2, 8.4, 0.7));
+
     // 창가 벤치
     var bench2 = new T.Group();
     bench2.add(slab(2.4, 0.14, 0.55, 0.12, mat(0xE7D2BE)).translateY(0.42));
