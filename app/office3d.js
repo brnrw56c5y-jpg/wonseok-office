@@ -1230,6 +1230,47 @@
     runner2.position.set(-1.1, 0.086, -3.9); runner2.receiveShadow = true;
     scene.add(runner2);
 
+    // 리딩 라운지 (앞쪽 오른편)
+    var readRugTex = canvasTex(512, 420, function (c, w, h) {
+      c.fillStyle = "#DDE8F1"; c.fillRect(0, 0, w, h);
+      c.strokeStyle = "#C4D7E6"; c.lineWidth = 16; c.strokeRect(10, 10, w - 20, h - 20);
+      c.strokeStyle = "#CEDEEA"; c.lineWidth = 8;
+      for (var y2 = 50; y2 < h - 30; y2 += 46) { c.beginPath(); c.moveTo(30, y2); c.lineTo(w - 30, y2); c.stroke(); }
+      c.fillStyle = "rgba(255,255,255,.45)"; c.beginPath(); c.arc(w / 2, h / 2, 110, 0, Math.PI * 2); c.fill();
+    });
+    var readRug = new T.Mesh(new T.PlaneGeometry(4.4, 3.4), new T.MeshStandardMaterial({ map: readRugTex, roughness: 1 }));
+    readRug.rotation.x = -Math.PI / 2; readRug.position.set(7.7, 0.087, 6.3); readRug.receiveShadow = true;
+    scene.add(readRug);
+    scene.add(armchair(5.9, 5.6, -0.35));
+    scene.add(armchair(5.9, 7.0, 0.35));
+    blockers.push([5.3, 5.1, 6.5, 6.1]);
+    blockers.push([5.3, 6.5, 6.5, 7.5]);
+    scene.add(coffeeTable(7.0, 6.3, 0.6));
+    blockers.push([6.4, 5.7, 7.6, 6.9]);
+    var readLamp = new T.Group();
+    readLamp.add(cylinder(0.2, 0.24, 0.05, 14, mat(0x8C7A68), 0, 0.02, 0));
+    readLamp.add(cylinder(0.018, 0.018, 1.6, 8, mat(0x8C7A68), 0, 0.8, 0));
+    var rshade = mesh(new T.ConeGeometry(0.26, 0.28, 18, 1, true), mat(0xDCE8F1), 0, 1.66, 0);
+    rshade.material.side = T.DoubleSide; readLamp.add(rshade);
+    var rbulb = sphere(0.08, new T.MeshStandardMaterial({ color: 0xFFF6DA, emissive: 0xFFE0A0, emissiveIntensity: 1.2 }), 0, 1.6, 0);
+    rbulb.castShadow = false; readLamp.add(rbulb);
+    readLamp.position.set(9.7, 0, 7.6); scene.add(readLamp);
+    scene.add(plantTall(11.6, 8.7, 1.05));
+    scene.add(plant(9.9, 4.7, 0.75));
+    scene.add(plant(10.8, 9.0, 0.7));
+    // 창가 벤치
+    var bench2 = new T.Group();
+    bench2.add(slab(2.4, 0.14, 0.55, 0.12, mat(0xE7D2BE)).translateY(0.42));
+    bench2.add(slab(2.4, 0.42, 0.1, 0.08, mat(0xDCC3AB)).translateY(0.66).translateZ(-0.22));
+    [[-1.0, 0.18], [1.0, 0.18], [-1.0, -0.18], [1.0, -0.18]].forEach(function (bp) {
+      bench2.add(cylinder(0.03, 0.035, 0.4, 6, mat(0x8C6A4B), bp[0], 0.2, bp[1]));
+    });
+    bench2.position.set(4.6, 0, 9.2);
+    scene.add(bench2);
+    scene.add(shadowPlane(2.8, 0.9, 0.7).translateX(4.6).translateZ(9.2).translateY(0.086));
+    blockers.push([3.3, 8.9, 5.9, 9.55]);
+    scene.add(cylinder(0.22, 0.26, 0.12, 14, mat(0xE7D2BE), 3.9, 0.06, 9.2));
+
     // 입구 웰컴 코너
     var matTex = canvasTex(256, 128, function (c, w, h) {
       c.fillStyle = "#E9D9C4"; c.fillRect(0, 0, w, h);
