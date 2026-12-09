@@ -1035,7 +1035,7 @@
   function buildFurniture() {
     /* ── 개발팀 ─────────────────────────── */
     var d1 = desk(-10.6, -5.45, 3.1, 0.92, 0, COL.desk); scene.add(d1);
-    scene.add(dualMonitors(-10.6, -5.5, Math.PI, monitorTexture("code", 1)));
+    scene.add(dualMonitors(-10.1, -5.5, Math.PI - 0.16, monitorTexture("code", 1)));
     scene.add(laptop(-9.25, -5.4, 0.32, monitorTexture("code", 2)));
     scene.add(simpleChair(-10.6, -6.25, 0, 0xCBE3D5));
     scene.add(simpleChair(-8.8, -6.25, 0, 0xE7D8C8));
@@ -1057,7 +1057,7 @@
 
     /* ── 보안·검증팀 ─────────────────────── */
     scene.add(desk(-2.2, -5.4, 4.2, 0.92, 0, 0xF6EFE7));
-    scene.add(dualMonitors(-3.35, -5.45, Math.PI, monitorTexture("security", 0)));
+    scene.add(dualMonitors(-2.98, -5.45, Math.PI - 0.16, monitorTexture("security", 0)));
     scene.add(monitor(-1.95, -5.45, Math.PI, 0.78, 0.34, monitorTexture("security", 1)));
     scene.add(laptop(-0.75, -5.4, -0.25, monitorTexture("code", 5)));
     scene.add(simpleChair(-3.35, -6.2, 0, 0xDCD3F0));
@@ -1136,7 +1136,7 @@
 
     /* ── 부업·콘텐츠팀 ───────────────────── */
     scene.add(desk(-10.2, 2.75, 3.2, 0.95, 0, 0xFBF0E8));
-    scene.add(dualMonitors(-10.2, 2.7, Math.PI, monitorTexture("chart", 5)));
+    scene.add(dualMonitors(-9.82, 2.7, Math.PI - 0.16, monitorTexture("chart", 5)));
     scene.add(laptop(-8.9, 2.72, 0.3, monitorTexture("code", 6)));
     scene.add(simpleChair(-10.2, 1.95, 0, 0xF0CFD8));
     blockers.push([-11.85, 2.25, -8.45, 3.28]);
@@ -1194,16 +1194,16 @@
     /* ── 매매·관제팀 ─────────────────────── */
     buildTicker(8.0, -3.02);
     scene.add(desk(6.9, 1.75, 5.2, 0.95, 0, 0xEAF1F8));
-    scene.add(dualMonitors(5.4, 1.7, Math.PI, monitorTexture("chart", 6)));
-    scene.add(monitor(7.0, 1.7, Math.PI, 0.78, 0.36, monitorTexture("chart", 7)));
-    scene.add(dualMonitors(8.6, 1.7, Math.PI, monitorTexture("code", 7)));
+    scene.add(dualMonitors(5.72, 1.7, Math.PI - 0.16, monitorTexture("chart", 6)));
+    scene.add(monitor(7.34, 1.7, Math.PI - 0.16, 0.78, 0.36, monitorTexture("chart", 7)));
+    scene.add(dualMonitors(8.92, 1.7, Math.PI - 0.16, monitorTexture("code", 7)));
     scene.add(simpleChair(5.4, 0.95, 0, 0xD3E4F2));
     scene.add(simpleChair(7.0, 0.95, 0, 0xD3E4F2));
     scene.add(simpleChair(8.6, 0.95, 0, 0xD3E4F2));
     blockers.push([4.25, 1.25, 9.55, 2.25]);
     // 쓰론 자리
     scene.add(desk(11.0, 1.75, 2.0, 0.9, 0, 0xE9F0F7));
-    scene.add(dualMonitors(11.0, 1.7, Math.PI, monitorTexture("chart", 8)));
+    scene.add(dualMonitors(11.32, 1.7, Math.PI - 0.16, monitorTexture("chart", 8)));
     scene.add(simpleChair(11.0, 0.95, 0, 0xE2D8C4));
     blockers.push([9.95, 1.25, 12.05, 2.2]);
     // 시세 홀로그램 테이블
@@ -1662,245 +1662,542 @@
   }
 
   /* ══════════════════════════════════════════════════════════
-     캐릭터
+     캐릭터 — 동물 피규어 모티브 12종
+     뼈대(다리·팔·머리 그룹)는 기존 애니메이션과 그대로 맞물리게 두고,
+     색·귀·꼬리·부리·코·액세서리로 멀리서도 누구인지 보이게 만든다.
      ══════════════════════════════════════════════════════════ */
+  function taegukTex() {
+    return canvasTex(128, 128, function (c, w, h) {
+      var cx = w / 2, cy = h / 2, r = w * 0.45;
+      c.clearRect(0, 0, w, h);
+      c.save();
+      c.beginPath(); c.arc(cx, cy, r, 0, Math.PI * 2); c.clip();
+      c.fillStyle = "#2F6FD0"; c.fillRect(0, 0, w, h);
+      c.fillStyle = "#D8483F";
+      c.beginPath(); c.arc(cx, cy, r, Math.PI, Math.PI * 2); c.fill();
+      c.fillStyle = "#2F6FD0";
+      c.beginPath(); c.arc(cx - r / 2, cy, r / 2, 0, Math.PI * 2); c.fill();
+      c.fillStyle = "#D8483F";
+      c.beginPath(); c.arc(cx + r / 2, cy, r / 2, 0, Math.PI * 2); c.fill();
+      c.fillStyle = "#2F6FD0";
+      c.beginPath(); c.arc(cx - r / 2, cy, r * 0.17, 0, Math.PI * 2); c.fill();
+      c.fillStyle = "#D8483F";
+      c.beginPath(); c.arc(cx + r / 2, cy, r * 0.17, 0, Math.PI * 2); c.fill();
+      c.restore();
+      c.strokeStyle = "#FFFFFF"; c.lineWidth = 4;
+      c.beginPath(); c.arc(cx, cy, r - 2, 0, Math.PI * 2); c.stroke();
+    });
+  }
+
+  function coinTex() {
+    return canvasTex(128, 128, function (c, w, h) {
+      var cx = w / 2, cy = h / 2;
+      c.clearRect(0, 0, w, h);
+      c.fillStyle = "#F4C860";
+      c.beginPath(); c.arc(cx, cy, w * 0.46, 0, Math.PI * 2); c.fill();
+      c.strokeStyle = "#B8771F"; c.lineWidth = 7;
+      c.beginPath(); c.arc(cx, cy, w * 0.37, 0, Math.PI * 2); c.stroke();
+      c.fillStyle = "#8A5212";
+      c.font = "700 58px system-ui,sans-serif";
+      c.textAlign = "center"; c.textBaseline = "middle";
+      c.fillText("\u20A9", cx, cy + 3);
+    });
+  }
+
+  function starShape(r) {
+    var sh = new T.Shape();
+    for (var k = 0; k < 10; k++) {
+      var a = -Math.PI / 2 + k * Math.PI / 5;
+      var rr = k % 2 ? r * 0.46 : r;
+      var px = Math.cos(a) * rr, py = Math.sin(a) * rr;
+      if (k) sh.lineTo(px, py); else sh.moveTo(px, py);
+    }
+    sh.closePath();
+    return sh;
+  }
+  function starMesh(r, material) {
+    var geo = new T.ExtrudeGeometry(starShape(r), { depth: r * 0.3, bevelEnabled: false, curveSegments: 2 });
+    geo.center();
+    var ms = new T.Mesh(geo, material);
+    ms.castShadow = true;
+    return ms;
+  }
+
   var CREW = [
-    { key: "hq", name: "피클", role: "팀장 · 실행·배포", type: "pickle", color: 0x5FBE7E, accent: 0x2F7D53, zone: "dev", seat: [-10.6, -6.3], yaw: 0, work: "💻 코딩 중", part: "hq" },
-    { key: "queue", name: "큐", role: "코드·보안 검증", type: "cube", color: 0xA88FE0, accent: 0x5E4A9C, zone: "security", seat: [-3.35, -6.25], yaw: 0, work: "🛡️ 검증 중", part: "queue" },
-    { key: "instinct", name: "인스팅트", role: "시스템 설계", type: "brain", color: 0x5FB7CB, accent: 0x2C7285, zone: "security", seat: [-2.1, -6.25], yaw: 0, work: "🧠 설계 중", part: "instinct" },
-    { key: "hark", name: "하크", role: "퀀트 감사", type: "owl", color: 0xB98A58, accent: 0x7C5533, zone: "security", seat: [-0.75, -6.25], yaw: 0, work: "🔍 감사 중", part: "hark" },
-    { key: "gemini", name: "제미나이", role: "전략·리서치", type: "star", color: 0xE8D8F6, accent: 0x7E5CB0, zone: "research", seat: [2.75, -6.5], yaw: 0, work: "✨ 분석 중", part: "gemini" },
-    { key: "bui", name: "부이", role: "자료 조사", type: "balloon", color: 0xEE8D75, accent: 0xB84E3D, zone: "research", seat: [4.85, -6.5], yaw: 0, work: "📚 리서치 중", part: "bui" },
-    { key: "poly", name: "폴리", role: "이슈·팩트체크", type: "parrot", color: 0x62C6A4, accent: 0xD9684C, zone: "research", seat: [5.65, -7.6], yaw: 0, work: "🦜 팩트체크 중", part: "poly" },
-    { key: "kiring", name: "키링", role: "문서·콘텐츠", type: "keyring", color: 0x6BCAB2, accent: 0x2F8170, zone: "content", seat: [-10.2, 2.0], yaw: 0, work: "📝 정리 중", part: "kiring" },
-    { key: "throne", name: "쓰론", role: "투자 분석", type: "crown", color: 0x44536E, accent: 0xE3B85A, zone: "trading", seat: [11.0, 0.95], yaw: 0, work: "👑 공시 분석", part: "throne" },
-    { key: "bot_kr", name: "국장봇", role: "국내 자동매매", type: "robot", color: 0xE4EAF2, accent: 0x3F7FB5, zone: "trading", seat: [5.4, 0.95], yaw: 0, work: "📈 시세 감시", part: "trading" },
-    { key: "bot_us", name: "미장봇", role: "미장 관제", type: "robot", color: 0xE4EAF2, accent: 0xC46060, zone: "trading", seat: [7.0, 0.95], yaw: 0, work: "🌙 미장 관제", part: "trading" },
-    { key: "bot_coin", name: "코인봇", role: "코인 관제", type: "robot", color: 0xE4EAF2, accent: 0xD09A3A, zone: "trading", seat: [8.6, 0.95], yaw: 0, work: "🪙 코인 감시", part: "trading" }
+    { key: "hq", name: "피클", role: "팀장 · 실행·배포", look: "pickle", color: 0x77C98C, belly: 0xEAF7D6, accent: 0x3F8F5D, deco: 0x63B4F0, eye: 0x2C4438, sc: 1.0, zone: "dev", seat: [-10.6, -6.3], yaw: 0, work: "💻 코딩 중", part: "hq" },
+    { key: "queue", name: "큐", role: "코드·보안 검증", look: "cat", color: 0x36486E, belly: 0xDFE5F3, accent: 0x8F7FD0, deco: 0xF0B8C8, eye: 0x1C2233, sc: 1.0, zone: "security", seat: [-3.35, -6.25], yaw: 0, work: "🛡️ 검증 중", part: "queue" },
+    { key: "instinct", name: "인스팅트", role: "시스템 설계", look: "fox", color: 0xEE8A5C, belly: 0xFCEEDD, accent: 0xC4562F, deco: 0x8A5A3C, eye: 0x33241C, sc: 1.0, zone: "security", seat: [-2.1, -6.25], yaw: 0, work: "🧠 설계 중", part: "instinct" },
+    { key: "hark", name: "하크", role: "퀀트 감사", look: "owl", color: 0x3B4569, belly: 0xF4E6CE, accent: 0x8E9BC8, deco: 0xEBA24E, eye: 0x1B2032, sc: 0.97, zone: "security", seat: [-0.75, -6.25], yaw: 0, work: "🔍 감사 중", part: "hark" },
+    { key: "gemini", name: "제미나이", role: "전략·리서치", look: "bunny", color: 0xD8C6F2, belly: 0xBFE4F8, accent: 0x8E6CC4, deco: 0xF7E7A4, eye: 0x3A2F4A, sc: 1.0, zone: "research", seat: [2.75, -6.5], yaw: 0, work: "✨ 분석 중", part: "gemini" },
+    { key: "bui", name: "부이", role: "자료 조사", look: "bear", color: 0xF2E3C9, belly: 0xCBEBD9, accent: 0x8C6A4A, deco: 0x6FBF9A, eye: 0x3B2E22, sc: 1.05, zone: "research", seat: [4.85, -6.5], yaw: 0, work: "📚 리서치 중", part: "bui" },
+    { key: "poly", name: "폴리", role: "이슈·팩트체크", look: "chick", color: 0xF7D75E, belly: 0xFDF2BE, accent: 0xF09B3C, deco: 0x7FC46A, eye: 0x2C2418, sc: 0.92, zone: "research", seat: [5.65, -7.6], yaw: 0, work: "🐤 팩트체크 중", part: "poly" },
+    { key: "kiring", name: "키링", role: "문서·콘텐츠", look: "puppy", color: 0xF3B4C6, belly: 0xFDEBF0, accent: 0xD97C9B, deco: 0x8E6BD6, eye: 0x3A2A30, sc: 1.0, zone: "content", seat: [-10.2, 2.0], yaw: 0, work: "📝 정리 중", part: "kiring" },
+    { key: "throne", name: "쓰론", role: "투자 분석", look: "penguin", color: 0x343B4A, belly: 0xFFFFFF, accent: 0xE8B44C, deco: 0xC9463F, eye: 0x141824, sc: 1.02, zone: "trading", seat: [11.0, 0.95], yaw: 0, work: "👑 공시 분석", part: "throne" },
+    { key: "bot_kr", name: "국장봇", role: "국내 자동매매", look: "cube", bot: true, color: 0xEFF3F8, belly: 0xD7E1EC, accent: 0x3F7FB5, deco: 0xC9463F, eye: 0x3FC8FF, sc: 0.95, zone: "trading", seat: [5.4, 0.95], yaw: 0, work: "📈 시세 감시", part: "trading" },
+    { key: "bot_us", name: "미장봇", role: "미장 관제", look: "capsule", bot: true, color: 0xF2F7FD, belly: 0xD8E6F5, accent: 0x3E6FA8, deco: 0xE8B44C, eye: 0x7CE0FF, sc: 0.95, zone: "trading", seat: [7.0, 0.95], yaw: 0, work: "🌙 미장 관제", part: "trading" },
+    { key: "bot_coin", name: "코인봇", role: "코인 관제", look: "coin", bot: true, color: 0xE9B44E, belly: 0xFFD98A, accent: 0xB8771F, deco: 0xFFE6A8, eye: 0x8FF3FF, sc: 0.94, zone: "trading", seat: [8.6, 0.95], yaw: 0, work: "🪙 코인 감시", part: "trading" }
   ];
 
   function makeCritter(cfg) {
     var g = new T.Group();
     var rig = new T.Group(); g.add(rig);
-    var bodyMat = mat(cfg.color);
-    var accentMat = mat(cfg.accent);
-    var skinMat = mat(0xFFF3E2);
-    var s = cfg.type === "robot" ? 0.94 : 1;
+    var s = cfg.sc || 1;
+    var isBot = !!cfg.bot;
 
-    // 다리
+    function pm(c, o) { return m(cfg.key + ":" + c, c, o); }
+    var furMat = pm(cfg.color);
+    var bellyMat = pm(cfg.belly || 0xFFF4E8);
+    var accMat = pm(cfg.accent);
+    var decoMat = pm(cfg.deco || 0xF2C566);
+    var darkMat = pm(0x2E2A33);
+    var whiteMat = pm(0xFDFDFD);
+    var eyeW = pm(0xFFFFFF);
+    var eyeD = pm(cfg.eye || 0x2E2A33);
+    var metalMat = pm(0xB9C4D2);
+    var blushMat = new T.MeshBasicMaterial({ color: 0xF79FAC, transparent: true, opacity: 0.72 });
+
+    function ball(r, material, x, y, z, sx, sy, sz) {
+      var sp = new T.Mesh(new T.SphereGeometry(r, 14, 11), material);
+      sp.position.set(x || 0, y || 0, z || 0);
+      sp.scale.set(sx || 1, sy || 1, sz || 1);
+      sp.castShadow = true; sp.receiveShadow = true;
+      return sp;
+    }
+    function cone(r, h, material, x, y, z, seg) {
+      var cn = new T.Mesh(new T.ConeGeometry(r, h, seg || 10), material);
+      cn.position.set(x || 0, y || 0, z || 0);
+      cn.castShadow = true; cn.receiveShadow = true;
+      return cn;
+    }
+    function ringMesh(r, tube, material, x, y, z) {
+      var rg = new T.Mesh(new T.TorusGeometry(r, tube, 7, 20), material);
+      rg.position.set(x || 0, y || 0, z || 0);
+      rg.castShadow = true;
+      return rg;
+    }
+
+    /* ── 다리 ─────────────────────────────── */
     var legs = [];
-    [-0.14, 0.14].forEach(function (lx) {
+    [-0.15, 0.15].forEach(function (lx) {
       var lg = new T.Group();
       lg.position.set(lx * s, 0.3, 0);
-      var leg = cylinder(0.072 * s, 0.078 * s, 0.3, 8, accentMat, 0, -0.15, 0);
-      lg.add(leg);
-      var foot = sphere(0.08 * s, mat(0x4A4F5C), 0, -0.3, 0.035, 1, 0.7, 1.25);
-      lg.add(foot);
+      var legMat = isBot ? metalMat : accMat;
+      lg.add(cylinder(0.068 * s, 0.076 * s, 0.3, 8, legMat, 0, -0.15, 0));
+      if (cfg.look === "penguin" || cfg.look === "chick") {
+        lg.add(ball(0.1 * s, pm(0xF0A03C), 0, -0.29, 0.045, 1.05, 0.48, 1.35));
+      } else if (isBot) {
+        lg.add(ball(0.09 * s, metalMat, 0, -0.29, 0.03, 1, 0.68, 1.25));
+      } else {
+        lg.add(ball(0.085 * s, legMat, 0, -0.3, 0.04, 1, 0.7, 1.3));
+      }
       rig.add(lg); legs.push(lg);
     });
 
+    /* ── 몸통 ─────────────────────────────── */
     var upper = new T.Group(); rig.add(upper);
     upper.position.y = 0.3;
 
-    var body;
-    if (cfg.type === "balloon") {
-      body = sphere(0.36 * s, bodyMat, 0, 0.34, 0, 1, 1.05, 0.95);
-      upper.add(body);
-      upper.add(sphere(0.24 * s, mat(0xFFD3C6), 0, 0.3, 0.19, 0.9, 1, 0.5));
-    } else if (cfg.type === "parrot") {
-      body = sphere(0.33 * s, bodyMat, 0, 0.33, 0, 1, 1.08, 0.95);
-      upper.add(body);
-      upper.add(sphere(0.22 * s, mat(0xFFE2B8), 0, 0.3, 0.16, 0.8, 1.05, 0.5));
-      // 날개
-      [-1, 1].forEach(function (sd) {
-        var wing = sphere(0.17 * s, mat(cfg.accent), sd * 0.32 * s, 0.36 * s, -0.02, 0.6, 1.1, 0.9);
-        wing.rotation.z = sd * 0.25;
-        upper.add(wing);
-      });
-      // 꼬리 깃
-      [-1, 0, 1].forEach(function (k2) {
-        var feather = panel(0.09 * s, 0.3 * s, 0.02, 0.03, mat(k2 === 0 ? cfg.accent : 0x4FA98C));
-        feather.position.set(k2 * 0.1 * s, 0.22 * s, -0.28 * s);
-        feather.rotation.x = -0.9; feather.rotation.z = k2 * 0.2;
-        upper.add(feather);
-      });
-    } else if (cfg.type === "owl") {
-      body = sphere(0.34 * s, bodyMat, 0, 0.33, 0, 1, 1.1, 0.95);
-      upper.add(body);
-      upper.add(sphere(0.22 * s, mat(0xF7E6CF), 0, 0.3, 0.15, 0.85, 1.1, 0.55));
-      upper.add(sphere(0.2 * s, mat(cfg.accent), -0.3, 0.3, 0, 0.6, 1.1, 0.8));
-      upper.add(sphere(0.2 * s, mat(cfg.accent), 0.3, 0.3, 0, 0.6, 1.1, 0.8));
-    } else if (cfg.type === "robot") {
-      body = slab(0.54 * s, 0.36 * s, 0.42 * s, 0.12, bodyMat);
-      body.position.y = 0.34; upper.add(body);
-      upper.add(box(0.3 * s, 0.06 * s, 0.02, new T.MeshBasicMaterial({ color: cfg.accent }), 0, 0.4, 0.215));
-    } else {
-      body = sphere(0.31 * s, bodyMat, 0, 0.33, 0, 1, 1.1, 0.94);
-      upper.add(body);
-      upper.add(sphere(0.2 * s, mat(0xFFFFFF, { transparent: true, opacity: 0.35 }), 0, 0.3, 0.16, 1, 1.1, 0.5));
-    }
-
-    // 팔
+    /* ── 팔 ───────────────────────────────── */
     var arms = [];
     [-1, 1].forEach(function (side) {
       var ar = new T.Group();
-      ar.position.set(side * 0.32 * s, 0.56 * s, 0);
-      ar.rotation.z = side * 0.1;
-      var arm = cylinder(0.062 * s, 0.058 * s, 0.3, 8, cfg.type === "robot" ? mat(0xC6CFDA) : bodyMat, 0, -0.15, 0);
-      ar.add(arm);
-      var hand = sphere(0.075 * s, cfg.type === "robot" ? mat(0x9AA7B8) : skinMat, 0, -0.31, 0);
-      ar.add(hand);
+      var ax = (cfg.look === "bear" ? 0.35 : 0.33) * s;
+      ar.position.set(side * ax, 0.56 * s, 0);
+      ar.rotation.z = side * 0.12;
+      var armMat = isBot ? metalMat : furMat;
+      if (cfg.look === "penguin" || cfg.look === "chick" || cfg.look === "owl") {
+        var wingMat = cfg.look === "owl" ? pm(0x2B3450) : armMat;
+        var wing = ball(0.1 * s, wingMat, 0, -0.16, 0, 0.5, 1.5, 1.05);
+        wing.rotation.z = side * -0.12;
+        ar.add(wing);
+        ar.add(ball(0.05 * s, wingMat, 0, -0.33, 0.02, 0.8, 1, 1.2));
+      } else {
+        ar.add(cylinder(0.06 * s, 0.056 * s, 0.3, 8, armMat, 0, -0.15, 0));
+        ar.add(ball(0.075 * s, isBot ? pm(0xA9B6C6) : bellyMat, 0, -0.31, 0));
+      }
       upper.add(ar); arms.push(ar);
     });
 
-    // 머리
+    /* ── 머리 그룹 ────────────────────────── */
     var headG = new T.Group();
     headG.position.y = 0.7 * s;
     upper.add(headG);
-    var head;
-    if (cfg.type === "cube") {
-      head = slab(0.5 * s, 0.46 * s, 0.46 * s, 0.08, bodyMat);
-      head.position.y = 0.2 * s; headG.add(head);
-      headG.add(box(0.34 * s, 0.16 * s, 0.02, mat(0x2C2A45), 0, 0.23 * s, 0.236 * s));
-      var eyeMat = new T.MeshBasicMaterial({ color: 0xBDF6FF });
-      headG.add(box(0.055 * s, 0.09 * s, 0.01, eyeMat, -0.09 * s, 0.24 * s, 0.248 * s));
-      headG.add(box(0.055 * s, 0.09 * s, 0.01, eyeMat, 0.09 * s, 0.24 * s, 0.248 * s));
-      headG.add(box(0.16 * s, 0.03 * s, 0.01, mat(0x8E7FD0), 0, 0.13 * s, 0.24 * s));
-      // 퍼즐 배지
-      headG.add(box(0.12 * s, 0.12 * s, 0.02, mat(0x9C86D8), 0, -0.22 * s, 0.25 * s));
-    } else if (cfg.type === "parrot") {
-      body = sphere(0.33 * s, bodyMat, 0, 0.33, 0, 1, 1.08, 0.95);
-      upper.add(body);
-      upper.add(sphere(0.22 * s, mat(0xFFE2B8), 0, 0.3, 0.16, 0.8, 1.05, 0.5));
-      // 날개
+
+    function eyes(hy, hz, r, spread, opt) {
+      opt = opt || {};
       [-1, 1].forEach(function (sd) {
-        var wing = sphere(0.17 * s, mat(cfg.accent), sd * 0.32 * s, 0.36 * s, -0.02, 0.6, 1.1, 0.9);
-        wing.rotation.z = sd * 0.25;
-        upper.add(wing);
+        headG.add(ball(r, opt.white || eyeW, sd * spread, hy, hz, 1, 1.14, 0.55));
+        headG.add(ball(r * 0.62, opt.dark || eyeD, sd * spread, hy - r * 0.03, hz + r * 0.3, 1, 1.05, 0.62));
+        headG.add(ball(r * 0.2, whiteMat, sd * spread + r * 0.24, hy + r * 0.3, hz + r * 0.52));
       });
-      // 꼬리 깃
-      [-1, 0, 1].forEach(function (k2) {
-        var feather = panel(0.09 * s, 0.3 * s, 0.02, 0.03, mat(k2 === 0 ? cfg.accent : 0x4FA98C));
-        feather.position.set(k2 * 0.1 * s, 0.22 * s, -0.28 * s);
-        feather.rotation.x = -0.9; feather.rotation.z = k2 * 0.2;
-        upper.add(feather);
-      });
-    } else if (cfg.type === "parrot") {
-      head = sphere(0.29 * s, bodyMat, 0, 0.2 * s, 0);
-      headG.add(head);
+    }
+    function beadEyes(hy, hz, r, spread) {
       [-1, 1].forEach(function (sd) {
-        headG.add(sphere(0.06 * s, mat(0xFFFFFF), sd * 0.1 * s, 0.24 * s, 0.235 * s, 1, 1.1, 0.5));
-        headG.add(sphere(0.031 * s, mat(0x2E2A33), sd * 0.1 * s, 0.24 * s, 0.272 * s));
+        headG.add(ball(r, eyeD, sd * spread, hy, hz));
+        headG.add(ball(r * 0.34, whiteMat, sd * spread + r * 0.3, hy + r * 0.34, hz + r * 0.6));
       });
-      var beak = mesh(new T.ConeGeometry(0.07 * s, 0.15 * s, 8), mat(0xF0A24A), 0, 0.13 * s, 0.3 * s);
-      beak.rotation.x = Math.PI / 2.2; headG.add(beak);
-      // 볏
-      [-0.07, 0, 0.07].forEach(function (cx2, i2) {
-        var crest = mesh(new T.ConeGeometry(0.035 * s, 0.16 * s, 6), mat(0xD9684C), cx2 * s, (0.48 + (i2 === 1 ? 0.03 : 0)) * s, -0.02 * s);
-        crest.rotation.z = cx2 * 4; headG.add(crest);
-      });
-    } else if (cfg.type === "owl") {
-      head = sphere(0.33 * s, bodyMat, 0, 0.2 * s, 0);
-      headG.add(head);
-      var discMat = mat(0xFBF1E2);
-      headG.add(sphere(0.13 * s, discMat, -0.13 * s, 0.23 * s, 0.24 * s, 1, 1, 0.35));
-      headG.add(sphere(0.13 * s, discMat, 0.13 * s, 0.23 * s, 0.24 * s, 1, 1, 0.35));
-      headG.add(sphere(0.045 * s, mat(0x2F2A25), -0.13 * s, 0.23 * s, 0.33 * s));
-      headG.add(sphere(0.045 * s, mat(0x2F2A25), 0.13 * s, 0.23 * s, 0.33 * s));
-      var beak = mesh(new T.ConeGeometry(0.05 * s, 0.12 * s, 8), mat(0xE8A24A), 0, 0.14 * s, 0.31 * s);
-      beak.rotation.x = Math.PI / 2; headG.add(beak);
-      [-1, 1].forEach(function (sd) {
-        var tuft = mesh(new T.ConeGeometry(0.06 * s, 0.14 * s, 7), bodyMat, sd * 0.17 * s, 0.47 * s, 0);
-        tuft.rotation.z = -sd * 0.3; headG.add(tuft);
-      });
-    } else {
-      head = sphere(0.29 * s, bodyMat, 0, 0.2 * s, 0);
-      headG.add(head);
-      // 눈
-      [-1, 1].forEach(function (sd) {
-        headG.add(sphere(0.062 * s, mat(0xFFFFFF), sd * 0.1 * s, 0.24 * s, 0.235 * s, 1, 1.1, 0.5));
-        headG.add(sphere(0.032 * s, mat(0x2E2A33), sd * 0.1 * s, 0.24 * s, 0.275 * s));
-        headG.add(sphere(0.011 * s, mat(0xFFFFFF), sd * 0.1 * s + 0.012 * s, 0.255 * s, 0.297 * s));
-      });
-      // 볼
-      var cheek = new T.Mesh(new T.CircleGeometry(0.038 * s, 10), new T.MeshBasicMaterial({ color: 0xF7B3AE, transparent: true, opacity: 0.75 }));
-      cheek.position.set(-0.17 * s, 0.15 * s, 0.245 * s); headG.add(cheek);
-      var cheek2 = cheek.clone(); cheek2.position.x = 0.17 * s; headG.add(cheek2);
-      // 입
-      var smile = mesh(new T.TorusGeometry(0.04 * s, 0.008 * s, 5, 10, Math.PI), mat(0x6B5560), 0, 0.13 * s, 0.276 * s);
-      smile.rotation.z = Math.PI; headG.add(smile);
+    }
+    function blush(x, y, z, r) {
+      var m2 = new T.Mesh(new T.CircleGeometry(r, 12), blushMat);
+      m2.position.set(x, y, z);
+      headG.add(m2);
+    }
+    function smile(y, z, r, col) {
+      var sm = new T.Mesh(new T.TorusGeometry(r, r * 0.18, 5, 12, Math.PI), pm(col || 0x6B5560));
+      sm.rotation.z = Math.PI;
+      sm.position.set(0, y, z);
+      headG.add(sm);
+    }
+    function beakFwd(len, r, y, z, col) {
+      var bk = cone(r, len, pm(col || 0xF2A03C), 0, y, z, 9);
+      bk.rotation.x = Math.PI / 2;
+      headG.add(bk);
     }
 
-    // 로봇 얼굴
-    if (cfg.type === "robot") {
-      var rh = slab(0.46 * s, 0.34 * s, 0.4 * s, 0.08, bodyMat);
-      rh.position.y = 0.22 * s; headG.add(rh);
-      var face = new T.Mesh(new T.PlaneGeometry(0.3 * s, 0.2 * s), new T.MeshBasicMaterial({
-        map: canvasTex(160, 100, function (c, w, h) {
-          c.fillStyle = "#13202F"; c.fillRect(0, 0, w, h);
-          c.strokeStyle = rgbCss(cfg.accent); c.lineWidth = 5;
-          c.beginPath(); c.moveTo(18, 62); c.lineTo(46, 42); c.lineTo(70, 54); c.lineTo(102, 24); c.lineTo(138, 30); c.stroke();
-          c.fillStyle = rgbCss(cfg.accent); c.beginPath(); c.arc(30, 24, 5, 0, Math.PI * 2); c.fill();
-          c.beginPath(); c.arc(128, 74, 5, 0, Math.PI * 2); c.fill();
+    /* ── 종류별 몸통·얼굴 ─────────────────── */
+
+    if (cfg.look === "pickle") {
+      /* 초록 피클 크리터 — 양옆 큰 깃털 귀 + 파란 입술 + 새싹 */
+      upper.add(ball(0.33 * s, furMat, 0, 0.34, 0, 1, 1.05, 0.96));
+      upper.add(ball(0.24 * s, bellyMat, 0, 0.31, 0.14, 0.95, 1.02, 0.55));
+      headG.add(ball(0.3 * s, furMat, 0, 0.2 * s, 0));
+      [-1, 1].forEach(function (sd) {
+        var ear = ball(0.17 * s, pm(0x69BE80), sd * 0.26 * s, 0.3 * s, -0.01, 0.5, 1.4, 0.34);
+        ear.rotation.z = sd * -0.55;
+        ear.rotation.x = -0.16;
+        ear.userData.sway = sd * 1.2;
+        ear.userData.swayBase = sd * -0.55;
+        headG.add(ear);
+      });
+      eyes(0.245 * s, 0.292 * s, 0.085 * s, 0.115 * s);
+      var lip = new T.Mesh(new T.SphereGeometry(0.085 * s, 12, 9), new T.MeshBasicMaterial({ color: 0x6FB8F2 }));
+      lip.position.set(0, 0.12 * s, 0.305 * s);
+      lip.scale.set(1.35, 0.55, 0.4);
+      headG.add(lip);
+      blush(-0.2 * s, 0.175 * s, 0.295 * s, 0.05 * s);
+      blush(0.2 * s, 0.175 * s, 0.295 * s, 0.05 * s);
+      headG.add(cylinder(0.014 * s, 0.014 * s, 0.14 * s, 6, pm(0x4F9A5E), 0, 0.52 * s, 0));
+      var lf1 = ball(0.085 * s, pm(0x77C98C), 0.07 * s, 0.58 * s, 0, 1.35, 0.45, 0.8);
+      lf1.rotation.z = -0.5; headG.add(lf1);
+      var lf2 = ball(0.07 * s, pm(0x5AA86A), -0.06 * s, 0.55 * s, 0.01, 1.25, 0.42, 0.7);
+      lf2.rotation.z = 0.55; headG.add(lf2);
+
+    } else if (cfg.look === "cat") {
+      /* 네이비 후드 고양이 — 뾰족 귀 + 방패 배지 + 수염 + 꼬리 */
+      upper.add(ball(0.36 * s, pm(0x27324C), 0, 0.33, -0.07, 1.12, 1.14, 1.02));
+      upper.add(ball(0.3 * s, furMat, 0, 0.36, 0.04, 1, 1.02, 0.94));
+      upper.add(ball(0.19 * s, bellyMat, 0, 0.34, 0.18, 0.85, 0.95, 0.45));
+      var shield = panel(0.15 * s, 0.17 * s, 0.03, 0.045, pm(cfg.accent));
+      shield.position.set(0, 0.4 * s, 0.265 * s);
+      upper.add(shield);
+      var ck1 = box(0.022 * s, 0.058 * s, 0.014, whiteMat, -0.016 * s, 0.395 * s, 0.283 * s);
+      ck1.rotation.z = -0.62; upper.add(ck1);
+      var ck2 = box(0.022 * s, 0.1 * s, 0.014, whiteMat, 0.02 * s, 0.396 * s, 0.283 * s);
+      ck2.rotation.z = 0.5; upper.add(ck2);
+      var tail = ball(0.1 * s, pm(0x27324C), 0, 0.3 * s, -0.36 * s, 1, 1, 1.7);
+      tail.rotation.x = -0.55; upper.add(tail);
+      headG.add(ball(0.34 * s, pm(0x27324C), 0, 0.22 * s, -0.07, 1.06, 1.08, 1.0));
+      headG.add(ball(0.285 * s, furMat, 0, 0.2 * s, 0.03 * s));
+      [-1, 1].forEach(function (sd) {
+        var eOut = cone(0.11 * s, 0.28 * s, pm(0x27324C), sd * 0.17 * s, 0.54 * s, -0.02 * s, 4);
+        eOut.rotation.z = sd * -0.2; eOut.rotation.y = Math.PI / 4; headG.add(eOut);
+        var eIn = cone(0.06 * s, 0.15 * s, pm(0xF0B8C8), sd * 0.17 * s, 0.52 * s, 0.02 * s, 4);
+        eIn.rotation.z = sd * -0.2; eIn.rotation.y = Math.PI / 4; headG.add(eIn);
+      });
+      eyes(0.245 * s, 0.305 * s, 0.08 * s, 0.11 * s);
+      headG.add(ball(0.032 * s, pm(0xF0B8C8), 0, 0.17 * s, 0.335 * s, 1.3, 0.9, 0.8));
+      smile(0.12 * s, 0.325 * s, 0.03 * s);
+      [-1, 1].forEach(function (sd) {
+        [-0.035, 0.01, 0.055].forEach(function (dy) {
+          var wh = box(0.11 * s, 0.006 * s, 0.006 * s, whiteMat, sd * 0.235 * s, (0.17 + dy) * s, 0.3 * s);
+          wh.rotation.z = sd * (0.1 - dy * 1.6);
+          headG.add(wh);
+        });
+      });
+
+    } else if (cfg.look === "fox") {
+      /* 주황·코랄 여우 — 큰 귀 + 흰 꼬리 + 반테 안경 */
+      upper.add(ball(0.31 * s, furMat, 0, 0.34, 0, 1, 1.05, 0.95));
+      upper.add(ball(0.2 * s, bellyMat, 0, 0.32, 0.16, 0.9, 1.0, 0.5));
+      var tailG = new T.Group();
+      tailG.position.set(0, 0.26 * s, -0.24 * s);
+      var tl = ball(0.13 * s, furMat, 0, 0.14 * s, -0.14 * s, 1.0, 1.1, 1.9);
+      tl.rotation.x = 0.6; tailG.add(tl);
+      tailG.add(ball(0.095 * s, pm(0xFCEEDD), 0, 0.3 * s, -0.34 * s, 1, 1, 1.05));
+      upper.add(tailG);
+      headG.add(ball(0.29 * s, furMat, 0, 0.2 * s, 0));
+      headG.add(ball(0.15 * s, bellyMat, 0, 0.13 * s, 0.21 * s, 1.2, 0.8, 0.9));
+      headG.add(ball(0.045 * s, darkMat, 0, 0.175 * s, 0.345 * s, 1.2, 0.9, 0.9));
+      smile(0.085 * s, 0.335 * s, 0.028 * s);
+      eyes(0.28 * s, 0.285 * s, 0.075 * s, 0.115 * s);
+      [-1, 1].forEach(function (sd) {
+        var e = cone(0.13 * s, 0.32 * s, furMat, sd * 0.18 * s, 0.47 * s, 0, 10);
+        e.rotation.z = sd * -0.22; headG.add(e);
+        var ei = cone(0.07 * s, 0.18 * s, pm(0xF6C9A8), sd * 0.18 * s, 0.46 * s, 0.055 * s, 9);
+        ei.rotation.z = sd * -0.22; headG.add(ei);
+        var tip = cone(0.055 * s, 0.1 * s, pm(0x5C3A28), sd * 0.24 * s, 0.62 * s, 0, 9);
+        tip.rotation.z = sd * -0.22; headG.add(tip);
+      });
+      var gl = ringMesh(0.095 * s, 0.011 * s, pm(0x8A5A3C), 0.115 * s, 0.285 * s, 0.305 * s);
+      headG.add(gl);
+      var garm = box(0.15 * s, 0.014 * s, 0.014 * s, pm(0x8A5A3C), 0.23 * s, 0.295 * s, 0.2 * s);
+      garm.rotation.y = -0.55; headG.add(garm);
+      blush(-0.2 * s, 0.16 * s, 0.285 * s, 0.05 * s);
+      blush(0.2 * s, 0.16 * s, 0.285 * s, 0.05 * s);
+
+    } else if (cfg.look === "owl") {
+      /* 짙은 남색 올빼미 — 얼굴 원판 + 귀 깃 + 헤드셋 */
+      upper.add(ball(0.33 * s, furMat, 0, 0.34, 0, 1, 1.12, 0.95));
+      var fr, fc;
+      for (fr = 0; fr < 3; fr++) {
+        for (fc = 0; fc < 3; fc++) {
+          upper.add(ball(0.06 * s, pm(0xF4E6CE), (fc - 1) * 0.095 * s, (0.24 + fr * 0.085) * s, (0.235 - fr * 0.02) * s, 1.25, 0.68, 0.5));
+        }
+      }
+      headG.add(ball(0.3 * s, furMat, 0, 0.2 * s, 0));
+      [-1, 1].forEach(function (sd) {
+        headG.add(ball(0.135 * s, pm(0xF4E6CE), sd * 0.13 * s, 0.22 * s, 0.245 * s, 1, 1, 0.45));
+      });
+      eyes(0.22 * s, 0.302 * s, 0.072 * s, 0.13 * s, { white: pm(0xFDF7EC) });
+      beakFwd(0.12 * s, 0.055 * s, 0.125 * s, 0.325 * s, 0xEBA24E);
+      [-1, 1].forEach(function (sd) {
+        var tf = cone(0.055 * s, 0.2 * s, furMat, sd * 0.245 * s, 0.5 * s, -0.02 * s, 8);
+        tf.rotation.z = sd * -0.5; headG.add(tf);
+      });
+      var band = new T.Mesh(new T.TorusGeometry(0.3 * s, 0.022 * s, 7, 22, Math.PI), pm(0x7E8AB8));
+      band.position.set(0, 0.2 * s, 0);
+      headG.add(band);
+      [-1, 1].forEach(function (sd) {
+        var cup = cylinder(0.072 * s, 0.072 * s, 0.05 * s, 12, pm(0x7E8AB8), sd * 0.3 * s, 0.2 * s, 0);
+        cup.rotation.z = Math.PI / 2; headG.add(cup);
+        var cupIn = cylinder(0.045 * s, 0.045 * s, 0.02 * s, 10, pm(cfg.accent), sd * 0.33 * s, 0.2 * s, 0);
+        cupIn.rotation.z = Math.PI / 2; headG.add(cupIn);
+      });
+      var boom = box(0.018 * s, 0.018 * s, 0.15 * s, pm(0x7E8AB8), 0.25 * s, 0.11 * s, 0.16 * s);
+      boom.rotation.x = -0.45; headG.add(boom);
+      headG.add(ball(0.032 * s, pm(0x7E8AB8), 0.25 * s, 0.08 * s, 0.235 * s));
+
+    } else if (cfg.look === "bunny") {
+      /* 라벤더·스카이 토끼 — 아주 긴 귀 + 별 머리핀 + 솜꼬리 */
+      upper.add(ball(0.31 * s, furMat, 0, 0.34, 0, 1, 1.05, 0.95));
+      upper.add(ball(0.21 * s, bellyMat, 0, 0.33, 0.15, 0.9, 1.0, 0.5));
+      upper.add(ball(0.11 * s, pm(0xFDF6FF), 0, 0.28 * s, -0.31 * s, 1, 1, 1.1));
+      headG.add(ball(0.29 * s, furMat, 0, 0.2 * s, 0));
+      [-1, 1].forEach(function (sd) {
+        var ear = ball(0.08 * s, furMat, sd * 0.12 * s, 0.52 * s, -0.01, 0.9, 3.0, 0.6);
+        ear.rotation.z = sd * 0.16; ear.rotation.x = -0.1;
+        ear.userData.sway = sd * 2.1; ear.userData.swayBase = sd * 0.16;
+        headG.add(ear);
+        var inner = ball(0.05 * s, pm(0xF7C6DE), sd * 0.12 * s, 0.54 * s, 0.038 * s, 0.85, 2.7, 0.45);
+        inner.rotation.z = sd * 0.16; inner.rotation.x = -0.1;
+        headG.add(inner);
+      });
+      eyes(0.245 * s, 0.292 * s, 0.08 * s, 0.11 * s);
+      headG.add(ball(0.032 * s, pm(0xE88FA8), 0, 0.15 * s, 0.305 * s, 1.2, 0.85, 0.8));
+      smile(0.1 * s, 0.305 * s, 0.026 * s);
+      var st = starMesh(0.085 * s, pm(cfg.deco));
+      st.position.set(0.2 * s, 0.36 * s, 0.16 * s);
+      st.rotation.z = -0.3; st.rotation.x = -0.2;
+      headG.add(st);
+      blush(-0.2 * s, 0.16 * s, 0.285 * s, 0.05 * s);
+      blush(0.2 * s, 0.16 * s, 0.285 * s, 0.05 * s);
+
+    } else if (cfg.look === "bear") {
+      /* 크림·민트 곰돌이 — 둥근 귀 + 큰 동글이 안경 + 메모패드 */
+      upper.add(ball(0.34 * s, furMat, 0, 0.34, 0, 1, 1.03, 0.95));
+      upper.add(ball(0.22 * s, bellyMat, 0, 0.32, 0.15, 0.9, 0.95, 0.5));
+      headG.add(ball(0.31 * s, furMat, 0, 0.2 * s, 0));
+      [-1, 1].forEach(function (sd) {
+        headG.add(ball(0.11 * s, furMat, sd * 0.235 * s, 0.42 * s, -0.02, 1, 1, 0.8));
+        headG.add(ball(0.06 * s, pm(cfg.deco), sd * 0.235 * s, 0.43 * s, 0.035, 1, 1, 0.6));
+      });
+      headG.add(ball(0.16 * s, pm(0xFFF8EC), 0, 0.13 * s, 0.235 * s, 1.1, 0.8, 0.75));
+      headG.add(ball(0.05 * s, darkMat, 0, 0.18 * s, 0.35 * s, 1.3, 1, 0.9));
+      smile(0.085 * s, 0.335 * s, 0.038 * s);
+      eyes(0.265 * s, 0.305 * s, 0.072 * s, 0.12 * s);
+      [-1, 1].forEach(function (sd) {
+        headG.add(ringMesh(0.1 * s, 0.012 * s, pm(0x8C6A4A), sd * 0.12 * s, 0.265 * s, 0.322 * s));
+      });
+      headG.add(box(0.05 * s, 0.013 * s, 0.013 * s, pm(0x8C6A4A), 0, 0.27 * s, 0.322 * s));
+      var padB = box(0.15 * s, 0.19 * s, 0.025 * s, whiteMat, 0.03 * s, -0.36 * s, 0.05 * s);
+      padB.rotation.x = -0.25; arms[1].add(padB);
+      var ln;
+      for (ln = 0; ln < 3; ln++) {
+        var line = box(0.1 * s, 0.011 * s, 0.01 * s, pm(0xC9B8A2), 0.03 * s, (-0.42 + ln * 0.045) * s, 0.07 * s);
+        arms[1].add(line);
+      }
+
+    } else if (cfg.look === "chick") {
+      /* 노란 병아리/오리 — 오렌지 부리 + 머리 새싹 + 꼬리 깃 */
+      upper.add(ball(0.35 * s, furMat, 0, 0.33, 0, 1, 1.02, 0.98));
+      upper.add(ball(0.25 * s, bellyMat, 0, 0.3, 0.15, 0.95, 0.95, 0.5));
+      [-0.09, 0, 0.09].forEach(function (tx) {
+        var f = cone(0.05 * s, 0.17 * s, pm(cfg.accent), tx * s, 0.42 * s, -0.31 * s, 8);
+        f.rotation.x = -1.05; upper.add(f);
+      });
+      headG.add(ball(0.3 * s, furMat, 0, 0.18 * s, 0));
+      beadEyes(0.24 * s, 0.29 * s, 0.05 * s, 0.115 * s);
+      headG.add(ball(0.105 * s, pm(0xF09B3C), 0, 0.15 * s, 0.315 * s, 1.15, 0.42, 0.75));
+      headG.add(ball(0.09 * s, pm(0xE08A2C), 0, 0.115 * s, 0.31 * s, 1.1, 0.32, 0.7));
+      headG.add(cylinder(0.012 * s, 0.012 * s, 0.1 * s, 6, pm(0x5AA86A), 0, 0.46 * s, 0));
+      var lf = ball(0.07 * s, pm(cfg.deco), 0.05 * s, 0.52 * s, 0, 1.4, 0.42, 0.7);
+      lf.rotation.z = -0.5; headG.add(lf);
+      var lf2 = ball(0.055 * s, pm(0x66B85A), -0.05 * s, 0.5 * s, 0, 1.3, 0.4, 0.65);
+      lf2.rotation.z = 0.5; headG.add(lf2);
+      blush(-0.19 * s, 0.185 * s, 0.288 * s, 0.045 * s);
+      blush(0.19 * s, 0.185 * s, 0.288 * s, 0.045 * s);
+
+    } else if (cfg.look === "puppy") {
+      /* 파스텔 핑크 강아지 — 처진 귀 + 베레모 + 붓 */
+      upper.add(ball(0.32 * s, furMat, 0, 0.34, 0, 1, 1.04, 0.95));
+      upper.add(ball(0.2 * s, bellyMat, 0, 0.32, 0.16, 0.9, 0.95, 0.5));
+      headG.add(ball(0.3 * s, furMat, 0, 0.2 * s, 0));
+      [-1, 1].forEach(function (sd) {
+        var ear = ball(0.11 * s, pm(cfg.accent), sd * 0.28 * s, 0.23 * s, -0.01, 0.72, 1.95, 0.6);
+        ear.rotation.z = sd * 0.28;
+        ear.userData.sway = sd * 2.6; ear.userData.swayBase = sd * 0.28;
+        headG.add(ear);
+      });
+      headG.add(ball(0.15 * s, pm(0xFFF4F6), 0, 0.12 * s, 0.235 * s, 1.1, 0.8, 0.8));
+      headG.add(ball(0.05 * s, darkMat, 0, 0.175 * s, 0.35 * s, 1.2, 0.9, 0.9));
+      headG.add(ball(0.05 * s, pm(0xEE8FA6), 0, 0.065 * s, 0.315 * s, 1, 1.1, 0.45));
+      eyes(0.255 * s, 0.3 * s, 0.075 * s, 0.115 * s);
+      var beret = ball(0.24 * s, pm(0xB7577E), 0.02 * s, 0.43 * s, -0.03, 1.15, 0.5, 1.05);
+      beret.rotation.z = -0.2; headG.add(beret);
+      headG.add(cylinder(0.022 * s, 0.022 * s, 0.055 * s, 6, pm(0xB7577E), 0.04 * s, 0.52 * s, -0.03));
+      var tailG2 = new T.Group();
+      tailG2.position.set(0, 0.3 * s, -0.29 * s);
+      tailG2.userData.spin = true;
+      var tball = ball(0.07 * s, furMat, 0, 0.02 * s, -0.09, 1, 1, 1.5);
+      tailG2.add(tball);
+      upper.add(tailG2);
+      var brush = new T.Group();
+      brush.position.set(0.02 * s, -0.35 * s, 0.06 * s);
+      brush.rotation.x = -0.45;
+      brush.add(cylinder(0.016 * s, 0.013 * s, 0.26 * s, 6, pm(0xB98752), 0, 0.02 * s, 0));
+      brush.add(ball(0.034 * s, pm(cfg.deco), 0, 0.17 * s, 0, 1, 1.5, 1));
+      arms[1].add(brush);
+
+    } else if (cfg.look === "penguin") {
+      /* 차콜·골드 펭귄 — 흰 얼굴 + 미니 왕관 + 빨간 넥타이 */
+      upper.add(ball(0.3 * s, furMat, 0, 0.34, 0, 1, 1.12, 0.95));
+      upper.add(ball(0.23 * s, pm(0xFFFFFF), 0, 0.33, 0.13, 0.95, 1.08, 0.62));
+      upper.add(ball(0.045 * s, pm(cfg.deco), 0, 0.47 * s, 0.255 * s, 1, 0.9, 0.7));
+      var tie = cone(0.062 * s, 0.17 * s, pm(cfg.deco), 0, 0.37 * s, 0.27 * s, 3);
+      tie.rotation.z = Math.PI; tie.rotation.y = Math.PI / 6;
+      upper.add(tie);
+      headG.add(ball(0.29 * s, furMat, 0, 0.2 * s, 0));
+      headG.add(ball(0.16 * s, pm(0xFFFFFF), -0.07 * s, 0.2 * s, 0.205 * s, 1, 1.05, 0.55));
+      headG.add(ball(0.16 * s, pm(0xFFFFFF), 0.07 * s, 0.2 * s, 0.205 * s, 1, 1.05, 0.55));
+      eyes(0.235 * s, 0.3 * s, 0.058 * s, 0.095 * s);
+      beakFwd(0.13 * s, 0.055 * s, 0.145 * s, 0.325 * s, 0xE8902E);
+      headG.add(cylinder(0.145 * s, 0.155 * s, 0.075 * s, 14, pm(cfg.accent), 0, 0.5 * s, 0));
+      var ck;
+      for (ck = 0; ck < 5; ck++) {
+        var ca = ck / 5 * Math.PI * 2;
+        headG.add(cone(0.035 * s, 0.095 * s, pm(cfg.accent), Math.sin(ca) * 0.135 * s, 0.58 * s, Math.cos(ca) * 0.135 * s, 6));
+      }
+      headG.add(ball(0.025 * s, pm(0xD8483F), 0, 0.47 * s, 0.155 * s));
+      blush(-0.19 * s, 0.19 * s, 0.29 * s, 0.04 * s);
+      blush(0.19 * s, 0.19 * s, 0.29 * s, 0.04 * s);
+
+    } else if (cfg.look === "cube") {
+      /* 국장봇 — 미니 큐브 로봇 + 태극 배지 + 스프링 안테나 */
+      var bd = slab(0.5 * s, 0.38 * s, 0.4 * s, 0.12, furMat);
+      bd.position.y = 0.36; upper.add(bd);
+      upper.add(box(0.26 * s, 0.05 * s, 0.02, pm(cfg.accent), 0, 0.29 * s, 0.245 * s));
+      var badge = new T.Mesh(new T.CircleGeometry(0.075 * s, 20), new T.MeshBasicMaterial({ map: taegukTex(), transparent: true }));
+      badge.position.set(0, 0.42 * s, 0.248 * s);
+      upper.add(badge);
+      [-1, 1].forEach(function (sd) {
+        upper.add(ball(0.075 * s, pm(cfg.accent), sd * 0.28 * s, 0.5 * s, 0, 1, 0.8, 1));
+      });
+      var hd = slab(0.46 * s, 0.34 * s, 0.38 * s, 0.1, furMat);
+      hd.position.y = 0.24 * s; headG.add(hd);
+      var face = new T.Mesh(new T.PlaneGeometry(0.34 * s, 0.23 * s), new T.MeshBasicMaterial({
+        map: canvasTex(192, 130, function (c, w, h) {
+          c.fillStyle = "#111E2E"; c.fillRect(0, 0, w, h);
+          c.fillStyle = rgbCss(cfg.eye);
+          c.beginPath(); c.arc(w * 0.29, h * 0.4, 13, 0, Math.PI * 2); c.fill();
+          c.beginPath(); c.arc(w * 0.71, h * 0.4, 13, 0, Math.PI * 2); c.fill();
+          c.fillStyle = "#FFFFFF";
+          c.beginPath(); c.arc(w * 0.29 + 4, h * 0.4 - 4, 4.5, 0, Math.PI * 2); c.fill();
+          c.beginPath(); c.arc(w * 0.71 + 4, h * 0.4 - 4, 4.5, 0, Math.PI * 2); c.fill();
+          c.strokeStyle = rgbCss(cfg.eye); c.lineWidth = 5; c.lineCap = "round";
+          c.beginPath(); c.arc(w * 0.5, h * 0.6, 15, 0.2 * Math.PI, 0.8 * Math.PI); c.stroke();
         })
       }));
-      face.position.set(0, 0.23 * s, 0.205 * s); headG.add(face);
-      headG.add(cylinder(0.012 * s, 0.012 * s, 0.16 * s, 6, mat(0x8C99AA), 0.12 * s, 0.44 * s, 0));
-      headG.add(sphere(0.03 * s, new T.MeshBasicMaterial({ color: cfg.accent }), 0.12 * s, 0.53 * s, 0));
+      face.position.set(0, 0.24 * s, 0.234 * s);
+      headG.add(face);
+      [-1, 1].forEach(function (sd) {
+        headG.add(box(0.055 * s, 0.13 * s, 0.13 * s, pm(cfg.accent), sd * 0.245 * s, 0.24 * s, 0));
+      });
+      for (var seg = 0; seg < 3; seg++) {
+        var sp = cylinder(0.009 * s, 0.009 * s, 0.055 * s, 5, metalMat, (seg % 2 ? 0.018 : -0.018) * s, (0.46 + seg * 0.045) * s, 0);
+        sp.rotation.z = (seg % 2 ? -0.55 : 0.55);
+        headG.add(sp);
+      }
+      headG.add(ball(0.035 * s, new T.MeshBasicMaterial({ color: cfg.eye }), 0, 0.62 * s, 0));
+
+    } else if (cfg.look === "capsule") {
+      /* 미장봇 — 캡슐형 블루/화이트 로봇 + 별 문양 + 쌍안테나 */
+      upper.add(cylinder(0.23 * s, 0.23 * s, 0.3 * s, 18, furMat, 0, 0.32 * s, 0));
+      upper.add(ball(0.23 * s, furMat, 0, 0.47 * s, 0, 1, 0.78, 1));
+      upper.add(ball(0.23 * s, furMat, 0, 0.19 * s, 0, 1, 0.78, 1));
+      upper.add(cylinder(0.235 * s, 0.235 * s, 0.055 * s, 18, pm(cfg.accent), 0, 0.3 * s, 0));
+      var sts = starMesh(0.08 * s, pm(cfg.deco));
+      sts.position.set(0, 0.38 * s, 0.235 * s);
+      upper.add(sts);
+      headG.add(ball(0.245 * s, furMat, 0, 0.2 * s, 0));
+      // 곡면 바이저 (머리에 붙는 스크린)
+      headG.add(ball(0.19 * s, pm(0x152B44), 0, 0.205 * s, 0.115 * s, 1.0, 0.7, 0.75));
+      [-1, 1].forEach(function (sd) {
+        headG.add(ball(0.036 * s, new T.MeshBasicMaterial({ color: cfg.eye }), sd * 0.068 * s, 0.228 * s, 0.245 * s));
+        headG.add(ball(0.014 * s, new T.MeshBasicMaterial({ color: 0xFFFFFF }), sd * 0.068 * s - 0.012 * s, 0.238 * s, 0.262 * s));
+      });
+      var csm = new T.Mesh(new T.TorusGeometry(0.032 * s, 0.008 * s, 5, 10, Math.PI), new T.MeshBasicMaterial({ color: cfg.eye }));
+      csm.rotation.z = Math.PI; csm.position.set(0, 0.175 * s, 0.252 * s);
+      headG.add(csm);
+      [-1, 1].forEach(function (sd) {
+        var rod = cylinder(0.01 * s, 0.01 * s, 0.22 * s, 6, metalMat, sd * 0.13 * s, 0.42 * s, 0);
+        rod.rotation.z = sd * -0.38; headG.add(rod);
+        var tipB = ball(0.036 * s, new T.MeshBasicMaterial({ color: sd < 0 ? cfg.accent : cfg.deco }), sd * 0.21 * s, 0.53 * s, 0);
+        headG.add(tipB);
+      });
+
+    } else if (cfg.look === "coin") {
+      /* 코인봇 — 둥근 골드 로봇 + 동전 엠블럼 + 헤일로 링 + LED 눈 */
+      upper.add(ball(0.31 * s, furMat, 0, 0.34, 0, 1, 1.02, 0.97));
+      var coinC = new T.Mesh(new T.CylinderGeometry(0.095 * s, 0.095 * s, 0.02 * s, 18), new T.MeshBasicMaterial({ map: coinTex() }));
+      coinC.position.set(0, 0.36 * s, 0.29 * s);
+      coinC.rotation.x = Math.PI / 2;
+      upper.add(coinC);
+      upper.add(box(0.22 * s, 0.03 * s, 0.02, pm(cfg.accent), 0, 0.24 * s, 0.24 * s));
+      headG.add(ball(0.27 * s, furMat, 0, 0.2 * s, 0));
+      headG.add(ball(0.2 * s, pm(0x2B2A33), 0, 0.22 * s, 0.13 * s, 1.03, 0.92, 0.6));
+      [-1, 1].forEach(function (sd) {
+        var led = new T.Mesh(new T.CircleGeometry(0.058 * s, 16), new T.MeshBasicMaterial({ color: cfg.eye }));
+        led.position.set(sd * 0.085 * s, 0.245 * s, 0.272 * s);
+        headG.add(led);
+        var led2 = new T.Mesh(new T.CircleGeometry(0.024 * s, 12), new T.MeshBasicMaterial({ color: 0xFFFFFF }));
+        led2.position.set(sd * 0.085 * s - 0.018 * s, 0.262 * s, 0.276 * s);
+        headG.add(led2);
+      });
+      var ms = new T.Mesh(new T.TorusGeometry(0.035 * s, 0.009 * s, 5, 10, Math.PI), new T.MeshBasicMaterial({ color: cfg.eye }));
+      ms.rotation.z = Math.PI; ms.position.set(0, 0.17 * s, 0.27 * s);
+      headG.add(ms);
+      [-1, 1].forEach(function (sd) {
+        var bolt = cylinder(0.045 * s, 0.045 * s, 0.05 * s, 8, pm(cfg.accent), sd * 0.27 * s, 0.22 * s, 0);
+        bolt.rotation.z = Math.PI / 2; headG.add(bolt);
+      });
+      var halo = new T.Mesh(new T.TorusGeometry(0.2 * s, 0.021 * s, 7, 24), new T.MeshBasicMaterial({ color: 0xFFE08A }));
+      halo.position.set(0, 0.56 * s, 0);
+      halo.rotation.x = Math.PI / 2 - 0.32;
+      halo.userData.spin = true;
+      headG.add(halo);
     }
 
-    // 타입별 액세서리
-    if (cfg.type === "pickle") {
-      var stem = cylinder(0.012, 0.012, 0.12, 6, mat(0x4F9A5E), 0, 0.48 * s, 0);
-      headG.add(stem);
-      var leaf1 = sphere(0.09 * s, mat(0x6FBE7C), 0.06 * s, 0.54 * s, 0, 1.4, 0.4, 0.8);
-      leaf1.rotation.z = -0.5; headG.add(leaf1);
-      var leaf2 = sphere(0.07 * s, mat(0x5AA86A), -0.06 * s, 0.51 * s, 0.02, 1.3, 0.4, 0.7);
-      leaf2.rotation.z = 0.6; headG.add(leaf2);
-      // 동글 안경
-      var gl = mesh(new T.TorusGeometry(0.07 * s, 0.008 * s, 5, 14), mat(0x4A3A2E), -0.1 * s, 0.24 * s, 0.28 * s);
-      headG.add(gl);
-      var gl2 = gl.clone(); gl2.position.x = 0.1 * s; headG.add(gl2);
-    } else if (cfg.type === "brain") {
-      headG.add(cylinder(0.01, 0.01, 0.18 * s, 5, mat(0x7F93A8), 0, 0.5 * s, 0));
-      headG.add(sphere(0.045 * s, new T.MeshBasicMaterial({ color: 0x8FE9FF }), 0, 0.6 * s, 0));
-      for (var i = 0; i < 4; i++) {
-        var bump = sphere(0.09 * s, mat(0x9FD8E2), Math.sin(i * 1.7) * 0.12 * s, (0.36 + (i % 2) * 0.04) * s, Math.cos(i * 1.7) * 0.12 * s, 1, 0.7, 1);
-        headG.add(bump);
-      }
-    } else if (cfg.type === "star") {
-      var stShape = new T.Shape();
-      for (var k = 0; k < 10; k++) {
-        var ang = -Math.PI / 2 + k * Math.PI / 5;
-        var rr = k % 2 ? 0.05 : 0.1;
-        var px = Math.cos(ang) * rr, py = Math.sin(ang) * rr;
-        k ? stShape.lineTo(px, py) : stShape.moveTo(px, py);
-      }
-      stShape.closePath();
-      var star = mesh(new T.ExtrudeGeometry(stShape, { depth: 0.02, bevelEnabled: false }), mat(0xC6A6E8), 0, 0.56 * s, 0);
-      headG.add(star);
-      headG.add(cylinder(0.008, 0.008, 0.13 * s, 5, mat(0xB7A0CF), 0, 0.48 * s, 0));
-    } else if (cfg.type === "balloon") {
-      headG.add(cylinder(0.008, 0.008, 0.06, 5, mat(0xB86A5A), 0, 0.5 * s, 0));
-      headG.add(sphere(0.035 * s, mat(0xD97C6C), 0, 0.53 * s, 0));
-      headG.add(sphere(0.012 * s, mat(0xFFFFFF), 0.1 * s, 0.3 * s, 0.27 * s));
-    } else if (cfg.type === "keyring") {
-      var ringM = mesh(new T.TorusGeometry(0.11 * s, 0.022 * s, 8, 18), mat(0xB7C2CE), 0, 0.54 * s, 0);
-      headG.add(ringM);
-      var tag = box(0.08 * s, 0.13 * s, 0.02, mat(0xF2C66D), 0.13 * s, 0.45 * s, 0.02);
-      headG.add(tag);
-    } else if (cfg.type === "crown") {
-      var band = cylinder(0.19 * s, 0.2 * s, 0.1, 16, mat(0xE3B85A), 0, 0.5 * s, 0);
-      headG.add(band);
-      for (var c2 = 0; c2 < 4; c2++) {
-        var a2 = c2 / 4 * Math.PI * 2;
-        var spike = mesh(new T.ConeGeometry(0.045 * s, 0.11 * s, 6), mat(0xE3B85A), Math.sin(a2) * 0.16 * s, 0.6 * s, Math.cos(a2) * 0.16 * s);
-        headG.add(spike);
-      }
-      g.scale.set(1.04, 1.04, 1.04);
-    }
-
-    // 크기
+    /* 크기 */
     g.scale.multiplyScalar(1.14);
     g.userData.height = 1.55;
     g.traverse(function (o) {
@@ -2649,6 +2946,9 @@
       chars.forEach(function (a) {
         a.root.traverse(function (o) {
           if (o.userData.spin) o.rotation.y += dt * 0.8;
+          if (o.userData.sway !== undefined && o.userData.swayBase !== undefined) {
+            o.rotation.z = o.userData.swayBase + Math.sin(now * 0.0016 + o.userData.sway) * 0.08;
+          }
         });
       });
       tickAcc += dt;
