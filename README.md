@@ -75,6 +75,7 @@ python3 tools/check_office.py      # 브라우저 렌더·콘솔 오류·자율 
 - **행동 규칙·확률**: `maybeBreak()`, `updateAgent()`, `kickoff()`
 - **현황 숫자·카드 내용**: `index.html`의 `PARTS` 객체 (2026-12-03 확인 값 기준)
 - **봇 상태**: `data/bot_status.json` (공개용 요약만)
+- **캐시**: `app/office3d.js`를 고치면 `index.html`의 `?v=` 값을 올려 주세요(브라우저 캐시 회피).
 
 ## 참고
 
