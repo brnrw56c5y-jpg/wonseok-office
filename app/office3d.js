@@ -501,7 +501,7 @@
   var ZONES = [
     { id: "dev", part: "hq", name: "개발팀", icon: "dev", color: COL.mint, edge: 0x96CCA9, sign: 0x4E9C79, rect: [-12.5, -9.45, -5.3, -4.55], signPos: [-8.9, 3.02, -6.9] },
     { id: "security", part: "queue", name: "보안·검증팀", icon: "security", color: COL.lilac, edge: 0xB0A0DC, sign: 0x8168B7, rect: [-4.85, -9.45, 0.45, -4.55], signPos: [-2.2, 3.12, -6.9] },
-    { id: "research", part: "gemini", name: "리서치팀", icon: "research", color: COL.peach, edge: 0xE5A87F, sign: 0xC47A4E, rect: [0.95, -9.45, 6.6, -4.55], signPos: [3.75, 2.96, -6.9] },
+    { id: "research", part: "gemini", name: "리서치팀", icon: "research", color: COL.peach, edge: 0xE5A87F, sign: 0xC47A4E, rect: [0.95, -9.45, 8.9, -4.55], signPos: [3.2, 2.96, -6.9] },
     { id: "content", part: "kmong", name: "부업·콘텐츠팀", icon: "content", color: COL.rose, edge: 0xE69BB6, sign: 0xB35C86, rect: [-12.5, -2.45, -7.3, 3.6], signPos: [-9.9, 2.9, 0.5] },
     { id: "trading", part: "trading", name: "매매·관제팀", icon: "trading", color: COL.sky, edge: 0x94BCD9, sign: 0x3F76A8, rect: [3.3, -3.25, 12.45, 2.55], signPos: [7.9, 3.2, 1.9] },
     { id: "lounge", part: "lounge", name: "휴게실", icon: "lounge", color: COL.butter, edge: 0xE9BE61, sign: 0xBA8A38, rect: [-6.7, 3.15, 0.75, 8.8], signPos: [-3.0, 3.35, 5.9] }
@@ -1133,6 +1133,39 @@
     globe.add(mesh(new T.TorusGeometry(0.155, 0.008, 5, 20), mat(0xE3C88D), 0, 0.26, 0).rotateX(Math.PI / 2));
     globe.position.set(5.9, 0.8, -8.2); scene.add(globe);
     scene.add(plant(6.35, -4.9, 0.7));
+    // 뮤즈 자리 (리서치팀 · 전략 리서치 데스크)
+    scene.add(desk(7.55, -5.9, 1.9, 0.85, 0, 0xF7EEE6));
+    scene.add(monitor(8.3, -6.25, Math.PI - 0.18, 0.78, 0.36, monitorTexture("chart", 9)));
+    scene.add(laptop(6.95, -6.05, 0.45, monitorTexture("code", 9)));
+    scene.add(box(0.24, 0.03, 0.3, mat(0xEDE6FA), 8.15, 0.79, -5.55));
+    scene.add(cylinder(0.055, 0.048, 0.1, 12, mat(0xE4DDF6), 8.2, 0.815, -6.2));
+    scene.add(simpleChair(7.55, -6.75, 0, 0xE7DCF3));
+    blockers.push([6.55, -6.3, 8.55, -5.42]);
+    // 전략 보드 (뮤즈 옆 아이디어 판)
+    var stratTex = canvasTex(420, 300, function (c, cw, ch) {
+      c.fillStyle = "#FBF9FF"; c.fillRect(0, 0, cw, ch);
+      c.strokeStyle = "#E4DCF4"; c.lineWidth = 10; c.strokeRect(5, 5, cw - 10, ch - 10);
+      c.fillStyle = "#6E5AA8"; c.font = font(26, 800); c.fillText("STRATEGY MAP", 22, 44);
+      var notes = [["#E7DEF8", 24, 66, 108, 66], ["#D8F0E4", 146, 62, 96, 58], ["#FBEBC7", 256, 70, 116, 62],
+                   ["#F6DDE8", 34, 152, 122, 70], ["#DDECF8", 176, 146, 104, 64], ["#E9F3D8", 292, 150, 92, 70]];
+      notes.forEach(function (n) {
+        c.fillStyle = n[0]; c.fillRect(n[1], n[2], n[3], n[4]);
+        c.fillStyle = "rgba(94,82,132,.32)";
+        c.fillRect(n[1] + 10, n[2] + 14, n[3] - 26, 5);
+        c.fillRect(n[1] + 10, n[2] + 26, n[3] - 46, 4);
+      });
+      c.fillStyle = "#B3A7CD"; c.font = font(15, 700); c.fillText("부업 · 수익화 · 교차검증", 22, 284);
+    });
+    var strat = new T.Group();
+    strat.add(box(1.5, 1.15, 0.07, mat(0xEFEAF9), 0, 1.2, 0));
+    var stratFace = new T.Mesh(new T.PlaneGeometry(1.38, 1.02), new T.MeshBasicMaterial({ map: stratTex }));
+    stratFace.position.set(0, 1.2, 0.04); strat.add(stratFace);
+    strat.add(cylinder(0.022, 0.028, 0.64, 6, mat(0xC0B4D2), -0.55, 0.32, 0));
+    strat.add(cylinder(0.022, 0.028, 0.64, 6, mat(0xC0B4D2), 0.55, 0.32, 0));
+    strat.position.set(8.45, 0, -7.75); strat.rotation.y = -0.3;
+    scene.add(strat);
+    blockers.push([7.65, -8.05, 9.25, -7.45]);
+    scene.add(plant(8.55, -4.95, 0.62));
 
     /* ── 부업·콘텐츠팀 ───────────────────── */
     scene.add(desk(-10.2, 2.75, 3.2, 0.95, 0, 0xFBF0E8));
@@ -1731,6 +1764,7 @@
     { key: "gemini", name: "제미나이", role: "전략·리서치", look: "bunny", color: 0xD8C6F2, belly: 0xBFE4F8, accent: 0x8E6CC4, deco: 0xF7E7A4, eye: 0x3A2F4A, sc: 1.0, zone: "research", seat: [2.75, -6.5], yaw: 0, work: "✨ 분석 중", part: "gemini" },
     { key: "bui", name: "부이", role: "자료 조사", look: "bear", color: 0xF2E3C9, belly: 0xCBEBD9, accent: 0x8C6A4A, deco: 0x6FBF9A, eye: 0x3B2E22, sc: 1.05, zone: "research", seat: [4.85, -6.5], yaw: 0, work: "📚 리서치 중", part: "bui" },
     { key: "poly", name: "폴리", role: "이슈·팩트체크", look: "chick", color: 0xF7D75E, belly: 0xFDF2BE, accent: 0xF09B3C, deco: 0x7FC46A, eye: 0x2C2418, sc: 0.92, zone: "research", seat: [5.65, -7.6], yaw: 0, work: "🐤 팩트체크 중", part: "poly" },
+    { key: "muse", name: "뮤즈", role: "부업·수익화 리서치 · 전략 교차검증", look: "alpaca", color: 0xB9E3D2, belly: 0xF7F2FF, accent: 0x9B85D6, deco: 0xF2C46B, eye: 0x2F3A4C, sc: 0.98, zone: "research", seat: [7.55, -6.75], yaw: 0, work: "🔎 교차검증 중", part: "muse" },
     { key: "kiring", name: "키링", role: "문서·콘텐츠", look: "puppy", color: 0xF3B4C6, belly: 0xFDEBF0, accent: 0xD97C9B, deco: 0x8E6BD6, eye: 0x3A2A30, sc: 1.0, zone: "content", seat: [-10.2, 2.0], yaw: 0, work: "📝 정리 중", part: "kiring" },
     { key: "throne", name: "쓰론", role: "투자 분석", look: "penguin", color: 0x343B4A, belly: 0xFFFFFF, accent: 0xE8B44C, deco: 0xC9463F, eye: 0x141824, sc: 1.02, zone: "trading", seat: [11.0, 0.95], yaw: 0, work: "👑 공시 분석", part: "throne" },
     { key: "bot_kr", name: "국장봇", role: "국내 자동매매", look: "cube", bot: true, color: 0xEFF3F8, belly: 0xD7E1EC, accent: 0x3F7FB5, deco: 0xC9463F, eye: 0x3FC8FF, sc: 0.95, zone: "trading", seat: [5.4, 0.95], yaw: 0, work: "📈 시세 감시", part: "trading" },
@@ -2025,6 +2059,53 @@
       for (ln = 0; ln < 3; ln++) {
         var line = box(0.1 * s, 0.011 * s, 0.01 * s, pm(0xC9B8A2), 0.03 * s, (-0.42 + ln * 0.045) * s, 0.07 * s);
         arms[1].add(line);
+      }
+
+    } else if (cfg.look === "alpaca") {
+      /* 민트 알파카 — 긴 목 + 복슬 머리 + 라벤더 목도리 + 별 배지 */
+      upper.add(ball(0.33 * s, furMat, 0, 0.33, 0, 1, 1.02, 0.95));
+      upper.add(ball(0.22 * s, bellyMat, 0, 0.31, 0.15, 0.92, 0.96, 0.5));
+      upper.add(cylinder(0.115 * s, 0.17 * s, 0.34 * s, 12, furMat, 0, 0.55 * s, 0.02 * s));
+      var scarf = new T.Mesh(new T.TorusGeometry(0.148 * s, 0.05 * s, 8, 18), pm(cfg.accent));
+      scarf.position.set(0, 0.62 * s, 0.02 * s);
+      scarf.rotation.x = Math.PI / 2;
+      upper.add(scarf);
+      var scarfTail = ball(0.055 * s, pm(cfg.accent), 0.13 * s, 0.5 * s, 0.15 * s, 0.75, 1.55, 0.5);
+      scarfTail.rotation.z = 0.32; upper.add(scarfTail);
+      var museStar = starMesh(0.062 * s, pm(cfg.deco));
+      museStar.position.set(-0.17 * s, 0.37 * s, 0.26 * s); museStar.rotation.z = 0.2;
+      upper.add(museStar);
+      headG.position.y = 0.86 * s;
+      headG.add(ball(0.27 * s, furMat, 0, 0.17 * s, 0.01 * s, 1, 1.02, 0.98));
+      [[-0.1, 0.3, 0.05, 0.11], [0.09, 0.31, 0.04, 0.1], [0, 0.36, 0.02, 0.12],
+       [-0.15, 0.26, -0.06, 0.08], [0.15, 0.25, -0.05, 0.08]].forEach(function (f) {
+        headG.add(ball(f[3] * s, pm(0xDCF3E8), f[0] * s, f[1] * s, f[2] * s, 1.1, 0.85, 1.0));
+      });
+      /* 복슬 양털 모자 */
+      [[0, 0.395, 0.0, 0.145], [-0.125, 0.355, 0.035, 0.115], [0.125, 0.355, 0.035, 0.115],
+       [-0.09, 0.375, -0.1, 0.105], [0.095, 0.37, -0.095, 0.105], [0, 0.345, 0.135, 0.095],
+       [0, 0.36, -0.155, 0.09]].forEach(function (f) {
+        headG.add(ball(f[3] * s, pm(0xE8F8F0), f[0] * s, f[1] * s, f[2] * s, 1.05, 0.9, 1.0));
+      });
+      [-1, 1].forEach(function (sd) {
+        var ear2 = ball(0.052 * s, furMat, sd * 0.175 * s, 0.42 * s, -0.02, 0.8, 2.7, 0.6);
+        ear2.rotation.z = sd * -0.26;
+        ear2.userData.sway = sd * 1.8; ear2.userData.swayBase = sd * -0.26;
+        headG.add(ear2);
+        var earIn = ball(0.03 * s, pm(0xF2BFD6), sd * 0.175 * s, 0.43 * s, 0.0, 0.72, 2.2, 0.45);
+        earIn.rotation.z = sd * -0.26; headG.add(earIn);
+      });
+      headG.add(ball(0.115 * s, pm(0xFBF3E6), 0, 0.1 * s, 0.2 * s, 1.1, 0.78, 0.85));
+      headG.add(ball(0.032 * s, pm(0xE7A9BC), 0, 0.135 * s, 0.3 * s, 1.25, 0.8, 0.7));
+      headG.add(ball(0.026 * s, pm(0x9C818D), 0, 0.068 * s, 0.3 * s, 1.5, 0.5, 0.45));
+      eyes(0.225 * s, 0.24 * s, 0.078 * s, 0.108 * s);
+      blush(-0.185 * s, 0.155 * s, 0.235 * s, 0.045 * s);
+      blush(0.185 * s, 0.155 * s, 0.235 * s, 0.045 * s);
+      var museNote = box(0.13 * s, 0.16 * s, 0.022, whiteMat, 0.02 * s, -0.34 * s, 0.07 * s);
+      museNote.rotation.x = -0.3; arms[1].add(museNote);
+      var mn;
+      for (mn = 0; mn < 3; mn++) {
+        arms[1].add(box(0.085 * s, 0.01 * s, 0.008, pm(0xC8B6E0), 0.02 * s, (-0.4 + mn * 0.042) * s, 0.083 * s));
       }
 
     } else if (cfg.look === "chick") {

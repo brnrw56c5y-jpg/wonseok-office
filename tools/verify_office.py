@@ -5,7 +5,7 @@
   1) 필수 파일 존재
   2) index.html 구조(3D 캔버스·버블·구역 버튼·탭·관제 패널·팀 타일)
   3) 외부(CDN) 리소스 0건 — three.js도 저장소 안에서만
-  4) office3d.js 문법(esprima) · 캐릭터 11명 · 구역 6 + 가양
+  4) office3d.js 문법(esprima) · 캐릭터 13명 · 구역 6 + 가양
   5) 구역 버튼 ↔ 상세 카드(PARTS) 키 일치
   6) 민감정보 패턴 0건(전화·주민번호·계좌·이메일·차량번호·회사명/브랜드)
   7) data/bot_status.json 공개용(봇 8, 손익·포지션·키 없음)
@@ -46,13 +46,15 @@ def main():
     ):
         check(needle in html, "index.html 요소 누락: " + needle)
     check(html.count('role="tabpanel"') == 5, "탭 패널 5개 아님")
-    check(html.count("team-tile") >= 9, "팀 타일 9개 미만")
+    check(html.count("team-tile") >= 10, "팀 타일 10개 미만")
     check('data-part="poly"' in html, "폴리 타일 없음")
+    check('data-part="muse"' in html, "뮤즈 타일 없음")
+    check("뮤즈" in html, "뮤즈 정보 없음")
     check('name="viewport"' in html, "viewport 메타 없음")
     check("assets/vendor/three.min.js" in html, "three.js 로컬 로드 없음")
     check("app/office3d.js" in html, "office3d.js 로드 없음")
     check("wonseok-office" in html, "저장소 표기 없음")
-    notes.append("구조 — 3D 캔버스·버블·구역 7개·탭 5개·관제 패널·팀 타일 9개 확인")
+    notes.append("구조 — 3D 캔버스·버블·구역 7개·탭 5개·관제 패널·팀 타일 10개 확인")
 
     # 3) 외부 리소스
     ext = re.findall(r'<(?:script|img|iframe|source|video|audio|embed|object|link)[^>]+(?:src|href)\s*=\s*["\'](?:https?:)?//[^"\']+', html, re.I)
@@ -79,7 +81,8 @@ def main():
     check(js.count("key: \"bot_") == 3, "관제 로봇 3기 아님")
     check("var CREW = [" in js, "CREW 정의 없음")
     crew_block = js.split("var CREW = [", 1)[1].split("];", 1)[0]
-    check(crew_block.count("key:") == 12, "캐릭터 12명 아님: %d" % crew_block.count("key:"))
+    check(crew_block.count("key:") == 13, "캐릭터 13명 아님: %d" % crew_block.count("key:"))
+    check('key: "muse"' in crew_block and "뮤즈" in crew_block, "뮤즈 캐릭터 정의 없음")
     for z in ("dev", "security", "research", "trading", "content", "lounge"):
         check(("id: \"%s\"" % z) in js, "3D 구역 누락: " + z)
     for word in ("sofa", "coffee", "meet", "visit", "stretch", "home"):
@@ -89,12 +92,12 @@ def main():
     check("bot_status.json" in js, "봇 상태 연동 없음")
     check("tradeGlow" in js, "활성 봇 이펙트 없음")
     check("liveTeam" in js and "workBubble" in js, "팀 작업 현황 연동 없음")
-    notes.append("3D 구성 — 팀 6 + 휴게실 + 가양, 캐릭터 12명(AI 9 + 로봇 3), 이동·휴식·회의·방문 상태 머신")
+    notes.append("3D 구성 — 팀 6 + 휴게실 + 가양, 캐릭터 13명(AI 10 + 로봇 3), 이동·휴식·회의·방문 상태 머신")
 
     # 5) 구역 버튼 ↔ 상세 카드
     parts = set(re.findall(r"data-part=\"(\w+)\"", html))
     for key in parts:
-        if key in ("hq", "queue", "kiring", "gemini", "bui", "hark", "instinct", "throne", "trading", "kmong", "gayang", "lounge"):
+        if key in ("hq", "queue", "kiring", "gemini", "bui", "hark", "instinct", "throne", "poly", "muse", "trading", "kmong", "gayang", "lounge"):
             check(("    %s: {" % key) in html or ("%s: {" % key) in html, "PARTS 키 없음: " + key)
     check("window.officeShowDetail" in html, "3D 클릭 → 상세 연결 없음")
     notes.append("구역/캐릭터 클릭 → 상세 카드 연결 확인")

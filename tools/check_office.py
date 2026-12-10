@@ -64,7 +64,7 @@ def run():
         }""")
         check(info["gl"], "WebGL 컨텍스트 없음")
         check(info["w"] > 500 and info["h"] > 340, "데스크톱 캔버스 크기 이상: %s" % info)
-        check(info["bubbles"] == 12, "말풍선 12개 아님: %s" % info["bubbles"])
+        check(info["bubbles"] == 13, "말풍선 13개 아님: %s" % info["bubbles"])
         page.locator("#office3d").screenshot(path=os.path.join(SHOTS, "final_desktop_map.png"))
 
         # 자율 행동 — 6구간 표본에서 휴게실·커피·회의·복귀가 모두 나오는지
@@ -100,6 +100,15 @@ def run():
         page.wait_for_timeout(400)
         check("폴리" in page.inner_text("#partDetail"), "폴리 상세 카드 열기 실패")
         notes.append("팀 작업 현황 → 캐릭터 말풍선 · 폴리 카드 연결 확인")
+
+        # 뮤즈 자리 → 상세 카드 · 3D 클릭 좌표
+        muse_xy = page.evaluate("window.Office3D.pos('muse')")
+        check(bool(muse_xy), "뮤즈 화면 좌표 계산 실패")
+        page.click('.team-tile[data-part="muse"]')
+        page.wait_for_timeout(400)
+        muse_detail = page.inner_text("#partDetail")
+        check("뮤즈" in muse_detail and "교차검증" in muse_detail, "뮤즈 상세 카드 열기 실패")
+        notes.append("뮤즈 자리 카드 — 역할·셋톡 60분 주기 문구 확인")
 
         # 탭 전환 후 복귀
         page.click("#tab-kpi")
