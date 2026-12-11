@@ -920,11 +920,11 @@
 
         <article class="card item">
           <div class="item-top">
-            <h3>자동매매 8종 (실전 2 · 모의 6)</h3>
+            <h3>자동매매 <span id="bsMeetN">38</span>종 (실전 <span id="bsMeetLive">4</span> · 모의 <span id="bsMeetDry">34</span>)</h3>
             <span class="badge badge--green">가동 중</span>
           </div>
-          <p>오라클 VM에서 <b>NH 아침픽·업비트 4시간 스윙은 실전</b>, <b>NH 스윙·아침픽 모의·ETF 단타·리드-래그 스캘퍼·미장 RSI2·안전자산 로테이션 6종은 모의</b>로 돌아요. 손절·익절과 지수 급락 방어는 봇이 스스로 처리하고, 투입 규모 확대는 대표님 확인 후에만 해요.</p>
-          <div class="ask"><b>결정할 것</b> · 모의 6종은 표본이 쌓인 뒤 성적을 보고 실전 전환을 판단</div>
+          <p>1호기에서 <b>NH 아침픽·업비트 4h 스윙·NH 스윙·ETF 단타 40만 4종이 실전</b>, 나머지 <b>11종은 모의</b>(모의 랩 3 + 하락장 방어·4h D20 포함)로 돌아요. 2호기 dry-lab에는 <b>국장 16 · 코인 6 · 미장 1 = 23종 모의</b>가 있습니다. 손절·익절과 지수 급락 방어는 봇이 스스로 처리하고, 투입 규모 확대는 대표님 확인 후에만 해요.</p>
+          <div class="ask"><b>결정할 것</b> · 모의 <span id="bsMeetAsk">34</span>종은 표본이 쌓인 뒤 성적을 보고 실전 전환을 판단</div>
         </article>
 
         <article class="card item">
@@ -1112,16 +1112,16 @@
         <article class="card kpi">
           <div class="kpi-head">
             <div class="kpi-ico">📈</div>
-            <div><h3>자동매매 8종</h3><span>오라클 VM · 실전 2 / 모의 6</span></div>
+            <div><h3>자동매매 <span id="bsKpiN">38</span>종</h3><span id="bsKpiSub">1호기 15 · 2호기 23 · 실전 4 / 모의 34</span></div>
           </div>
-          <div class="kpi-big"><b>8</b><i>봇 · 실전 2 / 모의 6</i></div>
-          <div class="bar"><i style="width:25%"></i></div>
+          <div class="kpi-big"><b id="bsKpiBig">38</b><i>봇 · 실전 <span id="bsKpiLive">4</span> / 모의 <span id="bsKpiDry">34</span></i></div>
+          <div class="bar"><i id="bsKpiBar" style="width:11%"></i></div>
           <ul>
-            <li><span>실전</span><b>NH 아침픽 · 업비트 4시간</b></li>
-            <li><span>모의 국내</span><b>NH 스윙 · 아침픽 모의 · ETF 단타</b></li>
-            <li><span>모의 코인</span><b>리드-래그 스캘퍼</b></li>
-            <li><span>모의 해외</span><b>미장 RSI2</b></li>
-            <li><span>모의 안전</span><b>안전자산 로테이션</b></li>
+            <li><span>실전</span><b id="bsKpiLiveList">NH 아침픽 · 업비트 4h · NH 스윙 · ETF 단타 40만</b></li>
+            <li><span>1호기 모의</span><b id="bsKpiVm1">11종 · 방어 스위칭·4h D20 포함</b></li>
+            <li><span>2호기 국장</span><b id="bsKpiKr">16종</b></li>
+            <li><span>2호기 코인</span><b id="bsKpiCoin">6종</b></li>
+            <li><span>2호기 미장</span><b id="bsKpiUs">1종</b></li>
           </ul>
         </article>
 
@@ -1211,7 +1211,7 @@
 </div>
 
 <script src="assets/vendor/three.min.js"></script>
-<script src="app/office3d.js?v=20261210a"></script>
+<script src="app/office3d.js?v=20261211a"></script>
 <script>
 (function(){
   "use strict";
@@ -1420,20 +1420,19 @@
     },
     trading: {
       name: "트레이딩 룸",
-      role: "자동매매 8종 · 오라클 VM 관제",
+      role: "자동매매 38종 · 1호기 15 + 2호기 23 관제",
       icon: "📈",
-      badge: ["실전 2 · 모의 6", "green"],
-      stats: [["2", "실전 LIVE"], ["6", "모의 DRY"], ["24h", "서버 가동"]],
+      badge: ["실전 4 · 모의 34", "green"],
+      stats: [["4", "실전 LIVE"], ["34", "모의 DRY"], ["38", "봇 전체"]],
       now: [
-        "실전 — NH 아침픽(09:25 돌파 확인·당일 청산), 업비트 4시간 스윙(돌파·BTC 레짐)",
-        "모의 국내 — NH 스윙(60일 돌파·-6% 급락), 아침픽 관측(양봉반등·2% 익절), ETF 단타",
-        "모의 코인 — 리드-래그 스캘퍼(선후행·공개 시세만)",
-        "모의 해외·안전 — 미장 RSI2 과매도, 안전자산 로테이션(금·미채·달러·CD)",
+        "실전 4 — NH 아침픽·업비트 4h 스윙·NH 스윙·ETF 단타 40만",
+        "1호기 모의 11 — 아침픽 모의·ETF 모의·리드-래그·미장 RSI2·안전자산·BTC 게이트 + 모의 랩 3종 + 하락장 방어·4h D20",
+        "2호기 모의 23 — 국장 16 · 코인 6 · 미장 1 (dry-lab)",
         "실시간 손익·보유 수익률은 오피스 위 ‘📡 실시간 봇 관제’에서 확인"
       ],
       next: [
-        "실전 2종의 일일 손익·승률을 주간으로 정리",
-        "모의 6종은 표본이 쌓이기 전 실주문 금지",
+        "실전 4종의 일일 손익·승률을 주간으로 정리",
+        "모의 34종은 표본이 쌓이기 전 실주문 금지",
         "지수 급락·BTC 급락 방어 가드, 킬스위치 관찰 모드 유지"
       ]
     },
@@ -1534,8 +1533,48 @@
   var teamTiles = $all(".team-tile");
   var mapCard = $(".map-card");
 
+  /* ── 트레이딩 룸 카드 — bot_status.json 이 오면 숫자를 그것으로 다시 그린다 ── */
+  var BW = { data: null };
+  function tradingPart(){
+    var base = PARTS.trading;
+    var d = BW && BW.data;
+    var bots = (d && d.bots) || [];
+    if (!bots.length) return base;
+    function n(f){ return bots.filter(f).length; }
+    var total = bots.length;
+    var live = n(function(b){ return b.mode === "LIVE"; });
+    var dry = n(function(b){ return b.mode === "DRY"; });
+    var vm1 = n(function(b){ return b.vm === 1; });
+    var vm2 = n(function(b){ return b.vm === 2; });
+    var v1dry = n(function(b){ return b.vm === 1 && b.mode === "DRY"; });
+    var v2kr = n(function(b){ return b.vm === 2 && b.group === "kr"; });
+    var v2coin = n(function(b){ return b.vm === 2 && b.group === "coin"; });
+    var v2us = n(function(b){ return b.vm === 2 && b.group === "us"; });
+    var liveNames = bots.filter(function(b){ return b.mode === "LIVE"; }).map(function(b){ return b.label; });
+    return {
+      name: base.name,
+      role: "자동매매 " + total + "종 · 1호기 " + vm1 + " + 2호기 " + vm2 + " 관제",
+      icon: base.icon,
+      badge: ["실전 " + live + " · 모의 " + dry, "green"],
+      stats: [[String(live), "실전 LIVE"], [String(dry), "모의 DRY"], [String(total), "봇 전체"]],
+      now: [
+        "실전 " + live + " — " + (liveNames.join(" · ") || "확인 중"),
+        "1호기 모의 " + v1dry + " — 아침픽·ETF·리드-래그·미장 RSI2·안전자산·BTC 게이트 + 모의 랩 3종 + 하락장 방어·4h D20",
+        "2호기 모의 " + vm2 + " — 국장 " + v2kr + " · 코인 " + v2coin + " · 미장 " + v2us + " (dry-lab)",
+        "실시간 손익·보유 수익률은 오피스 위 ‘📡 실시간 봇 관제’에서 확인"
+      ],
+      next: [
+        "실전 " + live + "종의 일일 손익·승률을 주간으로 정리",
+        "모의 " + dry + "종은 표본이 쌓이기 전 실주문 금지",
+        "지수 급락·BTC 급락 방어 가드, 킬스위치 관찰 모드 유지"
+      ],
+      nowLabel: base.nowLabel,
+      nextLabel: base.nextLabel
+    };
+  }
+
   function renderDetail(key){
-    var p = PARTS[key];
+    var p = (key === "trading") ? tradingPart() : PARTS[key];
     if (!p) return;
     var html = "";
     html += '<div class="detail-head">';
@@ -2015,8 +2054,50 @@
     if (changed && open) renderDetail(open.getAttribute("data-part"));
   }
 
+  function bwSetText(id, txt){
+    var el = document.getElementById(id);
+    if (el) el.textContent = String(txt);
+  }
+
+  /* 정적 HTML·PARTS 에 박혀 있던 봇 숫자를 bot_status.json 값으로 맞춘다 */
+  function bwUpdateStatic(d){
+    var bots = d.bots || [];
+    if (!bots.length) return;
+    function n(f){ return bots.filter(f).length; }
+    var total = bots.length;
+    var live = n(function(b){ return b.mode === "LIVE"; });
+    var dry = n(function(b){ return b.mode === "DRY"; });
+    var vm1 = n(function(b){ return b.vm === 1; });
+    var vm2 = n(function(b){ return b.vm === 2; });
+    var v1dry = n(function(b){ return b.vm === 1 && b.mode === "DRY"; });
+    var v2kr = n(function(b){ return b.vm === 2 && b.group === "kr"; });
+    var v2coin = n(function(b){ return b.vm === 2 && b.group === "coin"; });
+    var v2us = n(function(b){ return b.vm === 2 && b.group === "us"; });
+    bwSetText("bsKpiN", total);
+    bwSetText("bsKpiBig", total);
+    bwSetText("bsKpiSub", "1호기 " + vm1 + " · 2호기 " + vm2 + " · 실전 " + live + " / 모의 " + dry);
+    bwSetText("bsKpiLive", live);
+    bwSetText("bsKpiDry", dry);
+    bwSetText("bsKpiVm1", v1dry + "종 · 방어 스위칭·4h D20 포함");
+    bwSetText("bsKpiKr", v2kr + "종");
+    bwSetText("bsKpiCoin", v2coin + "종");
+    bwSetText("bsKpiUs", v2us + "종");
+    var liveNames = bots.filter(function(b){ return b.mode === "LIVE"; }).map(function(b){ return b.label; });
+    bwSetText("bsKpiLiveList", liveNames.join(" · ") || "확인 중");
+    var bar = document.getElementById("bsKpiBar");
+    if (bar) bar.style.width = Math.max(4, Math.round(live * 100 / total)) + "%";
+    bwSetText("bsMeetN", total);
+    bwSetText("bsMeetLive", live);
+    bwSetText("bsMeetDry", dry);
+    bwSetText("bsMeetAsk", dry);
+    var open = document.querySelector(".pin.is-active");
+    if (open && open.getAttribute("data-part") === "trading") renderDetail("trading");
+  }
+
   function bwRender(d){
     var s = d.summary || {};
+    BW.data = d;
+    bwUpdateStatic(d);
     renderTeam(d.team);
     var k = d.kill_switch || {};
     bwLoaded = true;

@@ -120,14 +120,17 @@ def main():
 
     # 7) bot_status.json 공개용
     bd = json.loads(read("data/bot_status.json"))
-    check(isinstance(bd, dict) and len(bd.get("bots") or []) == 8, "봇 8개 아님")
+    nbots = len(bd.get("bots") or []) if isinstance(bd, dict) else 0
+    check(30 <= nbots <= 60, "봇 수가 범위 밖(%d)" % nbots)
+    check(all(('"%s"' % k) not in json.dumps(bd, ensure_ascii=False).lower()
+              for k in ("account", "api_key", "secret")), "금지 키 포함")
     txt = json.dumps(bd, ensure_ascii=False)
     check(bd.get("positions") == [], "포지션 데이터 포함")
     check((bd.get("summary") or {}).get("live_pnl_krw", 0) == 0, "실손익 값 포함")
     check((bd.get("summary") or {}).get("dry_pnl_krw", 0) == 0, "모의손익 값 포함")
     for key in ("account", "api_key", "secret", "app_key", "seed_krw", "balance"):
         check(('"%s"' % key) not in txt.lower(), "금지 키: " + key)
-    notes.append("bot_status.json — 봇 8개 · 포지션/손익/키 없음(공개용)")
+    notes.append("bot_status.json — 봇 %d개 · 포지션/손익/키 없음(공개용)" % nbots)
 
     return report()
 

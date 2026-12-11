@@ -34,7 +34,7 @@
     { label: "ETF 단타", mode: "DRY", running: true }, { label: "리드-래그 스캘퍼", mode: "DRY", running: true },
     { label: "미장 RSI2", mode: "DRY", running: false }, { label: "안전자산 로테이션", mode: "DRY", running: false }
   ];
-  var botMeta = { fetched: false, live: 2, running: 8, at: "" };
+  var botMeta = { fetched: false, live: 4, dry: 34, total: 38, running: 38, at: "" };
   var tickTex = null, tickCtx = null, tickOffset = 0, tickCanvas = null, tradeGlow = null;
   var liveTeam = {}, teamAsOf = "";
   var pulseMats = [], screenTex = [], lastNow = 0, paused = false, visible = true;
@@ -1509,7 +1509,7 @@
     c.fillStyle = "#16273A"; c.fillRect(0, h - 34, w, 34);
     c.save(); c.beginPath(); c.rect(0, h - 34, w, 34); c.clip();
     c.fillStyle = "#8FB6D6"; c.font = "600 16px ui-monospace,monospace";
-    var msg = "  KOSPI —   ·   NASDAQ —   ·   BTC —   ·   자동매매 관제 8종   ·   실전 2 · 모의 6   ·   손익·잔고는 공개하지 않습니다   ·   ";
+    var msg = "  KOSPI —   ·   NASDAQ —   ·   BTC —   ·   자동매매 관제 " + botMeta.total + "종   ·   실전 " + botMeta.live + " · 모의 " + botMeta.dry + "   ·   손익·잔고는 공개하지 않습니다   ·   ";
     c.fillText(msg + msg, 12 - (tickOffset % 900), h - 12);
     c.restore();
     tickOffset += 1.1;
@@ -2824,6 +2824,8 @@
         if (!d || !d.bots) return;
         botMeta.fetched = true;
         botMeta.live = d.summary ? d.summary.live_count : d.bots.filter(function (b) { return b.mode === "LIVE"; }).length;
+        botMeta.dry = d.summary ? d.summary.dry_count : d.bots.filter(function (b) { return b.mode === "DRY"; }).length;
+        botMeta.total = d.summary ? (d.summary.total || d.bots.length) : d.bots.length;
         botMeta.running = d.bots.filter(function (b) { return b.running; }).length;
         botMeta.at = d.generated_label || "";
         botRows = d.bots.map(function (b) { return { label: b.label, mode: b.mode, running: !!b.running }; });
