@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "generated_at": "2026-12-11T13:41:13+09:00",
- "generated_label": "12.11 13:41",
+ "generated_at": "2026-12-11T13:52:45+09:00",
+ "generated_label": "12.11 13:52",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
@@ -60,7 +60,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:41:15+09:00",
+   "updated_at": "2026-12-11T13:52:42+09:00",
    "state_ok": true
   },
   {
@@ -104,7 +104,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:41:04+09:00",
+   "updated_at": "2026-12-11T13:52:10+09:00",
    "state_ok": true
   },
   {
@@ -126,7 +126,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:41:10+09:00",
+   "updated_at": "2026-12-11T13:52:23+09:00",
    "state_ok": true
   },
   {
@@ -148,7 +148,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:40:59+09:00",
+   "updated_at": "2026-12-11T13:52:42+09:00",
    "state_ok": true
   },
   {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:40:33+09:00",
+   "updated_at": "2026-12-11T13:51:47+09:00",
    "state_ok": true
   },
   {
@@ -368,7 +368,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:12:39+09:00",
+   "updated_at": "2026-12-11T13:42:40+09:00",
    "state_ok": true
   },
   {
@@ -402,7 +402,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-11 13:45",
+   "timer_next": "12-11 14:00",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -412,7 +412,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:30:02+09:00",
+   "updated_at": "2026-12-11T13:45:09+09:00",
    "state_ok": true
   },
   {
@@ -456,7 +456,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:40:39+09:00",
+   "updated_at": "2026-12-11T13:52:39+09:00",
    "state_ok": true
   },
   {
@@ -512,7 +512,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-11 13:44",
+   "timer_next": "12-11 13:56",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -522,7 +522,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:38:02+09:00",
+   "updated_at": "2026-12-11T13:50:05+09:00",
    "state_ok": true
   },
   {
@@ -544,7 +544,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:41:11+09:00",
+   "updated_at": "2026-12-11T13:52:51+09:00",
    "state_ok": true
   },
   {
@@ -566,7 +566,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:40:55+09:00",
+   "updated_at": "2026-12-11T13:51:55+09:00",
    "state_ok": true
   },
   {
@@ -622,7 +622,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-11 13:45",
+   "timer_next": "12-11 13:55",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -632,7 +632,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:40:16+09:00",
+   "updated_at": "2026-12-11T13:50:07+09:00",
    "state_ok": true
   },
   {
@@ -710,7 +710,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-11 13:50",
+   "timer_next": "12-11 14:00",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -720,7 +720,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:40:02+09:00",
+   "updated_at": "2026-12-11T13:50:02+09:00",
    "state_ok": true
   },
   {
@@ -764,7 +764,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:41:22+09:00",
+   "updated_at": "2026-12-11T13:52:46+09:00",
    "state_ok": true
   },
   {
@@ -798,7 +798,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-11 13:49",
+   "timer_next": "12-11 14:04",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -808,7 +808,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:34:18+09:00",
+   "updated_at": "2026-12-11T13:49:02+09:00",
    "state_ok": true
   },
   {
@@ -830,7 +830,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-11T13:40:44+09:00",
+   "updated_at": "2026-12-11T13:51:44+09:00",
    "state_ok": true
   },
   {
