@@ -1,12 +1,12 @@
 {
  "schema": 1,
- "generated_at": "2026-12-09T15:47:15+09:00",
- "generated_label": "12.09 15:47",
+ "generated_at": "2026-12-11T09:42:06+09:00",
+ "generated_label": "12.11 09:42",
  "stale_after_min": 30,
  "source": "oracle VM · 봇 상태 파일",
  "summary": {
   "total": 8,
-  "running": 6,
+  "running": 8,
   "live_count": 2,
   "dry_count": 6,
   "live_pnl_krw": 0,
@@ -31,6 +31,7 @@
    "desc": "09:25 돌파 확인 매수 · 15:14 청산",
    "running": true,
    "service": "running",
+   "timer_next": "",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -40,7 +41,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-09T15:35:40+09:00",
+   "updated_at": "2026-12-11T09:41:54+09:00",
    "state_ok": true
   },
   {
@@ -50,6 +51,7 @@
    "desc": "4시간봉 돌파 · BTC 레짐 · 실전",
    "running": true,
    "service": "running",
+   "timer_next": "",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -59,7 +61,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-09T15:45:03+09:00",
+   "updated_at": "2026-12-11T09:32:45+09:00",
    "state_ok": true
   },
   {
@@ -69,6 +71,7 @@
    "desc": "60일 돌파 + -6% 급락 관찰 · DRY",
    "running": true,
    "service": "running",
+   "timer_next": "",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -78,7 +81,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-09T15:30:19+09:00",
+   "updated_at": "2026-12-11T09:41:21+09:00",
    "state_ok": true
   },
   {
@@ -88,6 +91,7 @@
    "desc": "양봉반등+2% 익절 관측",
    "running": true,
    "service": "running",
+   "timer_next": "",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -97,7 +101,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-09T15:35:33+09:00",
+   "updated_at": "2026-12-11T09:42:05+09:00",
    "state_ok": true
   },
   {
@@ -107,6 +111,7 @@
    "desc": "지수·레버리지 ETF VWAP 눌림 · DRY",
    "running": true,
    "service": "running",
+   "timer_next": "",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -116,7 +121,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-09T15:47:15+09:00",
+   "updated_at": "2026-12-11T09:41:29+09:00",
    "state_ok": true
   },
   {
@@ -126,6 +131,7 @@
    "desc": "업비트 선후행 스캘핑 · 공개 시세만",
    "running": true,
    "service": "running",
+   "timer_next": "",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -135,7 +141,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-09T06:15:00+09:00",
+   "updated_at": "2026-12-11T06:41:51+09:00",
    "state_ok": true
   },
   {
@@ -143,8 +149,9 @@
    "label": "미장 RSI2",
    "mode": "DRY",
    "desc": "RSI(2) 과매도 스윙 · 화~토 06:15",
-   "running": false,
+   "running": true,
    "service": "dead",
+   "timer_next": "Sat 2026-12-12 06:15:00 KST",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -154,7 +161,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-09T06:15:05+09:00",
+   "updated_at": "2026-12-11T06:15:08+09:00",
    "state_ok": true
   },
   {
@@ -162,8 +169,9 @@
    "label": "안전자산 로테이션",
    "mode": "DRY",
    "desc": "위험회피 시 금·미채·달러·CD · DRY",
-   "running": false,
+   "running": true,
    "service": "dead",
+   "timer_next": "Mon 2026-12-14 09:05:00 KST",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -173,7 +181,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-09T09:05:07+09:00",
+   "updated_at": "2026-12-11T09:05:09+09:00",
    "state_ok": true
   }
  ],
