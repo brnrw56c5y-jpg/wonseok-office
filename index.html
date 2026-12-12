@@ -820,7 +820,7 @@
           <li>
             <button class="team-tile is-lead" type="button" data-part="hq">
               <span class="team-ava" aria-hidden="true">🥒</span>
-              <span class="team-body"><b>피클 <i>팀장</i></b><span>총괄·실전 배포·본업/부업/생활 실행</span><em>자리 A1 · 지휘실</em><span class="team-now is-working" data-team="hq">VM 43종 오류 감시 · 스윙 6칸·ATR 실전 적용 · Keltner4h·NR 모의봇 배포</span></span>
+              <span class="team-body"><b>피클 <i>팀장</i></b><span>총괄·실전 배포·본업/부업/생활 실행</span><em>자리 A1 · 지휘실</em><span class="team-now is-working" data-team="hq">VM 44종 오류 감시 · 스윙 6칸·ATR 실전 적용 · 저변동×모멘텀(노출 50%) 모의봇 배포</span></span>
               <span class="badge badge--green">가동 중</span>
             </button>
           </li>
@@ -923,7 +923,7 @@
             <h3>자동매매 <span id="bsMeetN">43</span>종 (실전 <span id="bsMeetLive">4</span> · 모의 <span id="bsMeetDry">39</span>)</h3>
             <span class="badge badge--green">가동 중</span>
           </div>
-          <p>1호기에서 <b>NH 아침픽·업비트 4h 스윙·NH 스윙·ETF 단타 40만 4종이 실전</b>, 나머지 <b>11종은 모의</b>(모의 랩 3 + 하락장 방어·4h D20 포함)로 돌아요. 2호기 dry-lab에는 <b>국장 17 · 코인 8 · 미장 3 = 28종 모의</b>(자율 튜닝 3종 + Keltner4h·NR 돌파 포함)가 있습니다. 손절·익절과 지수 급락 방어는 봇이 스스로 처리하고, 투입 규모 확대는 대표님 확인 후에만 해요.</p>
+          <p>1호기에서 <b>NH 아침픽·업비트 4h 스윙·NH 스윙·ETF 단타 40만 4종이 실전</b>, 나머지 <b>11종은 모의</b>(모의 랩 3 + 하락장 방어·4h D20 포함)로 돌아요. 2호기 dry-lab에는 <b>국장 17 · 코인 8 · 미장 4 = 29종 모의</b>(자율 튜닝 3종 + Keltner4h·NR 돌파·저변동×모멘텀 포함)가 있습니다. 손절·익절과 지수 급락 방어는 봇이 스스로 처리하고, 투입 규모 확대는 대표님 확인 후에만 해요.</p>
           <div class="ask"><b>결정할 것</b> · 모의 <span id="bsMeetAsk">39</span>종은 표본이 쌓인 뒤 성적을 보고 실전 전환을 판단</div>
         </article>
 
@@ -1112,7 +1112,7 @@
         <article class="card kpi">
           <div class="kpi-head">
             <div class="kpi-ico">📈</div>
-            <div><h3>자동매매 <span id="bsKpiN">43</span>종</h3><span id="bsKpiSub">1호기 15 · 2호기 28 · 실전 4 / 모의 39</span></div>
+            <div><h3>자동매매 <span id="bsKpiN">44</span>종</h3><span id="bsKpiSub">1호기 15 · 2호기 29 · 실전 4 / 모의 40</span></div>
           </div>
           <div class="kpi-big"><b id="bsKpiBig">43</b><i>봇 · 실전 <span id="bsKpiLive">4</span> / 모의 <span id="bsKpiDry">39</span></i></div>
           <div class="bar"><i id="bsKpiBar" style="width:10%"></i></div>
@@ -1231,10 +1231,11 @@
       now: [
         "NH 스윙 실전 사양 교체 — 6칸·ATR 역가중(건당 0.4%)·코스피 120일선 게이트 (코스피가 120일선 아래라 지금은 신규 진입 없이 대기)",
         "2호기 모의봇 2종 추가 — 코인 4h Keltner+ADX · 미장 NR 돌파 → 관제 41 → 43종",
+        "미장 저변동×모멘텀 로테이션(노출 50%·$700) 모의봇 추가 → 관제 43 → 44종",
         "뮤즈 합류 — 부업·수익화 리서치·전략 교차검증 담당, 리서치팀에 자리·전략 보드 추가(3D 캐릭터 13명)",
         "오늘 17:30 오피스를 엔지니어링 랩으로 확장 — 하크·인스팅트·쓰론 합류, 자리·구역 핀 재정렬",
         "폴리 합류 — 실시간 이슈·섹터 요약, 팀 결론 팩트체크, 크몽·인스타·KDP 부업 리서치 담당",
-        "오라클 VM 1호기 15종(실전 4 · 모의 11) + 2호기 dry-lab 28종 모의(자율 튜닝 3종·Keltner4h·NR 포함) = 43종 가동 — 실전/모의는 유닛 환경값으로 판정",
+        "오라클 VM 1호기 15종(실전 4 · 모의 11) + 2호기 dry-lab 29종 모의(자율 튜닝 3종·Keltner4h·NR·저변동×모멘텀 포함) = 44종 가동 — 실전/모의는 유닛 환경값으로 판정",
         "하크 리뷰 1~7번과 인스팅트 안전장치 2건을 봇 코드에 반영 — 전체 테스트 1,109건 통과",
         "정기 루틴 14개 상시 가동 — 아침 브리핑·반납 확인·크몽 점검·장 마감·홈트 알림"
       ],
@@ -1422,7 +1423,7 @@
     },
     trading: {
       name: "트레이딩 룸",
-      role: "자동매매 43종 · 1호기 15 + 2호기 28 관제",
+      role: "자동매매 44종 · 1호기 15 + 2호기 29 관제",
       icon: "📈",
       badge: ["실전 4 · 모의 39", "green"],
       stats: [["4", "실전 LIVE"], ["39", "모의 DRY"], ["43", "봇 전체"]],
