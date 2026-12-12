@@ -1,14 +1,14 @@
 {
  "schema": 1,
- "generated_at": "2026-12-13T06:23:32+09:00",
- "generated_label": "12.13 06:23",
+ "generated_at": "2026-12-13T06:58:42+09:00",
+ "generated_label": "12.13 06:58",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
-  "total": 35,
-  "running": 35,
+  "total": 36,
+  "running": 36,
   "live_count": 4,
-  "dry_count": 31,
+  "dry_count": 32,
   "live_pnl_krw": 0,
   "dry_pnl_krw": 0,
   "us_pnl_usd": 0,
@@ -20,15 +20,15 @@
     "dry": 10
    },
    "2": {
-    "total": 21,
+    "total": 22,
     "live": 0,
-    "dry": 21
+    "dry": 22
    }
   },
   "groups": {
    "kr": 19,
    "coin": 11,
-   "us": 5
+   "us": 6
   }
  },
  "kill_switch": {
@@ -82,7 +82,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T05:57:16+09:00",
+   "updated_at": "2026-12-13T06:43:46+09:00",
    "state_ok": true
   },
   {
@@ -126,7 +126,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:23:28+09:00",
+   "updated_at": "2026-12-13T06:58:28+09:00",
    "state_ok": true
   },
   {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:23:29+09:00",
+   "updated_at": "2026-12-13T06:58:31+09:00",
    "state_ok": true
   },
   {
@@ -346,7 +346,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:14:44+09:00",
+   "updated_at": "2026-12-13T06:44:44+09:00",
    "state_ok": true
   },
   {
@@ -368,7 +368,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:22:58+09:00",
+   "updated_at": "2026-12-13T06:57:58+09:00",
    "state_ok": true
   },
   {
@@ -588,7 +588,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:21:46+09:00",
+   "updated_at": "2026-12-13T06:56:46+09:00",
    "state_ok": true
   },
   {
@@ -610,7 +610,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:22:17+09:00",
+   "updated_at": "2026-12-13T06:57:17+09:00",
    "state_ok": true
   },
   {
@@ -666,7 +666,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-13 06:34",
+   "timer_next": "12-13 07:04",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -710,7 +710,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-13 06:30",
+   "timer_next": "12-13 07:00",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -721,6 +721,28 @@
    "last_trade": "",
    "trades": [],
    "updated_at": "2026-12-11T23:30:11+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "us_ai_council_dry",
+   "label": "미장 AI 5인 위원회 모의",
+   "mode": "DRY",
+   "desc": "S&P500 대형주 30종의 실측 시세·재무를 무료 AI 찬반 토론 + 대가 5인(버핏·린치·오닐·달리오·막스) 투표에 먹여 4/5 찬성 + S",
+   "vm": 2,
+   "group": "us",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-15 06:27",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "USD",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-13T06:50:43+09:00",
    "state_ok": true
   },
   {
@@ -776,7 +798,7 @@
    "group": "us",
    "running": true,
    "service": "dead",
-   "timer_next": "12-13 06:30",
+   "timer_next": "12-13 07:00",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -821,7 +843,7 @@
     "role": "팀장 · 배포·감시",
     "state": "working",
     "status": "작업 중",
-    "task": "VM 35종 오류 감시 · 코인 4h −8% 패닉 반전(10칸) 모의봇 배포 · 스윙 6칸·ATR 실전 적용"
+    "task": "VM 36종 오류 감시 · 코인 4h −8% 패닉 반전(10칸) 모의봇 배포 · 스윙 6칸·ATR 실전 적용"
    },
    {
     "id": "instinct",
