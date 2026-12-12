@@ -1,14 +1,14 @@
 {
  "schema": 1,
- "generated_at": "2026-12-12T12:56:04+09:00",
- "generated_label": "12.12 12:56",
+ "generated_at": "2026-12-12T19:46:04+09:00",
+ "generated_label": "12.12 19:46",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
-  "total": 41,
-  "running": 41,
+  "total": 43,
+  "running": 43,
   "live_count": 4,
-  "dry_count": 37,
+  "dry_count": 39,
   "live_pnl_krw": 0,
   "dry_pnl_krw": 0,
   "us_pnl_usd": 0,
@@ -20,15 +20,15 @@
     "dry": 11
    },
    "2": {
-    "total": 26,
+    "total": 28,
     "live": 0,
-    "dry": 26
+    "dry": 28
    }
   },
   "groups": {
    "kr": 27,
-   "coin": 11,
-   "us": 3
+   "coin": 12,
+   "us": 4
   }
  },
  "kill_switch": {
@@ -82,14 +82,14 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T12:26:26+09:00",
+   "updated_at": "2026-12-12T19:28:22+09:00",
    "state_ok": true
   },
   {
    "id": "swing",
    "label": "NH 스윙",
    "mode": "LIVE",
-   "desc": "50일 돌파 + 1.5ATR 손절 · 실전 시드 40만",
+   "desc": "6칸 · 50일 돌파 + ATR 역가중 0.4% + 코스피 120일선 게이트 · 실전 시드 40만",
    "vm": 1,
    "group": "kr",
    "running": true,
@@ -126,7 +126,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T12:55:18+09:00",
+   "updated_at": "2026-12-12T19:45:20+09:00",
    "state_ok": true
   },
   {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T12:55:14+09:00",
+   "updated_at": "2026-12-12T19:45:24+09:00",
    "state_ok": true
   },
   {
@@ -368,7 +368,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T12:43:39+09:00",
+   "updated_at": "2026-12-12T19:44:14+09:00",
    "state_ok": true
   },
   {
@@ -544,7 +544,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T12:55:55+09:00",
+   "updated_at": "2026-12-12T19:45:56+09:00",
    "state_ok": true
   },
   {
@@ -768,6 +768,28 @@
    "state_ok": true
   },
   {
+   "id": "upbit_mtf_quant_dry",
+   "label": "코인 멀티타임프레임 퀀트 눌림 돌파 모의",
+   "mode": "DRY",
+   "desc": "15분 추세 + 5분 VWAP·RSI·눌림 돌파, 변동성 기반 사이징과 비용 필터를 갖춘 코인 모의 전략",
+   "vm": 2,
+   "group": "coin",
+   "running": true,
+   "service": "running",
+   "timer_next": "",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-12T19:45:45+09:00",
+   "state_ok": true
+  },
+  {
    "id": "upbit_auto_evolve_dry",
    "label": "코인 자율 튜닝 모의(100만 원)",
    "mode": "DRY",
@@ -786,7 +808,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T12:55:27+09:00",
+   "updated_at": "2026-12-12T19:45:27+09:00",
    "state_ok": true
   },
   {
@@ -808,7 +830,29 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T12:55:51+09:00",
+   "updated_at": "2026-12-12T19:45:53+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "upbit_keltner4h_dry",
+   "label": "코인 4시간봉 Keltner+ADX 추세 모의",
+   "mode": "DRY",
+   "desc": "4시간봉 Keltner(EMA20+2×ATR20) 상단 돌파 + ADX14>25 추세추종, 1.5×ATR 손절·2.5×ATR 트레일링·EMA20",
+   "vm": 2,
+   "group": "coin",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-12 21:08",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "",
    "state_ok": true
   },
   {
@@ -820,7 +864,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 13:17",
+   "timer_next": "12-12 21:17",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -842,7 +886,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 13:04",
+   "timer_next": "12-12 19:49",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -856,28 +900,6 @@
    "state_ok": true
   },
   {
-   "id": "upbit_mtf_quant_dry",
-   "label": "코인 멀티타임프레임 퀀트 눌림 돌파 모의",
-   "mode": "DRY",
-   "desc": "15분 추세 + 5분 VWAP·RSI·눌림 돌파, 변동성 기반 사이징과 비용 필터를 갖춘 코인 모의 전략",
-   "vm": 2,
-   "group": "coin",
-   "running": true,
-   "service": "running",
-   "timer_next": "",
-   "restarts": null,
-   "halted": false,
-   "halt_reason": "",
-   "pnl": 0,
-   "pnl_ccy": "KRW",
-   "pnl_scope": "today",
-   "positions": [],
-   "last_trade": "",
-   "trades": [],
-   "updated_at": "2026-12-12T12:55:45+09:00",
-   "state_ok": true
-  },
-  {
    "id": "upbit_funding_contrarian_dry",
    "label": "코인 펀딩비 역발상 모의",
    "mode": "DRY",
@@ -886,7 +908,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 13:00",
+   "timer_next": "12-12 20:00",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -897,6 +919,28 @@
    "last_trade": "",
    "trades": [],
    "updated_at": "2026-12-11T23:30:11+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "us_nr_breakout_dry",
+   "label": "미장 NR 돌파+SMA60 스윙 모의",
+   "mode": "DRY",
+   "desc": "S&P 상위 50+패배주 10(NR20<0.5·20일 고가 돌파·SMA60 위)를 다음 시가에 진입, 3×ATR 손절·10일 저가 이탈/40봉 ",
+   "vm": 2,
+   "group": "us",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-15 06:10",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "USD",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "",
    "state_ok": true
   },
   {
@@ -930,7 +974,7 @@
    "group": "us",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 18:00",
+   "timer_next": "12-12 19:50",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -945,7 +989,7 @@
   }
  ],
  "team": {
-  "as_of": "2026-12-12 12:55",
+  "as_of": "2026-12-12 19:50",
   "members": [
    {
     "id": "hq",
@@ -953,7 +997,7 @@
     "role": "팀장 · 배포·감시",
     "state": "working",
     "status": "작업 중",
-    "task": "VM 41종 오류 감시 · 시장 판독기·자율튜닝 모의봇 배포"
+    "task": "VM 43종 오류 감시 · 스윙 6칸·ATR 실전 적용 · Keltner4h·NR 모의봇 배포"
    },
    {
     "id": "instinct",
