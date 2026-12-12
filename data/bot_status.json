@@ -1,14 +1,14 @@
 {
  "schema": 1,
- "generated_at": "2026-12-12T19:46:04+09:00",
- "generated_label": "12.12 19:46",
+ "generated_at": "2026-12-12T20:21:21+09:00",
+ "generated_label": "12.12 20:21",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
-  "total": 43,
-  "running": 43,
+  "total": 44,
+  "running": 44,
   "live_count": 4,
-  "dry_count": 39,
+  "dry_count": 40,
   "live_pnl_krw": 0,
   "dry_pnl_krw": 0,
   "us_pnl_usd": 0,
@@ -20,15 +20,15 @@
     "dry": 11
    },
    "2": {
-    "total": 28,
+    "total": 29,
     "live": 0,
-    "dry": 28
+    "dry": 29
    }
   },
   "groups": {
    "kr": 27,
    "coin": 12,
-   "us": 4
+   "us": 5
   }
  },
  "kill_switch": {
@@ -82,7 +82,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T19:28:22+09:00",
+   "updated_at": "2026-12-12T19:58:31+09:00",
    "state_ok": true
   },
   {
@@ -126,7 +126,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T19:45:20+09:00",
+   "updated_at": "2026-12-12T20:21:21+09:00",
    "state_ok": true
   },
   {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T19:45:24+09:00",
+   "updated_at": "2026-12-12T20:20:25+09:00",
    "state_ok": true
   },
   {
@@ -368,7 +368,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T19:44:14+09:00",
+   "updated_at": "2026-12-12T20:14:14+09:00",
    "state_ok": true
   },
   {
@@ -544,7 +544,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T19:45:56+09:00",
+   "updated_at": "2026-12-12T20:20:56+09:00",
    "state_ok": true
   },
   {
@@ -786,7 +786,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T19:45:45+09:00",
+   "updated_at": "2026-12-12T20:20:45+09:00",
    "state_ok": true
   },
   {
@@ -808,7 +808,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T19:45:27+09:00",
+   "updated_at": "2026-12-12T20:20:27+09:00",
    "state_ok": true
   },
   {
@@ -830,7 +830,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T19:45:53+09:00",
+   "updated_at": "2026-12-12T20:20:53+09:00",
    "state_ok": true
   },
   {
@@ -886,7 +886,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 19:49",
+   "timer_next": "12-12 20:34",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -908,7 +908,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 20:00",
+   "timer_next": "12-12 20:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -974,12 +974,34 @@
    "group": "us",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 19:50",
+   "timer_next": "12-12 20:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
    "pnl": 0,
    "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "",
+   "state_ok": true
+  },
+  {
+   "id": "us_lowvol_momentum_dry",
+   "label": "미장 저변동×모멘텀 로테이션 모의",
+   "mode": "DRY",
+   "desc": "S&P 상위 50+패배주 10 중 60일 변동성 하위 50% 안에서 126일 모멘텀 상위 8종 균등 보유, SPY 120일선 아래면 전액 현금",
+   "vm": 2,
+   "group": "us",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-15 06:15",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "USD",
    "pnl_scope": "today",
    "positions": [],
    "last_trade": "",
@@ -997,7 +1019,7 @@
     "role": "팀장 · 배포·감시",
     "state": "working",
     "status": "작업 중",
-    "task": "VM 43종 오류 감시 · 스윙 6칸·ATR 실전 적용 · Keltner4h·NR 모의봇 배포"
+    "task": "VM 44종 오류 감시 · 스윙 6칸·ATR 실전 적용 · Keltner4h·NR 모의봇 배포"
    },
    {
     "id": "instinct",
