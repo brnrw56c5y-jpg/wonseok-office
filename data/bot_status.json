@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "generated_at": "2026-12-12T20:21:21+09:00",
- "generated_label": "12.12 20:21",
+ "generated_at": "2026-12-12T23:30:32+09:00",
+ "generated_label": "12.12 23:30",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
@@ -26,8 +26,8 @@
    }
   },
   "groups": {
-   "kr": 27,
-   "coin": 12,
+   "kr": 28,
+   "coin": 11,
    "us": 5
   }
  },
@@ -82,7 +82,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T19:58:31+09:00",
+   "updated_at": "2026-12-12T23:29:42+09:00",
    "state_ok": true
   },
   {
@@ -126,7 +126,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T20:21:21+09:00",
+   "updated_at": "2026-12-12T23:30:22+09:00",
    "state_ok": true
   },
   {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T20:20:25+09:00",
+   "updated_at": "2026-12-12T23:30:30+09:00",
    "state_ok": true
   },
   {
@@ -368,7 +368,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T20:14:14+09:00",
+   "updated_at": "2026-12-12T23:14:28+09:00",
    "state_ok": true
   },
   {
@@ -544,7 +544,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T20:20:56+09:00",
+   "updated_at": "2026-12-12T23:29:57+09:00",
    "state_ok": true
   },
   {
@@ -680,6 +680,28 @@
    "state_ok": true
   },
   {
+   "id": "kr_oversold_bounce_dry",
+   "label": "국장 과매도 반등 모의",
+   "mode": "DRY",
+   "desc": "52주 고점 대비 −30% 이하 + RSI(14)<25 + 5일 −8% 이하 과매도 종목을 다음 거래일 시가에 가상 매수 → 3일 반등 확인·A",
+   "vm": 2,
+   "group": "kr",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-14 09:05",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "",
+   "state_ok": true
+  },
+  {
    "id": "kr_bb_squeeze_dry",
    "label": "국장 볼린저 스퀴즈 돌파 모의",
    "mode": "DRY",
@@ -786,7 +808,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T20:20:45+09:00",
+   "updated_at": "2026-12-12T23:29:45+09:00",
    "state_ok": true
   },
   {
@@ -808,29 +830,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T20:20:27+09:00",
-   "state_ok": true
-  },
-  {
-   "id": "upbit_orderbook_imb_dry",
-   "label": "코인 호가 불균형 초단타 모의",
-   "mode": "DRY",
-   "desc": "상위 3호가 매수/매도 잔량 불균형 2.5배 + 1분 거래대금 2.0배 급증에서 진입하는 스캘핑(목표 +0.8% · 손절 -0.5% · 15분 ",
-   "vm": 2,
-   "group": "coin",
-   "running": true,
-   "service": "running",
-   "timer_next": "",
-   "restarts": null,
-   "halted": false,
-   "halt_reason": "",
-   "pnl": 0,
-   "pnl_ccy": "KRW",
-   "pnl_scope": "today",
-   "positions": [],
-   "last_trade": "",
-   "trades": [],
-   "updated_at": "2026-12-12T20:20:53+09:00",
+   "updated_at": "2026-12-12T23:29:27+09:00",
    "state_ok": true
   },
   {
@@ -842,7 +842,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 21:08",
+   "timer_next": "12-13 01:08",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -852,7 +852,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "",
+   "updated_at": "2026-12-12T21:08:10+09:00",
    "state_ok": true
   },
   {
@@ -864,7 +864,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 21:17",
+   "timer_next": "12-13 01:17",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -886,7 +886,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 20:34",
+   "timer_next": "12-12 23:34",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -908,7 +908,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 20:30",
+   "timer_next": "12-12 23:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -974,7 +974,7 @@
    "group": "us",
    "running": true,
    "service": "dead",
-   "timer_next": "12-12 20:30",
+   "timer_next": "12-12 23:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
