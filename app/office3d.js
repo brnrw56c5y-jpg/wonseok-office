@@ -34,7 +34,7 @@
     { label: "ETF 단타", mode: "DRY", running: true }, { label: "리드-래그 스캘퍼", mode: "DRY", running: true },
     { label: "미장 RSI2", mode: "DRY", running: false }, { label: "안전자산 로테이션", mode: "DRY", running: false }
   ];
-  var botMeta = { fetched: false, live: 4, dry: 34, total: 38, running: 38, at: "" };
+  var botMeta = { fetched: false, live: 4, dry: 37, total: 41, running: 41, at: "" };
   var tickTex = null, tickCtx = null, tickOffset = 0, tickCanvas = null, tradeGlow = null;
   var liveTeam = {}, teamAsOf = "";
   var pulseMats = [], screenTex = [], lastNow = 0, paused = false, visible = true;
