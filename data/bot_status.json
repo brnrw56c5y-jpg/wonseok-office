@@ -1,14 +1,14 @@
 {
  "schema": 1,
- "generated_at": "2026-12-13T06:58:42+09:00",
- "generated_label": "12.13 06:58",
+ "generated_at": "2026-12-13T17:22:23+09:00",
+ "generated_label": "12.13 17:22",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
-  "total": 36,
-  "running": 36,
+  "total": 38,
+  "running": 38,
   "live_count": 4,
-  "dry_count": 32,
+  "dry_count": 34,
   "live_pnl_krw": 0,
   "dry_pnl_krw": 0,
   "us_pnl_usd": 0,
@@ -20,14 +20,14 @@
     "dry": 10
    },
    "2": {
-    "total": 22,
+    "total": 24,
     "live": 0,
-    "dry": 22
+    "dry": 24
    }
   },
   "groups": {
    "kr": 19,
-   "coin": 11,
+   "coin": 13,
    "us": 6
   }
  },
@@ -82,7 +82,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:43:46+09:00",
+   "updated_at": "2026-12-13T17:16:53+09:00",
    "state_ok": true
   },
   {
@@ -126,7 +126,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:58:28+09:00",
+   "updated_at": "2026-12-13T17:21:31+09:00",
    "state_ok": true
   },
   {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:58:31+09:00",
+   "updated_at": "2026-12-13T17:21:46+09:00",
    "state_ok": true
   },
   {
@@ -226,7 +226,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "Sun 2026-12-13 09:05:00 KST",
+   "timer_next": "Mon 2026-12-14 09:05:00 KST",
    "restarts": "0",
    "halted": false,
    "halt_reason": "",
@@ -236,7 +236,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-12T09:05:07+09:00",
+   "updated_at": "2026-12-13T09:05:06+09:00",
    "state_ok": true
   },
   {
@@ -346,7 +346,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:44:44+09:00",
+   "updated_at": "2026-12-13T17:15:08+09:00",
    "state_ok": true
   },
   {
@@ -368,7 +368,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:57:58+09:00",
+   "updated_at": "2026-12-13T17:21:59+09:00",
    "state_ok": true
   },
   {
@@ -588,7 +588,29 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:56:46+09:00",
+   "updated_at": "2026-12-13T17:21:46+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "upbit_ichimoku_sanyaku_dry",
+   "label": "코인 일목 삼역호전 모의",
+   "mode": "DRY",
+   "desc": "4시간봉 일목균형표 삼역호전(전환선>기준선·종가>구름 상단·후행스팬>26봉 전 종가) 진입, 기준선/구름 하단 이탈·2×ATR 손절, 5칸 분산",
+   "vm": 2,
+   "group": "coin",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-13 21:21",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-13T17:21:04+09:00",
    "state_ok": true
   },
   {
@@ -610,7 +632,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T06:57:17+09:00",
+   "updated_at": "2026-12-13T17:21:17+09:00",
    "state_ok": true
   },
   {
@@ -622,7 +644,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-13 09:08",
+   "timer_next": "12-13 21:08",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -632,7 +654,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-13T05:08:06+09:00",
+   "updated_at": "2026-12-13T17:08:23+09:00",
    "state_ok": true
   },
   {
@@ -644,7 +666,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-13 09:17",
+   "timer_next": "12-13 21:17",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -666,7 +688,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-13 07:04",
+   "timer_next": "12-13 17:34",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -688,7 +710,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-13 09:12",
+   "timer_next": "12-13 21:12",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -698,7 +720,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "",
+   "updated_at": "2026-12-13T17:12:31+09:00",
    "state_ok": true
   },
   {
@@ -710,7 +732,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-13 07:00",
+   "timer_next": "12-13 17:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -721,6 +743,28 @@
    "last_trade": "",
    "trades": [],
    "updated_at": "2026-12-11T23:30:11+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "upbit_holy_grail_dry",
+   "label": "코인 홀리 그레일 추세 눌림 모의",
+   "mode": "DRY",
+   "desc": "4시간봉 ADX14≥30·+DI>−DI 추세에서 20 EMA 눌림 뒤 직전 고점 돌파에 진입, 눌림 저점/ATR 손절 · +2R 절반 익절 · ",
+   "vm": 2,
+   "group": "coin",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-13 21:03",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-13T17:03:03+09:00",
    "state_ok": true
   },
   {
@@ -798,7 +842,7 @@
    "group": "us",
    "running": true,
    "service": "dead",
-   "timer_next": "12-13 07:00",
+   "timer_next": "12-13 18:00",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -843,7 +887,7 @@
     "role": "팀장 · 배포·감시",
     "state": "working",
     "status": "작업 중",
-    "task": "VM 36종 오류 감시 · 코인 4h −8% 패닉 반전(10칸) 모의봇 배포 · 스윙 6칸·ATR 실전 적용"
+    "task": "VM 38종 오류 감시 · 코인 4h −8% 패닉 반전(10칸) 모의봇 배포 · 스윙 6칸·ATR 실전 적용"
    },
    {
     "id": "instinct",
