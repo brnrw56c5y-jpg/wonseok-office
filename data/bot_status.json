@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "generated_at": "2026-12-14T10:25:53+09:00",
- "generated_label": "12.14 10:25",
+ "generated_at": "2026-12-14T10:26:01+09:00",
+ "generated_label": "12.14 10:26",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T10:24:59+09:00",
+   "updated_at": "2026-12-14T10:26:00+09:00",
    "state_ok": true
   },
   {
@@ -380,7 +380,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 10:25",
+   "timer_next": "12-14 10:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -390,7 +390,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T10:20:04+09:00",
+   "updated_at": "2026-12-14T10:25:14+09:00",
    "state_ok": true
   },
   {
@@ -412,7 +412,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T10:25:04+09:00",
+   "updated_at": "2026-12-14T10:26:04+09:00",
    "state_ok": true
   },
   {
@@ -478,7 +478,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T10:24:58+09:00",
+   "updated_at": "2026-12-14T10:25:58+09:00",
    "state_ok": true
   },
   {
@@ -489,8 +489,8 @@
    "vm": 2,
    "group": "kr",
    "running": true,
-   "service": "start",
-   "timer_next": "",
+   "service": "dead",
+   "timer_next": "12-14 10:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -500,7 +500,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T10:20:09+09:00",
+   "updated_at": "2026-12-14T10:25:04+09:00",
    "state_ok": true
   },
   {
@@ -610,7 +610,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T10:24:47+09:00",
+   "updated_at": "2026-12-14T10:25:47+09:00",
    "state_ok": true
   },
   {
@@ -654,7 +654,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T10:24:36+09:00",
+   "updated_at": "2026-12-14T10:25:36+09:00",
    "state_ok": true
   },
   {
