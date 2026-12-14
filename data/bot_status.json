@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "generated_at": "2026-12-14T10:25:44+09:00",
+ "generated_at": "2026-12-14T10:25:53+09:00",
  "generated_label": "12.14 10:25",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
@@ -148,7 +148,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T10:25:18+09:00",
+   "updated_at": "2026-12-14T10:25:49+09:00",
    "state_ok": true
   },
   {
