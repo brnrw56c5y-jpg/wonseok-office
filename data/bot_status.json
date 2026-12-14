@@ -1,14 +1,14 @@
 {
  "schema": 1,
- "generated_at": "2026-12-14T15:37:16+09:00",
- "generated_label": "12.14 15:37",
+ "generated_at": "2026-12-14T16:15:45+09:00",
+ "generated_label": "12.14 16:15",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
-  "total": 51,
-  "running": 51,
+  "total": 53,
+  "running": 53,
   "live_count": 4,
-  "dry_count": 47,
+  "dry_count": 49,
   "live_pnl_krw": 0,
   "dry_pnl_krw": 0,
   "us_pnl_usd": 0,
@@ -20,14 +20,14 @@
     "dry": 10
    },
    "2": {
-    "total": 37,
+    "total": 39,
     "live": 0,
-    "dry": 37
+    "dry": 39
    }
   },
   "groups": {
-   "kr": 29,
-   "coin": 14,
+   "kr": 30,
+   "coin": 15,
    "us": 8
   }
  },
@@ -82,7 +82,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:14:36+09:00",
+   "updated_at": "2026-12-14T16:14:54+09:00",
    "state_ok": true
   },
   {
@@ -126,7 +126,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:36:23+09:00",
+   "updated_at": "2026-12-14T16:15:23+09:00",
    "state_ok": true
   },
   {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:36:41+09:00",
+   "updated_at": "2026-12-14T16:14:54+09:00",
    "state_ok": true
   },
   {
@@ -346,7 +346,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:16:05+09:00",
+   "updated_at": "2026-12-14T15:46:06+09:00",
    "state_ok": true
   },
   {
@@ -402,7 +402,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 15:40",
+   "timer_next": "12-14 16:20",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -412,29 +412,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:35:08+09:00",
-   "state_ok": true
-  },
-  {
-   "id": "upbit_telegram_coinbuja_dry",
-   "label": "텔레그램 코인 부자 시그널 추종 모의",
-   "mode": "DRY",
-   "desc": "비공개 텔레그램 채널의 매수 시그널을 실시간으로 따라가 가상 매수·매도하고, 진입 시점 지표를 스냅샷해 채널의 종목 선정 기준을 역분석한다",
-   "vm": 2,
-   "group": "coin",
-   "running": true,
-   "service": "running",
-   "timer_next": "",
-   "restarts": null,
-   "halted": false,
-   "halt_reason": "",
-   "pnl": 0,
-   "pnl_ccy": "KRW",
-   "pnl_scope": "today",
-   "positions": [],
-   "last_trade": "",
-   "trades": [],
-   "updated_at": "2026-12-14T15:36:48+09:00",
+   "updated_at": "2026-12-14T16:10:02+09:00",
    "state_ok": true
   },
   {
@@ -526,28 +504,6 @@
    "state_ok": false
   },
   {
-   "id": "kr_etf_donchian_dry",
-   "label": "국장 ETF Donchian 20/10 모의",
-   "mode": "DRY",
-   "desc": "2호기 dry-lab 모의",
-   "vm": 2,
-   "group": "kr",
-   "running": true,
-   "service": "dead",
-   "timer_next": "12-14 15:40",
-   "restarts": null,
-   "halted": false,
-   "halt_reason": "",
-   "pnl": 0,
-   "pnl_ccy": "KRW",
-   "pnl_scope": "today",
-   "positions": [],
-   "last_trade": "",
-   "trades": [],
-   "updated_at": "",
-   "state_ok": false
-  },
-  {
    "id": "kr_etf_short_kofr_dry",
    "label": "국내 ETF 3일 과매도 반등 + KOFR 파킹 모의",
    "mode": "DRY",
@@ -589,6 +545,50 @@
    "last_trade": "",
    "trades": [],
    "updated_at": "2026-12-14T15:00:13+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "kr_etf_donchian_dry",
+   "label": "국장 ETF Donchian 20/10 모의",
+   "mode": "DRY",
+   "desc": "국내 ETF 13종의 20일 고가 돌파를 당일 종가에 매수, 10일 저가 이탈·20거래일 청산, 6칸 분산 추세추종",
+   "vm": 2,
+   "group": "kr",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-15 15:40",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-14T15:40:08+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "kr_inst_quant_dry",
+   "label": "국장 ETF 기관급 파이프라인 모의",
+   "mode": "DRY",
+   "desc": "30개 국내 ETF 20일 돌파 신호를 GARCH 타겟변동성 사이징·트리플 배리어·메타라벨 확률·OBI 집행 판단으로 굴리는 기관급 보완 파이프",
+   "vm": 2,
+   "group": "kr",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-15 09:05",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "",
    "state_ok": true
   },
   {
@@ -688,7 +688,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 15:40",
+   "timer_next": "12-15 09:10",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -754,7 +754,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 16:05",
+   "timer_next": "12-14 17:05",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -764,7 +764,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:05:12+09:00",
+   "updated_at": "2026-12-14T16:05:07+09:00",
    "state_ok": true
   },
   {
@@ -786,7 +786,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "",
+   "updated_at": "2026-12-14T15:38:44+09:00",
    "state_ok": true
   },
   {
@@ -830,7 +830,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:36:29+09:00",
+   "updated_at": "2026-12-14T16:14:29+09:00",
    "state_ok": true
   },
   {
@@ -874,7 +874,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:36:10+09:00",
+   "updated_at": "2026-12-14T16:14:10+09:00",
    "state_ok": true
   },
   {
@@ -886,7 +886,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 16:00",
+   "timer_next": "12-14 16:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -896,7 +896,29 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:30:12+09:00",
+   "updated_at": "2026-12-14T16:00:32+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "upbit_telegram_coinbuja_dry",
+   "label": "텔레그램 코인 부자 시그널 추종 모의",
+   "mode": "DRY",
+   "desc": "비공개 텔레그램 채널의 매수 시그널을 실시간으로 따라가 가상 매수·매도하고, 진입 시점 지표를 스냅샷해 채널의 종목 선정 기준을 역분석한다",
+   "vm": 2,
+   "group": "coin",
+   "running": true,
+   "service": "running",
+   "timer_next": "",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-14T16:14:48+09:00",
    "state_ok": true
   },
   {
@@ -952,7 +974,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 15:49",
+   "timer_next": "12-14 16:19",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -962,7 +984,29 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:34:04+09:00",
+   "updated_at": "2026-12-14T16:04:06+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "coin_dollarbar_dry",
+   "label": "코인 달러 바 기관급 모의",
+   "mode": "DRY",
+   "desc": "업비트 5분봉 거래대금으로 달러 바를 만들어 20바 돌파·EMA 레짐 신호를 GARCH 사이징·트리플 배리어·OBI·메타라벨로 굴리는 코인 모의",
+   "vm": 2,
+   "group": "coin",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-14 17:10",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-14T16:10:30+09:00",
    "state_ok": true
   },
   {
@@ -1173,7 +1217,7 @@
     "role": "팀장 · 배포·감시",
     "state": "working",
     "status": "작업 중",
-    "task": "VM 51종 오류 감시 · 코인 4h −8% 패닉 반전(10칸) 모의봇 배포 · 스윙 6칸·ATR 실전 적용"
+    "task": "VM 53종 오류 감시 · 코인 4h −8% 패닉 반전(10칸) 모의봇 배포 · 스윙 6칸·ATR 실전 적용"
    },
    {
     "id": "instinct",
