@@ -1,12 +1,12 @@
 {
  "schema": 1,
- "generated_at": "2026-12-14T16:15:45+09:00",
- "generated_label": "12.14 16:15",
+ "generated_at": "2026-12-14T17:06:17+09:00",
+ "generated_label": "12.14 17:06",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
   "total": 53,
-  "running": 53,
+  "running": 49,
   "live_count": 4,
   "dry_count": 49,
   "live_pnl_krw": 0,
@@ -82,7 +82,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:14:54+09:00",
+   "updated_at": "2026-12-14T17:00:41+09:00",
    "state_ok": true
   },
   {
@@ -126,7 +126,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:15:23+09:00",
+   "updated_at": "2026-12-14T17:05:23+09:00",
    "state_ok": true
   },
   {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:14:54+09:00",
+   "updated_at": "2026-12-14T17:05:55+09:00",
    "state_ok": true
   },
   {
@@ -346,7 +346,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T15:46:06+09:00",
+   "updated_at": "2026-12-14T17:00:48+09:00",
    "state_ok": true
   },
   {
@@ -402,7 +402,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 16:20",
+   "timer_next": "12-14 17:10",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -412,7 +412,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:10:02+09:00",
+   "updated_at": "2026-12-14T17:00:09+09:00",
    "state_ok": true
   },
   {
@@ -573,7 +573,7 @@
    "id": "kr_inst_quant_dry",
    "label": "국장 ETF 기관급 파이프라인 모의",
    "mode": "DRY",
-   "desc": "30개 국내 ETF 20일 돌파 신호를 GARCH 타겟변동성 사이징·트리플 배리어·메타라벨 확률·OBI 집행 판단으로 굴리는 기관급 보완 파이프",
+   "desc": "27개 국내 ETF 20일 돌파 신호를 GARCH 타겟변동성 사이징·트리플 배리어·메타라벨 확률·OBI 집행 판단으로 굴리는 기관급 보완 파이프",
    "vm": 2,
    "group": "kr",
    "running": true,
@@ -620,9 +620,9 @@
    "desc": "전 시장 일봉 통합 LightGBM 모델 일별 점수 1위 1종을 다음 거래일 시가에 가상 매수 → 손절 −7%·5거래일 보유 청산 (4칸·노출 ",
    "vm": 2,
    "group": "kr",
-   "running": true,
+   "running": false,
    "service": "dead",
-   "timer_next": "12-15 09:06",
+   "timer_next": "",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -708,9 +708,9 @@
    "desc": "코스피(069500)가 20일선 아래 + 5일선 역배열일 때 KODEX 인버스(114800)·200선물인버스2X(252670)를 2회 분할 매수",
    "vm": 2,
    "group": "kr",
-   "running": true,
+   "running": false,
    "service": "dead",
-   "timer_next": "12-15 15:20",
+   "timer_next": "",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -754,7 +754,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 17:05",
+   "timer_next": "12-14 18:05",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -764,7 +764,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:05:07+09:00",
+   "updated_at": "2026-12-14T17:05:05+09:00",
    "state_ok": true
   },
   {
@@ -774,9 +774,9 @@
    "desc": "바이낸스 USDT-M 선물 메이저 3종(BTC·ETH·SOL) 4시간봉 도지안 20봉 신저가 이탈 숏, 10봉 고점 돌파·ATR×2 손절 청산,",
    "vm": 2,
    "group": "kr",
-   "running": true,
+   "running": false,
    "service": "dead",
-   "timer_next": "12-14 17:05",
+   "timer_next": "",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -830,7 +830,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:14:29+09:00",
+   "updated_at": "2026-12-14T17:05:29+09:00",
    "state_ok": true
   },
   {
@@ -874,7 +874,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:14:10+09:00",
+   "updated_at": "2026-12-14T17:05:10+09:00",
    "state_ok": true
   },
   {
@@ -886,7 +886,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 16:30",
+   "timer_next": "12-14 17:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -896,7 +896,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:00:32+09:00",
+   "updated_at": "2026-12-14T17:00:08+09:00",
    "state_ok": true
   },
   {
@@ -918,7 +918,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:14:48+09:00",
+   "updated_at": "2026-12-14T17:05:49+09:00",
    "state_ok": true
   },
   {
@@ -974,7 +974,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 16:19",
+   "timer_next": "12-14 17:19",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -984,7 +984,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T16:04:06+09:00",
+   "updated_at": "2026-12-14T17:04:11+09:00",
    "state_ok": true
   },
   {
@@ -1040,7 +1040,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-14 17:03",
+   "timer_next": "12-14 21:03",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -1050,7 +1050,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-14T13:03:09+09:00",
+   "updated_at": "2026-12-14T17:03:23+09:00",
    "state_ok": true
   },
   {
@@ -1148,9 +1148,9 @@
    "desc": "QQQ 20일선 이탈 + MACD 데드크로스에 SQQQ(나스닥 −3배)·SOXS(반도체 −3배) 진입, −3% 손절·QQQ 20일선 회복·최장 ",
    "vm": 2,
    "group": "us",
-   "running": true,
+   "running": false,
    "service": "dead",
-   "timer_next": "12-15 05:30",
+   "timer_next": "",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
