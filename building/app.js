@@ -1836,6 +1836,7 @@ function syncFieldUI() {
 }
 
 function buildFieldDock() {
+  if (mode !== 'field') return;
   const box = $('catalog');
   if (box.dataset.kind === 'field') { /* 갱신만 */ } else {
     box.dataset.kind = 'field';
@@ -2952,6 +2953,8 @@ async function shareNow() {
   }
 }
 
+window.addEventListener('hashchange', () => { if (location.hash.indexOf('#s=') === 0) initFromHash(); });
+
 async function initFromHash() {
   const raw = (location.hash || '').slice(1);
   if (!raw) return false;
@@ -3020,6 +3023,7 @@ function setMode(m, opts) {
     $('btnHome').textContent = '⟳';
     refreshSign();
     syncFieldUI();
+    buildFieldDock();
   } else {
     scene = roomScene;
     cancelPendingField();
