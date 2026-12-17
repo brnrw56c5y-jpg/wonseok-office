@@ -679,6 +679,8 @@
   @media (prefers-reduced-motion:reduce){
     *{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important}
   }
+  a.chip{text-decoration:none}
+  .chip--link{background:linear-gradient(120deg,#FFF3E8,#E9F7F0);color:#1F6B54;border-color:#D7EDE1;font-weight:700}
 </style>
 </head>
 <body>
@@ -725,6 +727,7 @@
         <span class="chip">팀 5 · 휴게실</span>
         <span class="chip chip--mono">24h</span>
         <button class="chip chip--bot" id="bwJump" type="button">📡 봇 관제</button>
+        <a class="chip chip--link" href="building/" title="3D 필드맵 &amp; 방 꾸미기">🏢 3D 필드맵</a>
       </div>
 
       <div class="office-layout">

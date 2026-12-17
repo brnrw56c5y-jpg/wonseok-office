@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#FBF6EE">
+<title>3D 필드맵 &amp; 방 꾸미기 · Clay Studio</title>
+<meta name="description" content="미니어처 마을을 직접 짓는 3D 필드맵과, 누구나 무료로 쓰는 3D 방·데스크테리어 꾸미기 도구.">
+<style>
+  :root{
+    --bg:#FBF6EE;
+    --card:#FFFFFF;
+    --ink:#2C2A33;
+    --ink-2:#55515E;
+    --muted:#8B8595;
+    --line:#EDE5D8;
+    --line-2:#F6F1E8;
+    --coral:#FF8163;
+    --coral-deep:#F2633F;
+    --mint:#43CB9B;
+    --mint-deep:#22A87B;
+    --sky:#6FB6F5;
+    --butter:#FFCE5C;
+    --violet:#7C6BF0;
+    --r-xl:22px;
+    --r-lg:16px;
+    --r-md:12px;
+    --shadow:0 1px 2px rgba(70,55,35,.05), 0 10px 26px rgba(70,55,35,.07);
+    --shadow-sm:0 1px 2px rgba(70,55,35,.06), 0 3px 10px rgba(70,55,35,.05);
+    --font:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Pretendard","Pretendard Variable","Noto Sans KR","Malgun Gothic","Segoe UI",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    background:
+      radial-gradient(900px 420px at 6% -8%, #FFF3E2 0%, rgba(255,243,226,0) 60%),
+      radial-gradient(800px 420px at 96% 4%, #EAF7F1 0%, rgba(234,247,241,0) 62%),
+      var(--bg);
+    color:var(--ink);
+    font-family:var(--font);
+    line-height:1.5;
+    -webkit-font-smoothing:antialiased;
+    min-height:100dvh;
+  }
+  h1,h2,h3,p,ul,li{margin:0;padding:0}
+  button{font-family:inherit;font-size:inherit;color:inherit}
+  a{color:inherit}
+
+  .app{max-width:1320px;margin:0 auto;padding:14px 14px 30px}
+  @media (min-width:900px){ .app{padding:20px 24px 34px} }
+
+  /* ── 헤더 ───────────────────────────── */
+  .hd{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+  .brand{display:flex;align-items:center;gap:10px;min-width:0}
+  .brand .mark{
+    width:44px;height:44px;border-radius:14px;flex:0 0 auto;display:grid;place-items:center;font-size:22px;
+    background:linear-gradient(150deg,#FFE7C4,#FFD0DC 55%,#D9E9FF);
+    box-shadow:inset 0 -2px 6px rgba(160,120,90,.18), 0 6px 14px rgba(200,150,120,.18);
+  }
+  .brand b{display:block;font-size:15.5px;letter-spacing:-.01em;line-height:1.25}
+  .brand span.sub{display:block;font-size:11.5px;color:var(--muted);font-weight:600;margin-top:1px}
+  .back{
+    font-size:12px;font-weight:700;color:var(--ink-2);text-decoration:none;
+    background:#fff;border:1px solid var(--line);border-radius:999px;padding:7px 12px;box-shadow:var(--shadow-sm);
+  }
+  .mode-switch{display:flex;gap:4px;padding:4px;border-radius:999px;background:#fff;border:1px solid var(--line);box-shadow:var(--shadow-sm)}
+  .mode-switch button{
+    display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;cursor:pointer;
+    padding:9px 14px;border-radius:999px;font-size:13px;font-weight:750;color:var(--ink-2);transition:.18s ease;white-space:nowrap;
+  }
+  .mode-switch button:hover{background:var(--line-2)}
+  .mode-switch button.on{background:linear-gradient(160deg,#3A3448,#221E2C);color:#FFF6EC;box-shadow:0 4px 12px rgba(40,32,50,.24)}
+
+  /* ── 레이아웃 ───────────────────────── */
+  .main{display:grid;gap:14px}
+  @media (min-width:900px){ .main{grid-template-columns:minmax(0,1fr) 372px;align-items:start;gap:18px} }
+
+  /* ── 무대 ───────────────────────────── */
+  .stage-wrap{position:relative}
+  .stage{
+    position:relative;width:100%;height:min(64dvh,560px);min-height:340px;border-radius:var(--r-xl);
+    overflow:hidden;background:#EDE7F6;box-shadow:var(--shadow);border:1px solid rgba(120,100,70,.10);
+    touch-action:none;isolation:isolate;
+  }
+  @media (min-width:900px){ .stage{height:calc(100dvh - 132px);max-height:840px;min-height:540px} }
+  .stage canvas{display:block;width:100%;height:100%;outline:none}
+  .stage[data-mode="field"]{background:linear-gradient(180deg,#DFF0FF 0%,#EAF7EE 42%,#FBF1E2 100%)}
+  .stage[data-mode="room"]{background:linear-gradient(180deg,#F2F6FF 0%,#FBF4EC 100%)}
+  .stage[data-light="sunset"]{background:linear-gradient(180deg,#FFD9A8 0%,#FFC0A6 40%,#F6CFE6 78%,#EBD9F7 100%)}
+  .stage[data-light="neon"]{background:radial-gradient(90% 70% at 20% 8%, #2C2450 0%, rgba(44,36,80,0) 62%), linear-gradient(180deg,#161327 0%,#1E1839 52%,#2A1E45 100%)}
+
+  .stage-top{position:absolute;left:12px;top:12px;right:52px;display:flex;gap:6px;flex-wrap:wrap;pointer-events:none;z-index:3}
+  .pill{
+    display:inline-flex;align-items:center;gap:5px;background:rgba(255,255,255,.82);backdrop-filter:blur(8px);
+    border:1px solid rgba(255,255,255,.7);color:var(--ink);font-size:11.5px;font-weight:750;
+    padding:6px 11px;border-radius:999px;box-shadow:0 2px 8px rgba(60,45,30,.10);
+  }
+  .pill.ghost{background:rgba(255,255,255,.5);color:var(--ink-2);font-weight:600}
+  .stage[data-light="neon"] .pill{background:rgba(30,25,50,.55);border-color:rgba(140,120,220,.35);color:#F3EEFF}
+  .stage[data-light="neon"] .pill.ghost{background:rgba(30,25,50,.35)}
+
+  .stage-actions{position:absolute;right:10px;top:10px;display:flex;gap:6px;z-index:4}
+  .icon-btn{
+    width:36px;height:36px;display:grid;place-items:center;border-radius:11px;cursor:pointer;
+    background:rgba(255,255,255,.86);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.7);
+    font-size:16px;line-height:1;box-shadow:0 2px 8px rgba(60,45,30,.1);transition:.15s ease;
+  }
+  .icon-btn:hover{transform:translateY(-1px)}
+  .stage[data-light="neon"] .icon-btn{background:rgba(30,25,50,.6);border-color:rgba(140,120,220,.35);color:#F3EEFF}
+
+  /* ── 하단 독 ─────────────────────────── */
+  .dock{
+    position:absolute;left:0;right:0;bottom:0;z-index:5;padding:8px 10px calc(8px + env(safe-area-inset-bottom));
+    background:linear-gradient(0deg,rgba(255,255,255,.95),rgba(255,255,255,.76) 62%,rgba(255,255,255,0));
+    backdrop-filter:blur(6px);
+  }
+  .stage[data-light="neon"] .dock{background:linear-gradient(0deg,rgba(24,20,42,.95),rgba(24,20,42,.72) 62%,rgba(24,20,42,0))}
+  .dock-scroll{display:flex;gap:7px;overflow-x:auto;overflow-y:hidden;padding:2px 2px 4px;scrollbar-width:thin;-webkit-overflow-scrolling:touch}
+  .dock-scroll::-webkit-scrollbar{height:5px}
+  .dock-scroll::-webkit-scrollbar-thumb{background:rgba(120,110,95,.28);border-radius:9px}
+  .cat-btn{
+    position:relative;flex:0 0 auto;width:66px;padding:5px 3px 4px;border-radius:13px;cursor:pointer;border:1px solid var(--line);
+    background:#fff;display:flex;flex-direction:column;align-items:center;gap:2px;box-shadow:0 1px 3px rgba(70,55,35,.07);
+    transition:.14s ease;
+  }
+  .cat-btn:hover{transform:translateY(-2px);border-color:#E0D6C6}
+  .cat-btn.on{border-color:var(--coral);box-shadow:0 0 0 2px rgba(255,129,99,.24),0 4px 10px rgba(255,129,99,.2);background:#FFF7F3}
+  .cat-btn.locked{opacity:.58}
+  .cat-btn.locked::after{
+    content:"🔒";position:absolute;right:3px;top:2px;font-size:10px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.2));
+  }
+  .cat-btn .thumb{width:44px;height:36px;border-radius:9px;background:#F7F3EC;overflow:hidden;display:grid;place-items:center;font-size:17px}
+  .cat-btn .thumb img{width:100%;height:100%;object-fit:cover;display:block}
+  .cat-btn .nm{font-size:9.5px;font-weight:700;color:var(--ink-2);white-space:nowrap;letter-spacing:-.02em}
+  .cat-btn .re{font-size:8px;font-weight:800;color:var(--muted);letter-spacing:0}
+  .stage[data-light="neon"] .cat-btn{background:#241E3C;border-color:#3A3159}
+  .stage[data-light="neon"] .cat-btn .thumb{background:#2E2750}
+  .stage[data-light="neon"] .cat-btn .nm{color:#D9D2F0}
+  .stage[data-light="neon"] .cat-btn.on{background:#3A2C5C;border-color:#FF9A7B}
+
+  .place-hint{
+    position:absolute;left:50%;transform:translateX(-50%);bottom:96px;z-index:6;
+    background:rgba(44,42,51,.92);color:#FFF7EC;font-size:11.5px;font-weight:650;
+    padding:8px 12px;border-radius:999px;box-shadow:0 6px 18px rgba(30,20,40,.28);white-space:nowrap;max-width:94%;
+  }
+  .place-hint b{color:var(--butter)}
+
+  .selbar{
+    position:absolute;left:50%;transform:translateX(-50%);bottom:96px;z-index:6;display:flex;align-items:center;gap:3px;
+    background:rgba(255,255,255,.96);border:1px solid var(--line);border-radius:999px;padding:5px 6px 5px 11px;
+    box-shadow:0 8px 22px rgba(50,40,30,.16);
+  }
+  .selbar .nm{font-size:11px;font-weight:800;margin-right:3px;max-width:82px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .selbar button{
+    width:31px;height:31px;border-radius:9px;border:1px solid var(--line);background:#fff;cursor:pointer;
+    display:grid;place-items:center;font-size:13px;transition:.14s ease;flex:0 0 auto;
+  }
+  .selbar button:hover{background:var(--line-2)}
+  .selbar button.del{color:#E0554A;border-color:#F6D9D5}
+  .selbar button.del:hover{background:#FDF0EE}
+  .selbar button.enter{color:#1F7A5A;border-color:#CFEBDD;background:#F1FBF6}
+  .selbar button:disabled{opacity:.35;cursor:default}
+
+  .toast{
+    position:absolute;left:50%;top:54px;transform:translate(-50%,-8px);z-index:8;opacity:0;pointer-events:none;
+    background:rgba(35,31,44,.94);color:#FFF8EE;font-size:12px;font-weight:700;padding:9px 16px;border-radius:999px;
+    transition:.25s ease;box-shadow:0 8px 20px rgba(30,20,40,.26);white-space:nowrap;max-width:90%;
+  }
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+
+  .loading{
+    position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:10px;z-index:9;
+    background:rgba(251,246,238,.94);color:var(--ink-2);font-size:12.5px;font-weight:700;transition:.4s ease;
+  }
+  .loading .spinner{width:26px;height:26px;border-radius:50%;border:3px solid rgba(150,130,105,.22);border-top-color:var(--coral);animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .loading.hide{opacity:0;pointer-events:none}
+  .fallback{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:8px;padding:24px;text-align:center;z-index:7;background:rgba(251,246,238,.96)}
+  .fallback b{font-size:14px}
+  .fallback span{font-size:12px;color:var(--muted);max-width:280px}
+
+  /* ── 패널 ───────────────────────────── */
+  .panel{display:flex;flex-direction:column;gap:10px;min-width:0}
+  @media (min-width:900px){ .panel{position:sticky;top:20px;max-height:calc(100dvh - 40px);overflow:auto;padding-right:2px} }
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r-lg);padding:13px 14px;box-shadow:var(--shadow-sm)}
+  .card-h{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:9px}
+  .card h2{font-size:13.5px;font-weight:800;letter-spacing:-.01em}
+  .card h3{font-size:11.5px;font-weight:800;color:var(--muted);letter-spacing:.02em;margin:10px 0 7px}
+  .card h3:first-of-type{margin-top:0}
+  .muted{color:var(--muted);font-size:11.5px;font-weight:700}
+  .badge{font-size:11px;font-weight:800;background:var(--line-2);color:var(--ink-2);border-radius:999px;padding:3px 9px}
+  .note{font-size:11.5px;color:var(--muted);line-height:1.5}
+  .note b{color:var(--ink-2)}
+
+  .stat{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:2px}
+  .stat div{background:var(--line-2);border-radius:11px;padding:7px 4px;text-align:center}
+  .stat b{display:block;font-size:16px;line-height:1.2;letter-spacing:-.02em}
+  .stat span{font-size:9.5px;color:var(--muted);font-weight:700}
+
+  .bar{height:9px;border-radius:999px;background:#F1ECE2;overflow:hidden;margin:2px 0 8px}
+  .bar i{display:block;height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--mint),#7CE3C1 60%,var(--butter));transition:width .5s cubic-bezier(.3,1.2,.4,1)}
+
+  .badges{display:flex;flex-direction:column;gap:5px;margin-top:8px}
+  .bdg{display:flex;align-items:center;gap:7px;padding:5px 6px 5px 9px;border-radius:11px;background:#FCFAF6;border:1px solid var(--line-2)}
+  .bdg .em{font-size:13px;width:18px;text-align:center}
+  .bdg .nm{flex:1;font-size:11.5px;font-weight:750;min-width:0}
+  .bdg .pips{display:flex;gap:2px}
+  .bdg .pips i{width:6px;height:6px;border-radius:2px;background:#E7E0D4;display:block}
+  .bdg .pips i.f{background:var(--mint)}
+  .bdg .stp{display:flex;gap:2px}
+  .bdg .stp button{width:22px;height:22px;border-radius:7px;border:1px solid var(--line);background:#fff;cursor:pointer;font-size:12px;line-height:1;display:grid;place-items:center;color:var(--ink-2);font-weight:800}
+  .bdg .stp button:hover{background:var(--line-2)}
+  .bdg .stp button:disabled{opacity:.35;cursor:default}
+
+  .unlocks{display:flex;flex-direction:column;gap:5px}
+  .unlock{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:11px;background:#FCFAF6;border:1px solid var(--line-2)}
+  .unlock.locked{opacity:.6}
+  .unlock .ue{font-size:15px;width:20px;text-align:center}
+  .unlock b{font-size:11.5px;display:block;line-height:1.3}
+  .unlock span{font-size:10px;color:var(--muted);font-weight:600;display:block}
+  .unlock .st{margin-left:auto;font-size:9.5px;font-weight:800;border-radius:999px;padding:3px 8px;background:#EAF8EF;color:#1F7A5A;white-space:nowrap}
+  .unlock.locked .st{background:#F2EDE4;color:#8B8595}
+
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:12px;cursor:pointer;padding:10px 14px;font-size:12.5px;font-weight:800;border:1px solid var(--line);background:#fff;color:var(--ink);transition:.15s ease;box-shadow:0 1px 2px rgba(70,55,35,.05)}
+  .btn:hover{transform:translateY(-1px);box-shadow:0 5px 14px rgba(70,55,35,.10)}
+  .btn.primary{background:linear-gradient(160deg,#FF9270,var(--coral-deep));color:#FFF9F2;border-color:#F2633F;box-shadow:0 5px 14px rgba(242,99,63,.28)}
+  .btn.ghost{background:#FCFAF6}
+  .btn.danger{color:#D8503F;border-color:#F5DAD4}
+  .btn:disabled{opacity:.45;cursor:default;transform:none;box-shadow:none}
+  .btn.wide{width:100%}
+  .row{display:flex;gap:7px}
+  .row > *{flex:1}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+
+  .seg{display:flex;gap:4px;padding:3px;background:var(--line-2);border-radius:12px}
+  .seg button{flex:1;border:0;background:transparent;border-radius:9px;padding:8px 4px;font-size:11.5px;font-weight:800;cursor:pointer;color:var(--ink-2);transition:.16s ease;white-space:nowrap}
+  .seg button.on{background:#fff;color:var(--ink);box-shadow:0 1px 3px rgba(70,55,35,.12)}
+
+  .swatches{display:flex;flex-wrap:wrap;gap:6px}
+  .sw{width:34px;height:34px;border-radius:11px;cursor:pointer;border:2px solid #fff;position:relative;box-shadow:0 1px 4px rgba(70,55,35,.18);transition:.15s ease;overflow:hidden}
+  .sw:hover{transform:translateY(-2px)}
+  .sw.on{box-shadow:0 0 0 2px var(--ink), 0 2px 6px rgba(70,55,35,.2)}
+  .sw .lb{position:absolute;left:0;right:0;bottom:0;font-size:7.5px;font-weight:800;text-align:center;color:#fff;background:rgba(0,0,0,.3);padding:1px 0}
+
+  .presets{display:flex;flex-direction:column;gap:6px}
+  .preset{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:12px;cursor:pointer;text-align:left;border:1px solid var(--line);background:#FCFAF6;transition:.15s ease;width:100%}
+  .preset:hover{background:#FFF6F0;border-color:#F3D9CB;transform:translateY(-1px)}
+  .preset .pe{font-size:17px}
+  .preset b{display:block;font-size:12px;font-weight:800}
+  .preset span{display:block;font-size:10.5px;color:var(--muted);font-weight:600}
+
+  .roomhead{display:flex;align-items:center;gap:8px}
+  .roomhead .bh{width:34px;height:34px;border-radius:11px;display:grid;place-items:center;font-size:17px;background:var(--line-2);flex:0 0 auto}
+  .roomhead b{font-size:12.5px;display:block;line-height:1.3}
+  .roomhead span{font-size:10.5px;color:var(--muted);font-weight:600;display:block}
+
+  .maker{display:flex;gap:10px;align-items:flex-start;background:linear-gradient(150deg,#FFFBF4,#F3F8FF)}
+  .maker .mb{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;font-size:19px;background:#fff;box-shadow:var(--shadow-sm);flex:0 0 auto}
+  .maker b{font-size:12px}
+  .maker p{font-size:11px;color:var(--muted);line-height:1.5;margin-top:2px}
+  .maker .slot{margin-top:6px;display:flex;gap:5px;flex-wrap:wrap}
+  .maker .slot span{font-size:10px;font-weight:700;color:#8A7C9B;background:#F1EBFA;border-radius:999px;padding:3px 8px}
+
+  .tip{font-size:10.5px;color:var(--muted);margin-top:8px;line-height:1.55}
+  .kbd{font-family:ui-monospace,monospace;font-size:10px;background:#F2EDE4;border-radius:4px;padding:1px 4px;color:var(--ink-2)}
+  [hidden]{display:none !important}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <header class="hd">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">🗺️</div>
+      <div>
+        <b>3D 필드맵 &amp; 방 꾸미기</b>
+        <span class="sub">Clay Studio · 무료 · 설치 없이 브라우저에서</span>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px">
+      <div class="mode-switch" role="tablist" aria-label="모드 선택">
+        <button id="modeField" role="tab" aria-selected="true" class="on">🗺️ 필드맵</button>
+        <button id="modeRoom" role="tab" aria-selected="false">🛋️ 방 꾸미기</button>
+      </div>
+      <a class="back" href="../" title="Wonseok Office로">← 오피스</a>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="stage-wrap">
+      <div id="stage" class="stage" data-mode="field">
+        <canvas id="cv" aria-label="3D 장면. 드래그로 회전, 휠이나 두 손가락으로 확대합니다."></canvas>
+
+        <div class="stage-top">
+          <span class="pill" id="stageChip">내 필드맵</span>
+          <span class="pill ghost" id="stageHint">드래그 회전 · 휠/핀치 확대</span>
+        </div>
+
+        <div class="stage-actions">
+          <button class="icon-btn" id="btnHome" type="button" title="시점 초기화" aria-label="시점 초기화">⟳</button>
+        </div>
+
+        <div class="place-hint" id="placeHint" hidden></div>
+
+        <div class="selbar" id="selbar" hidden>
+          <span class="nm" id="selName">선택</span>
+          <span id="selActions" style="display:flex;gap:3px">
+            <button type="button" data-act="down" data-mode="field" title="층 줄이기" aria-label="층 줄이기">−</button>
+            <button type="button" data-act="up" data-mode="field" title="층 늘리기" aria-label="층 늘리기">+</button>
+            <button type="button" data-act="rot-l" title="왼쪽 45도 회전" aria-label="왼쪽 회전">⟲</button>
+            <button type="button" data-act="rot-r" title="오른쪽 45도 회전" aria-label="오른쪽 회전">⟳</button>
+            <button type="button" data-act="dup" data-mode="room" title="복제" aria-label="복제">⧉</button>
+            <button type="button" data-act="enter" data-mode="field" class="enter" title="실내 꾸미기" aria-label="실내 꾸미기">🚪</button>
+            <button type="button" data-act="del" class="del" title="삭제" aria-label="삭제">🗑</button>
+          </span>
+        </div>
+
+        <div class="dock" id="dock">
+          <div class="dock-scroll" id="catalog"></div>
+        </div>
+
+        <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+        <div class="loading" id="loading">
+          <div class="spinner" aria-hidden="true"></div>
+          <span>3D 미니어처를 빚는 중…</span>
+        </div>
+
+        <div class="fallback" id="fallback" hidden>
+          <b>3D를 표시할 수 없어요</b>
+          <span>이 브라우저에서 WebGL이 꺼져 있어요. 설정에서 하드웨어 가속을 켜거나 다른 브라우저로 열어 주세요.</span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <!-- ── 필드맵 패널 ── -->
+      <section id="pField" style="display:flex;flex-direction:column;gap:10px">
+        <div class="card">
+          <div class="card-h"><h2>내 영지</h2><span class="badge" id="fieldStat">1채 · 1층</span></div>
+          <div class="stat">
+            <div><b id="statB">0</b><span>건물</span></div>
+            <div><b id="statF">0</b><span>총 층수</span></div>
+            <div><b id="statP">0</b><span>배지 점수</span></div>
+          </div>
+          <p class="note" style="margin-top:8px" id="fieldNote">아래 독에서 건물을 골라 필드에 놓아 보세요.</p>
+          <button class="btn primary wide" id="btnShareField" type="button" style="margin-top:9px">🔗 공유 링크 복사</button>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h2>부업 파이프라인</h2><span class="muted" id="growthPct">0%</span></div>
+          <div class="bar"><i id="growthBar"></i></div>
+          <p class="note" id="growthNote">배지를 올리면 새 건물과 랜드마크가 열려요.</p>
+          <div class="badges" id="badges"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h2>해금</h2><span class="muted" id="unlockPct">0 / 8</span></div>
+          <div class="unlocks" id="unlockList"></div>
+        </div>
+
+        <div class="card row">
+          <button class="btn ghost" id="btnAutoRotate" type="button" aria-pressed="false">🔄 자동 회전</button>
+          <button class="btn ghost" id="btnResetField" type="button">초기화</button>
+        </div>
+        <p class="tip">건물을 누르면 선택, 끌면 이동. <span class="kbd">+</span>/<span class="kbd">−</span> 층, <span class="kbd">R</span> 회전, <span class="kbd">Del</span> 삭제, <span class="kbd">Enter</span> 실내. 모든 상태는 이 브라우저에만 저장됩니다.</p>
+      </section>
+
+      <!-- ── 방 꾸미기 패널 ── -->
+      <section id="pRoom" style="display:none;flex-direction:column;gap:10px">
+        <div class="card">
+          <div class="roomhead">
+            <div class="bh" id="roomEmoji">🛋️</div>
+            <div>
+              <b id="roomTitle">자유 방</b>
+              <span id="roomSub">바닥·벽·가구를 바꿔 보세요</span>
+            </div>
+          </div>
+          <button class="btn ghost wide" id="btnBackField" type="button" style="margin-top:9px">← 필드맵으로</button>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h2>분위기</h2><span class="muted" id="lightNow">낮</span></div>
+          <div class="seg" id="lightBtns">
+            <button type="button" data-light="day" class="on">☀️ 낮</button>
+            <button type="button" data-light="sunset">🌇 노을</button>
+            <button type="button" data-light="neon">🌙 네온</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>바닥 재질</h3>
+          <div class="swatches" id="floorSwatches"></div>
+          <h3>벽 색상</h3>
+          <div class="swatches" id="wallSwatches"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h2>예시 프리셋</h2><span class="muted">한 번에 시작</span></div>
+          <div class="presets" id="presets"></div>
+        </div>
+
+        <div class="card">
+          <div class="grid2">
+            <button class="btn primary" id="btnShot" type="button">📸 PNG</button>
+            <button class="btn ghost" id="btnSave" type="button">💾 저장</button>
+            <button class="btn ghost" id="btnLoad" type="button">📂 불러오기</button>
+            <button class="btn ghost danger" id="btnClear" type="button">🧹 초기화</button>
+          </div>
+          <button class="btn ghost wide" id="btnShareRoom" type="button" style="margin-top:7px">🔗 공유 링크 복사</button>
+          <p class="tip">가구를 누르면 선택, 끌면 이동. <span class="kbd">R</span> 회전 · <span class="kbd">Del</span> 삭제 · <span class="kbd">Esc</span> 취소</p>
+        </div>
+      </section>
+
+      <section class="card maker">
+        <div class="mb" aria-hidden="true">🎁</div>
+        <div>
+          <b>만든이 · Pickle</b>
+          <p>누구나 무료로 쓰는 미니어처 마을·방 꾸미기 도구예요. 만든 배치는 이 브라우저에만 남습니다.</p>
+          <div class="slot"><span>추천 소품 자리</span><span>제휴·문의 자리</span></div>
+        </div>
+      </section>
+    </aside>
+  </main>
+</div>
+
+<script>
+  window.__clayDiag = { errors: [], ready: false, state: null };
+  window.addEventListener('error', function (e) {
+    window.__clayDiag.errors.push((e && e.message) ? e.message : String(e));
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    var r = e && e.reason;
+    window.__clayDiag.errors.push('rejection: ' + ((r && r.message) ? r.message : String(r)));
+  });
+</script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.min.js",
+    "three/addons/": "./vendor/addons/"
+  }
+}
+</script>
+<script type="module" src="./app.js"></script>
+</body>
+</html>
