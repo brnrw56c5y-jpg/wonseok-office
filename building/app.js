@@ -38,6 +38,7 @@ function mat(color, o) {
     m = new THREE.MeshStandardMaterial(Object.assign({
       color: new THREE.Color(color), roughness: 0.84, metalness: 0.02,
     }, opts));
+    m.userData.shared = true;
     matCache.set(key, m);
   }
   return m;
@@ -71,6 +72,18 @@ function noCast(g) {
   g.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.receiveShadow = true; } });
   return g;
 }
+/* GPU 메모리 정리: 지오메트리는 항상, 재질은 공유본이 아닐 때만 해제 */
+function disposeObj(obj) {
+  if (!obj) return;
+  obj.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    const ms = Array.isArray(o.material) ? o.material : (o.material ? [o.material] : []);
+    ms.forEach((m) => {
+      if (m && (!m.userData || !m.userData.shared)) m.dispose();
+    });
+  });
+}
+
 function put(parent, obj, x, y, z, ry) {
   obj.position.set(x, y, z);
   if (ry) obj.rotation.y = ry;
@@ -737,6 +750,18 @@ const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
 
 function initRenderer() {
+  canvas.addEventListener('webglcontextrestored', function () {
+    if (window.__clayDiag) window.__clayDiag.contextLost = false;
+    var fb2 = document.getElementById('fallback');
+    if (fb2) fb2.hidden = true;
+    resize();
+  });
+  canvas.addEventListener('webglcontextlost', function (ev) {
+    ev.preventDefault();
+    if (window.__clayDiag) window.__clayDiag.contextLost = true;
+    var fb = document.getElementById('fallback');
+    if (fb) fb.hidden = false;
+  });
   renderer = new THREE.WebGLRenderer({
     canvas, antialias: true, alpha: true, preserveDrawingBuffer: true, powerPreference: 'high-performance',
   });
@@ -1233,7 +1258,17 @@ function typeUnlocked(id) { return badgePoints() >= BLD[id].unlock; }
 function landmarkOn(lm) { return badgePoints() >= lm.unlock; }
 
 function fieldHome() {
-  return { pos: new THREE.Vector3(21.5, 19.5, 27.0), target: new THREE.Vector3(0, 1.5, 0), fov: 34 };
+  let reach = 8.5, tall = 6;
+  field.buildings.forEach((b) => {
+    reach = Math.max(reach, Math.abs(b.x) + 2.9, Math.abs(b.z) + 2.9);
+    tall = Math.max(tall, 0.26 + b.floors * FLOOR_H);
+  });
+  const d = clamp(2.4 * reach + 19 + Math.max(0, tall - 8) * 1.6, 32, 74);
+  return {
+    pos: new THREE.Vector3(d * 0.545, d * 0.5, d * 0.68),
+    target: new THREE.Vector3(0, clamp(tall * 0.42, 1.5, 5.4), 0),
+    fov: 34,
+  };
 }
 
 function buildFieldScene() {
@@ -1250,7 +1285,7 @@ function buildFieldScene() {
   const dir = new THREE.DirectionalLight(0xFFF6E6, 2.3);
   dir.position.set(14, 22, 14);
   dir.castShadow = true;
-  dir.shadow.mapSize.set(2048, 2048);
+  dir.shadow.mapSize.set(1536, 1536);
   dir.shadow.bias = -0.0006;
   dir.shadow.normalBias = 0.04;
   const cam = dir.shadow.camera;
@@ -1588,6 +1623,7 @@ function rebuildBuildingGroup(b, dropFloorIndex) {
     });
 
   field.group.remove(old);
+  disposeObj(old);
   field.group.add(ng);
   b.g = ng;
 
@@ -1679,6 +1715,7 @@ function rotateBuilding(b, dir) {
 function removeBuilding(b) {
   if (!b) return;
   field.group.remove(b.g);
+  disposeObj(b.g);
   const i = field.buildings.indexOf(b);
   if (i >= 0) field.buildings.splice(i, 1);
   if (field.selected === b) selectBuildingServer(null);
@@ -2316,6 +2353,7 @@ function updateSelBar() {
 function removeItem(item) {
   if (!item) return;
   room.group.remove(item.g);
+  disposeObj(item.g);
   const i = room.items.indexOf(item);
   if (i >= 0) room.items.splice(i, 1);
   if (room.selected === item) selectItem(null);
@@ -2411,7 +2449,7 @@ function pickItemAt(ev) {
 function ensureGhost() {
   if (!room.pending) { if (room.ghost) room.ghost.visible = false; return; }
   if (!room.ghost || room.ghostType !== room.pending) {
-    if (room.ghost) room.group.remove(room.ghost);
+    if (room.ghost) { room.group.remove(room.ghost); disposeObj(room.ghost); }
     const g = ITEMS[room.pending].build();
     g.traverse((o) => {
       if (o.isMesh) {
@@ -2592,7 +2630,7 @@ const PRESETS = [
 const DEFAULT_PRESET_BY_TYPE = { house: 'cozy', cafe: 'cafe', studio: 'dev', office: 'dev', tower: 'cafe', free: 'dev' };
 
 function clearRoomItems() {
-  room.items.slice().forEach((it) => room.group.remove(it.g));
+  room.items.slice().forEach((it) => { room.group.remove(it.g); disposeObj(it.g); });
   room.items = [];
   room.ticks = [];
   selectItem(null);
@@ -2838,7 +2876,7 @@ function applyPayload(d) {
     });
   }
   /* 건물 */
-  field.buildings.slice().forEach((b) => field.group.remove(b.g));
+  field.buildings.slice().forEach((b) => { field.group.remove(b.g); disposeObj(b.g); });
   field.buildings = [];
   field.seq = 1;
   d.b.forEach((row) => {
@@ -3132,7 +3170,7 @@ function wireUI() {
     syncFieldUI();
   });
   $('btnResetField').addEventListener('click', () => {
-    field.buildings.slice().forEach((b) => field.group.remove(b.g));
+    field.buildings.slice().forEach((b) => { field.group.remove(b.g); disposeObj(b.g); });
     field.buildings = [];
     field.seq = 1;
     field.badges = { kmong: 2, kdp: 2, upaper: 1, webtool: 1, stock: 1 };
