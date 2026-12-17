@@ -3289,9 +3289,11 @@ function boot() {
   refreshSign();
   initFromHash().then((ok) => {
     if (!ok) return;
-    applyFieldCam(true);
     refreshSign();
-    syncFieldUI();
+    if (mode === 'field') {
+      applyFieldCam(true);
+      syncFieldUI();
+    }
     toast('공유된 필드맵을 불러왔어요');
   });
 
