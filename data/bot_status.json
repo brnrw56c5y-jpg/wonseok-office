@@ -1,12 +1,12 @@
 {
  "schema": 1,
- "generated_at": "2026-12-17T17:46:09+09:00",
- "generated_label": "12.17 17:46",
+ "generated_at": "2026-12-17T17:51:34+09:00",
+ "generated_label": "12.17 17:51",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
  "summary": {
   "total": 30,
-  "running": 27,
+  "running": 28,
   "live_count": 5,
   "dry_count": 25,
   "live_pnl_krw": 0,
@@ -82,7 +82,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-17T17:45:50+09:00",
+   "updated_at": "2026-12-17T17:51:24+09:00",
    "state_ok": true
   },
   {
@@ -126,7 +126,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-17T17:45:35+09:00",
+   "updated_at": "2026-12-17T17:51:35+09:00",
    "state_ok": true
   },
   {
@@ -148,7 +148,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-17T17:45:42+09:00",
+   "updated_at": "2026-12-17T17:51:16+09:00",
    "state_ok": true
   },
   {
@@ -170,7 +170,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-17T17:45:42+09:00",
+   "updated_at": "2026-12-17T17:51:16+09:00",
    "state_ok": true
   },
   {
@@ -214,7 +214,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-17T17:45:20+09:00",
+   "updated_at": "2026-12-17T17:51:20+09:00",
    "state_ok": true
   },
   {
@@ -390,7 +390,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-17T17:18:58+09:00",
+   "updated_at": "2026-12-17T17:48:59+09:00",
    "state_ok": true
   },
   {
@@ -468,7 +468,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-17 17:50",
+   "timer_next": "12-17 18:00",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -478,7 +478,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-17T17:40:09+09:00",
+   "updated_at": "2026-12-17T17:50:12+09:00",
    "state_ok": true
   },
   {
@@ -610,7 +610,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-17T17:44:47+09:00",
+   "updated_at": "2026-12-17T17:49:47+09:00",
    "state_ok": true
   },
   {
@@ -642,9 +642,9 @@
    "desc": "2호기 dry-lab 모의",
    "vm": 2,
    "group": "us",
-   "running": false,
+   "running": true,
    "service": "dead",
-   "timer_next": "",
+   "timer_next": "12-17 23:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
