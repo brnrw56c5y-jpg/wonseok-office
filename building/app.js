@@ -268,30 +268,33 @@ function floorTexture(kind) {
   }, rep);
 }
 
-/* 필드 잔디 + 그리드 */
+/* 필드 잔디 + 그리드 (GRID_N×GRID_N 슬롯 · 바깥 MARGIN 여백) */
 function fieldGroundTexture() {
-  return canvasTex('field-ground', 1024, 1024, (x, w, h) => {
+  return canvasTex('field-ground-v2', 1024, 1024, (x, w, h) => {
+    const span = GRID_N * SLOT + MARGIN * 2;      // 잔디 전체 폭
+    const pad = (MARGIN / span) * w;              // 그리드 바깥 여백(px)
+    const gw = w - pad * 2;                       // 슬롯 그리드 영역(px)
+    const s = gw / GRID_N;
     x.fillStyle = '#A7CC8B'; x.fillRect(0, 0, w, h);
-    for (let i = 0; i < 14000; i++) {
+    for (let i = 0; i < 16000; i++) {
       const c = ['#9EC583', '#B2D495', '#96BE7C', '#AED08F'][i % 4];
       x.fillStyle = c;
       x.fillRect(Math.random() * w, Math.random() * h, rnd(2, 6), rnd(2, 6));
     }
-    const n = 5, s = w / n;
-    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
-      if ((i + j) % 2 === 0) { x.fillStyle = 'rgba(255,255,255,.055)'; x.fillRect(i * s, j * s, s, s); }
+    for (let i = 0; i < GRID_N; i++) for (let j = 0; j < GRID_N; j++) {
+      if ((i + j) % 2 === 0) { x.fillStyle = 'rgba(255,255,255,.055)'; x.fillRect(pad + i * s, pad + j * s, s, s); }
     }
     x.strokeStyle = 'rgba(255,255,255,.22)'; x.lineWidth = 2;
-    for (let i = 0; i <= n; i++) {
-      x.beginPath(); x.moveTo(i * s, 0); x.lineTo(i * s, h); x.stroke();
-      x.beginPath(); x.moveTo(0, i * s); x.lineTo(w, i * s); x.stroke();
+    for (let i = 0; i <= GRID_N; i++) {
+      x.beginPath(); x.moveTo(pad + i * s, pad); x.lineTo(pad + i * s, pad + gw); x.stroke();
+      x.beginPath(); x.moveTo(pad, pad + i * s); x.lineTo(pad + gw, pad + i * s); x.stroke();
     }
     /* 중앙 광장 */
     x.fillStyle = 'rgba(236,224,205,.92)';
-    x.beginPath(); x.arc(w / 2, h / 2, s * 0.78, 0, Math.PI * 2); x.fill();
+    x.beginPath(); x.arc(w / 2, h / 2, s * 0.82, 0, Math.PI * 2); x.fill();
     x.strokeStyle = 'rgba(210,193,168,.95)'; x.lineWidth = 7; x.stroke();
     x.fillStyle = 'rgba(214,197,172,.75)';
-    x.beginPath(); x.arc(w / 2, h / 2, s * 0.42, 0, Math.PI * 2); x.fill();
+    x.beginPath(); x.arc(w / 2, h / 2, s * 0.44, 0, Math.PI * 2); x.fill();
   });
 }
 
@@ -764,6 +767,7 @@ function initRenderer() {
   });
   renderer = new THREE.WebGLRenderer({
     canvas, antialias: true, alpha: true, preserveDrawingBuffer: true, powerPreference: 'high-performance',
+    logarithmicDepthBuffer: true,   // 넓어진 필드에서도 원거리 깊이 정밀도 유지(모바일 Safari 잔디 떨림 방지)
   });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.shadowMap.enabled = true;
@@ -772,8 +776,8 @@ function initRenderer() {
   renderer.toneMappingExposure = 1.03;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
-  camera = new THREE.PerspectiveCamera(36, 1, 0.1, 240);
-  camera.position.set(18, 16, 22);
+  camera = new THREE.PerspectiveCamera(36, 1, 0.5, 560);
+  camera.position.set(40, 36, 50);
 
   controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
@@ -936,7 +940,8 @@ function makeFloorModule(kind, lv, spec) {
   lip.position.y = -SLAB + 0.04; struct.add(lip);
 
   /* 바닥재 */
-  const fk = kind === 'ajit' ? 'wood' : kind === 'cafe' ? 'checker' : kind === 'studio' ? 'concrete' : kind === 'office' ? 'carpet' : 'walnut';
+  const fk = kind === 'ajit' ? 'wood' : kind === 'cafe' ? 'checker' : kind === 'studio' ? 'concrete' : kind === 'office' ? 'carpet'
+    : kind === 'mart' ? 'checker' : kind === 'terrace' ? 'wood' : kind === 'gallery' ? 'marble' : 'walnut';
   const fmat = new THREE.MeshStandardMaterial({ map: floorTexture(fk), roughness: 0.92 });
   const surf = rbox(FW - 0.2, 0.08, FD - 0.2, 0.03, fmat);
   surf.position.y = 0.04; struct.add(surf);
@@ -1112,6 +1117,131 @@ function makeFloorModule(kind, lv, spec) {
     const p = makePerson(PAL.mint, PAL.navy, '#F3C9A8', '#3A3040');
     put(inner, p, -1.15, 0.08, -0.75, Math.PI);
     stringLights(inner, -2.3, 1.6, 2.3, 1.6, 2.38, 8, glowRegistry);
+  } else if (kind === 'mart') {
+    /* 미니마트: 진열대 2열 + 냉장고 + 계산대 */
+    const goods = ['#FF8163', '#FFCE5C', '#43CB9B', '#6FB6F5', '#B49BDC', '#F3A9B8'];
+    [-1.35, 0.05].forEach((x, xi) => {
+      for (let r = 0; r < 2; r++) {
+        const grp = new THREE.Group();
+        const body = rbox(1.15, 1.2, 0.42, 0.04, '#F4F2EC');
+        body.position.y = 0.62; grp.add(body);
+        for (let s = 0; s < 3; s++) {
+          const board = rbox(1.08, 0.05, 0.46, 0.02, '#DAD5CB');
+          board.position.y = 0.22 + s * 0.36; grp.add(board);
+          for (let k = 0; k < 4; k++) {
+            const box = rbox(0.17, 0.2, 0.28, 0.03, goods[(s * 4 + k + xi * 3) % goods.length]);
+            box.position.set(-0.39 + k * 0.26, 0.35 + s * 0.36, 0.04); grp.add(box);
+          }
+        }
+        shade(grp); put(inner, grp, x, 0.08, -0.35 + r * 1.2, 0);
+      }
+    });
+    /* 냉장고 (유리문 너머 음료) */
+    const fridge = new THREE.Group();
+    const fbody = rbox(1.0, 1.85, 0.55, 0.06, '#E9EEF2');
+    fbody.position.y = 0.98; fridge.add(fbody);
+    const fglass = plane(0.82, 1.3, glowMat('#D9F1FF', 0.75));
+    fglass.position.set(0, 1.12, 0.285); fglass.userData.noShadow = true; fridge.add(fglass);
+    glowRegistry.push(fglass.material);
+    [-0.28, 0, 0.28].forEach((bx, bi) => {
+      for (let r = 0; r < 3; r++) {
+        const can = cyl(0.06, 0.06, 0.16, goods[(r + bi) % 6], 10);
+        can.position.set(bx, 0.62 + r * 0.4, 0.3); can.userData.noShadow = true; fridge.add(can);
+      }
+    });
+    shade(fridge); put(inner, fridge, 1.95, 0.08, -1.95, 0);
+    /* 계산대 */
+    const counter = rbox(1.5, 0.8, 0.6, 0.06, '#E9D9C2');
+    counter.position.set(1.25, 0.48, 1.65); inner.add(counter);
+    const ctop = rbox(1.6, 0.08, 0.68, 0.03, PAL.wood);
+    ctop.position.set(1.25, 0.9, 1.65); inner.add(ctop);
+    const reg = rbox(0.42, 0.34, 0.34, 0.05, '#3E4A63');
+    reg.position.set(1.05, 1.12, 1.6); inner.add(reg);
+    const regScr = plane(0.3, 0.2, glowMat('#9FE3C8', 0.9));
+    regScr.position.set(1.05, 1.14, 1.78); regScr.userData.noShadow = true; inner.add(regScr);
+    glowRegistry.push(regScr.material);
+    put(inner, bPlant(), -2.1, 0.08, -1.9, 0);
+    stringLights(inner, -2.3, 1.9, 2.3, 1.9, 2.4, 9, glowRegistry);
+    const clerk = makePerson(PAL.sky2, PAL.navy, '#F3C9A8', '#3A3040');
+    put(inner, clerk, 0.2, 0.08, 1.6, -1.57);
+  } else if (kind === 'terrace') {
+    /* 테라스 하우스: 우드 데크 + 파라솔 테이블 + 화단 */
+    const deck = rbox(FW - 0.5, 0.08, FD - 0.5, 0.03, '#D8B78C');
+    deck.position.y = 0.14; inner.add(deck);
+    for (let i = 0; i < 6; i++) {
+      const seam = rbox(FW - 0.56, 0.012, 0.03, 0.006, '#B98F63');
+      seam.position.set(0, 0.19, -2.1 + i * 0.84); seam.userData.noShadow = true; inner.add(seam);
+    }
+    put(inner, bTable(), -0.6, 0.18, 0.4, 0);
+    put(inner, bWoodChair(), 0.25, 0.18, 0.4, -Math.PI / 2);
+    put(inner, bWoodChair(), -1.45, 0.18, 0.4, Math.PI / 2);
+    /* 파라솔 */
+    const pole = cyl(0.045, 0.045, 2.0, PAL.wood3, 10);
+    pole.position.set(-0.6, 1.16, 0.4); inner.add(pole);
+    const canopy = new THREE.Mesh(new THREE.ConeGeometry(1.25, 0.62, 12, 1, true), new THREE.MeshStandardMaterial({
+      color: new THREE.Color(PAL.coral), roughness: 0.85, side: THREE.DoubleSide,
+    }));
+    canopy.position.set(-0.6, 2.45, 0.4); inner.add(canopy);
+    const cap = sph(0.07, PAL.butter, 12); cap.position.set(-0.6, 2.78, 0.4); inner.add(cap);
+    /* 텃밭 화단 */
+    const bed = rbox(1.6, 0.28, 0.62, 0.06, PAL.wood2);
+    bed.position.set(-1.5, 0.32, -1.7); inner.add(bed);
+    const soil = rbox(1.44, 0.08, 0.46, 0.03, '#7A5A44');
+    soil.position.set(-1.5, 0.48, -1.7); inner.add(soil);
+    for (let i = 0; i < 5; i++) {
+      const fx = -2.05 + i * 0.28;
+      const st = cyl(0.015, 0.015, 0.26, PAL.moss2, 6); st.position.set(fx, 0.6, -1.7); inner.add(st);
+      const fl = sph(0.075, ['#FF8A65', '#FFCE5C', '#F3A9B8', '#B49BDC', '#FF8163'][i], 10);
+      fl.position.set(fx, 0.76, -1.7); fl.userData.noShadow = true; inner.add(fl);
+    }
+    put(inner, bSofa(), 1.15, 0.18, -1.9, 0);
+    put(inner, bPlant(), 2.1, 0.18, -0.5, 0);
+    put(inner, bPlant(), -2.15, 0.18, 1.9, 0.6);
+    const lamp = bLamp(); put(inner, lamp, 2.05, 0.18, 0.4, 0);
+    if (lamp.userData.glow) glowRegistry.push.apply(glowRegistry, lamp.userData.glow);
+    stringLights(inner, -2.3, -2.3, 2.3, -2.3, 2.38, 10, glowRegistry);
+    stringLights(inner, -2.3, 1.95, 2.3, 1.95, 2.3, 8, glowRegistry);
+    const cat = bCat(); put(inner, cat, 0.6, 0.18, -1.0, 0.6);
+    if (cat.userData.tick) tickRegistry.push({ fn: cat.userData.tick, ph: 0.5 });
+  } else if (kind === 'gallery') {
+    /* 갤러리: 화이트 월 + 액자 3점 + 조각상 받침대 + 관람 벤치 */
+    const wall = rbox(FW - 0.34, WH - 0.08, 0.08, 0.03, '#FBFBF7');
+    wall.position.set(0, WH / 2, -FD / 2 + 0.22); inner.add(wall);
+    [-1.55, 0, 1.55].forEach((fx, i) => {
+      const fr = rbox(1.14, 0.86, 0.07, 0.02, i === 1 ? PAL.butter2 : PAL.wood3);
+      fr.position.set(fx, 1.62, -FD / 2 + 0.3); inner.add(fr);
+      const pic = plane(0.98, 0.7, new THREE.MeshStandardMaterial({ map: artTexture(), roughness: 0.9 }));
+      pic.position.set(fx, 1.62, -FD / 2 + 0.34); pic.userData.noShadow = true; inner.add(pic);
+      const spot = cyl(0.05, 0.11, 0.12, PAL.navy, 12); spot.position.set(fx, 2.42, -FD / 2 + 0.5); inner.add(spot);
+      const beam = sph(0.06, glowMat('#FFE6B0', 1.3), 10); beam.position.set(fx, 2.36, -FD / 2 + 0.5);
+      beam.userData.noShadow = true; inner.add(beam); glowRegistry.push(beam.material);
+    });
+    [[-1.55, 0.55, PAL.coral, 0.9], [0.05, 0.35, PAL.sky2, 1.02], [1.6, -0.55, PAL.mint2, 1.14]].forEach(([px, pz, col, ph], i) => {
+      const ped = rbox(0.56, ph, 0.56, 0.05, '#F3EFE7');
+      ped.position.set(px, 0.08 + ph / 2, pz); inner.add(ped);
+      const topY = 0.08 + ph;
+      if (i === 0) {
+        const s1 = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.075, 10, 24), mat(col));
+        s1.position.set(px, topY + 0.24, pz); s1.rotation.x = 0.5; inner.add(s1);
+      } else if (i === 1) {
+        const s2 = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.44, 16), mat(col));
+        s2.position.set(px, topY + 0.22, pz); inner.add(s2);
+        const s2b = sph(0.13, PAL.butter, 14); s2b.position.set(px, topY + 0.52, pz); inner.add(s2b);
+      } else {
+        const s3 = sph(0.22, col, 16); s3.scale.set(1, 1.25, 1); s3.position.set(px, topY + 0.26, pz); inner.add(s3);
+      }
+    });
+    const seat = rbox(1.9, 0.14, 0.56, 0.06, PAL.mint);
+    seat.position.set(-0.1, 0.52, 1.55); inner.add(seat);
+    [-0.8, 0.6].forEach((dx) => {
+      const l = rbox(0.14, 0.36, 0.5, 0.04, PAL.wood2); l.position.set(dx, 0.3, 1.55); inner.add(l);
+    });
+    put(inner, bRug(), 0, 0.09, 1.0, 0);
+    put(inner, bPlant(), 2.1, 0.08, 1.9, 0);
+    put(inner, bPlant(), -2.1, 0.08, 1.9, 0.8);
+    stringLights(inner, -2.3, -2.2, 2.3, -2.2, 2.4, 9, glowRegistry);
+    const fan = makePerson(PAL.cream2, PAL.navy, '#F3C9A8', '#4A3B2F');
+    put(inner, fan, 0.85, 0.08, 0.6, -0.9);
   } else { /* pent */
     const glass = new THREE.MeshStandardMaterial({
       color: new THREE.Color('#DCEBF5'), transparent: true, opacity: 0.28,
@@ -1206,9 +1336,17 @@ function makeFloorModule(kind, lv, spec) {
 }
 
 /* ────────────────────────── 7. 필드맵 ────────────────────────── */
-const SLOT = 5.6;            // 건물 배치 간격 (5x5)
-const GRID_N = 5;
-const FIELD_HALF = GRID_N * SLOT / 2;    // 14
+const SLOT = 5.6;                         // 건물 배치 간격 (슬롯 1칸 = 5.6)
+const GRID_N = 9;                         // 9×9 슬롯 그리드 (50.4×50.4)
+const SLOT_MAX = (GRID_N - 1) / 2;        // 4 — 중심(0,0) 기준 가장자리 슬롯 인덱스
+const GRID_HALF = GRID_N * SLOT / 2;      // 25.2 — 슬롯 그리드 절반
+const ROAD_W = 1.2;                       // 테두리 도로 폭
+const MARGIN = 2.4;                       // 잔디 가장자리 여백(도로 + 산책로)
+const GRASS_W = GRID_N * SLOT + MARGIN * 2;   // 55.2 — 잔디 평면 폭
+const BASE_W = GRASS_W + 0.8;             // 56.0 — 베이스 판 폭
+const FIELD_HALF = GRASS_W / 2;           // 27.6 — 부지 절반
+const ROAD_OFF = GRID_HALF + ROAD_W / 2;  // 25.8 — 테두리 도로 중심선
+const GRASS_Y = 0.06;                     // 잔디 평면 높이 (아래 레이어와 0.04 간격)
 
 const BLD = {
   house: { id: 'house', name: '아지트', emoji: '🏠', desc: '1~2층 · 내 방', max: 2, unlock: 0, accent: '#EE7B62', plinth: '#F3D9CC', sign: 'MY AJIT', seq: ['ajit', 'pent'] },
@@ -1216,8 +1354,25 @@ const BLD = {
   studio: { id: 'studio', name: '스튜디오', emoji: '🎬', desc: '1~3층 · 촬영·작업', max: 3, unlock: 8, accent: '#5B6BD6', plinth: '#DFE2F7', sign: 'STUDIO', seq: ['studio', 'studio', 'pent'] },
   office: { id: 'office', name: '오피스 빌딩', emoji: '🏢', desc: '1~4층 · 사무실', max: 4, unlock: 14, accent: '#22A87B', plinth: '#D8EEE3', sign: 'OFFICE', seq: ['office', 'office', 'office', 'pent'] },
   tower: { id: 'tower', name: '루프탑 타워', emoji: '🗼', desc: '1~4층 · 랜드마크', max: 4, unlock: 20, accent: '#7C6BF0', plinth: '#E4DEF9', sign: 'TOWER', seq: ['ajit', 'cafe', 'studio', 'pent'] },
+  mart: { id: 'mart', name: '미니마트', emoji: '🏪', desc: '1~2층 · 편의점', max: 2, unlock: 4, accent: '#F2633F', plinth: '#FBE3D2', sign: 'MART', seq: ['mart', 'mart'] },
+  terrace: { id: 'terrace', name: '테라스 하우스', emoji: '🏡', desc: '1~2층 · 마당 딸린 집', max: 2, unlock: 10, accent: '#2FA897', plinth: '#DDF0EA', sign: 'TERRACE', seq: ['terrace', 'terrace'] },
+  gallery: { id: 'gallery', name: '갤러리', emoji: '🏛️', desc: '1~3층 · 아케이드', max: 3, unlock: 16, accent: '#8E7CC3', plinth: '#EDE6DA', sign: 'GALLERY', seq: ['gallery', 'gallery', 'gallery'] },
 };
-const BLD_ORDER = ['house', 'cafe', 'studio', 'office', 'tower'];
+/* 공유 링크(#s=)의 건물 타입 인덱스 — 기존 5종은 절대 순서를 바꾸지 말고 새 타입은 뒤에만 추가 */
+const BLD_ORDER = ['house', 'cafe', 'studio', 'office', 'tower', 'mart', 'terrace', 'gallery'];
+/* 화면(독·해금 목록)에는 해금 점수 순으로 보여 준다 */
+const BLD_UI = BLD_ORDER.slice().sort((a, b) => BLD[a].unlock - BLD[b].unlock);
+
+/* 필드에 놓는 1칸 소품 — 해금 없이 언제나 무료 */
+const PROPS = {
+  cherry: { id: 'cherry', name: '벚나무', emoji: '🌸', desc: '분홍 꽃나무' },
+  road: { id: 'road', name: '도로 블록', emoji: '🛣️', desc: '차선 있는 아스팔트' },
+  car: { id: 'car', name: '미니카', emoji: '🚗', desc: '주차칸 + 미니카' },
+  bench: { id: 'bench', name: '벤치·가로등', emoji: '🪑', desc: '쉼터 세트' },
+  garden: { id: 'garden', name: '꽃밭', emoji: '🌷', desc: '튤립 화단' },
+};
+const PROP_ORDER = ['cherry', 'road', 'car', 'bench', 'garden'];
+const PROP_BUILD = { cherry: makePropCherry, road: makePropRoad, car: makePropCar, bench: makePropBench, garden: makePropGarden };
 
 const BADGES = [
   { id: 'kmong', name: '크몽', emoji: '💼' },
@@ -1230,15 +1385,15 @@ const MAX_STEP = 5;
 
 const LANDMARKS = [
   { id: 'fountain', name: '분수 광장', emoji: '⛲', unlock: 6, x: 0, z: 0 },
-  { id: 'windmill', name: '미니 풍차', emoji: '🌬️', unlock: 13, x: -SLOT * 2, z: -SLOT * 2 },
-  { id: 'lighttree', name: '빛의 나무', emoji: '✨', unlock: 20, x: SLOT * 2, z: -SLOT * 2 },
+  { id: 'windmill', name: '미니 풍차', emoji: '🌬️', unlock: 13, x: -SLOT * SLOT_MAX, z: -SLOT * SLOT_MAX },
+  { id: 'lighttree', name: '빛의 나무', emoji: '✨', unlock: 20, x: SLOT * SLOT_MAX, z: -SLOT * SLOT_MAX },
 ];
 
 const field = {
   scene: null, group: null,
-  buildings: [], seq: 1,
+  buildings: [], props: [], seq: 1,
   badges: { kmong: 2, kdp: 2, upaper: 1, webtool: 1, stock: 1 },
-  selected: null, pending: null,
+  selected: null, pending: null, pendingProp: null,
   ghost: null, ghostOk: true,
   selBox: null,
   drag: null,
@@ -1258,15 +1413,17 @@ function typeUnlocked(id) { return badgePoints() >= BLD[id].unlock; }
 function landmarkOn(lm) { return badgePoints() >= lm.unlock; }
 
 function fieldHome() {
-  let reach = 8.5, tall = 6;
+  let reach = FIELD_HALF, tall = 6;
   field.buildings.forEach((b) => {
     reach = Math.max(reach, Math.abs(b.x) + 2.9, Math.abs(b.z) + 2.9);
     tall = Math.max(tall, 0.26 + b.floors * FLOOR_H);
   });
-  const d = clamp(2.4 * reach + 19 + Math.max(0, tall - 8) * 1.6, 32, 74);
+  const d = clamp(reach * 3.2 + 30 + Math.max(0, tall - 8) * 1.4, 60, 340);
+  /* 시선을 살짝 아래로 내려 부지가 화면 아래 독에 가리지 않고 위아래 가운데에 오게 한다 */
+  const ty = clamp(tall * 0.42, 1.5, 5.4) - d * 0.086;
   return {
     pos: new THREE.Vector3(d * 0.545, d * 0.5, d * 0.68),
-    target: new THREE.Vector3(0, clamp(tall * 0.42, 1.5, 5.4), 0),
+    target: new THREE.Vector3(0, ty, 0),
     fov: 34,
   };
 }
@@ -1283,60 +1440,76 @@ function buildFieldScene() {
   const hemi = new THREE.HemisphereLight(0xFFF8EC, 0xB9CBA6, 1.1);
   sc.add(hemi);
   const dir = new THREE.DirectionalLight(0xFFF6E6, 2.3);
-  dir.position.set(14, 22, 14);
+  dir.position.set(26, 36, 22);
   dir.castShadow = true;
   dir.shadow.mapSize.set(1536, 1536);
-  dir.shadow.bias = -0.0006;
-  dir.shadow.normalBias = 0.04;
+  dir.shadow.bias = -0.0005;
+  dir.shadow.normalBias = 0.06;
   const cam = dir.shadow.camera;
-  cam.left = -20; cam.right = 20; cam.top = 22; cam.bottom = -20; cam.near = 1; cam.far = 70;
+  cam.left = -34; cam.right = 34; cam.top = 34; cam.bottom = -34; cam.near = 1; cam.far = 130;
   cam.updateProjectionMatrix();
   dir.target.position.set(0, 3, 0);
   sc.add(dir); sc.add(dir.target);
   const fill = new THREE.DirectionalLight(0xCFE2FF, 0.55);
-  fill.position.set(-14, 10, -12); sc.add(fill);
+  fill.position.set(-26, 16, -20); sc.add(fill);
   field.lights = { hemi, dir, fill };
 
-  /* 베이스 · 잔디 */
-  const base = rbox(31.4, 1.1, 31.4, 0.35, '#E6D8C0');
-  base.position.y = -0.55; field.group.add(base);
-  const baseRim = rbox(30.9, 0.16, 30.9, 0.3, '#D3C3A8');
-  baseRim.position.y = -0.02; field.group.add(baseRim);
+  /* ── 바닥 레이어(Z-fighting 방지): 높이를 0.03~0.04 이상씩 확실히 분리 ──
+     베이스 윗면 0.00 → 테두리 0.02 → 잔디 평면 0.06 → 도로 박스 0.09~0.18 → 부지 표시 0.10 → 선택/고스트 0.12↑ */
+  const base = rbox(BASE_W, 1.2, BASE_W, 0.35, '#E6D8C0');
+  base.position.y = -0.6; field.group.add(base);                       // 윗면 y = 0.00
+  const baseRim = rbox(BASE_W - 0.5, 0.3, BASE_W - 0.5, 0.3, '#D3C3A8');
+  baseRim.position.y = -0.13; field.group.add(baseRim);                 // 윗면 y = 0.02
 
-  const grassMat = new THREE.MeshStandardMaterial({ map: fieldGroundTexture(), roughness: 0.98 });
-  const grass = new THREE.Mesh(new THREE.PlaneGeometry(28, 28), grassMat);
-  grass.rotation.x = -Math.PI / 2; grass.position.y = 0.06; grass.receiveShadow = true;
+  const grassMat = new THREE.MeshStandardMaterial({
+    map: fieldGroundTexture(), roughness: 0.98, metalness: 0,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+  });
+  const grass = new THREE.Mesh(new THREE.PlaneGeometry(GRASS_W, GRASS_W), grassMat);
+  grass.rotation.x = -Math.PI / 2; grass.position.y = GRASS_Y; grass.receiveShadow = true;
   field.group.add(grass);
 
-  /* 테두리 길 */
+  /* 테두리 도로 — 네 변이 겹치지 않게 길이를 맞춰 코너 z-fighting 방지 */
   const pathMat = mat('#EFE6D4', { roughness: 0.95 });
-  [[0, 14.4, 28.6, 1.5], [0, -14.4, 28.6, 1.5]].forEach(([x, z, w, d]) => {
-    const p = rbox(w, 0.08, d, 0.06, pathMat);
-    p.position.set(x, 0.09, z); field.group.add(p);
+  const roadY = GRASS_Y + 0.03 + 0.045;   // 바닥 0.09 · 윗면 0.18
+  [[0, ROAD_OFF, GRASS_W - 0.2, ROAD_W], [0, -ROAD_OFF, GRASS_W - 0.2, ROAD_W]].forEach(([x, z, w, d]) => {
+    const p = rbox(w, 0.09, d, 0.06, pathMat);
+    p.position.set(x, roadY, z); field.group.add(p);
   });
-  [[14.4, 0, 1.5, 28.6], [-14.4, 0, 1.5, 28.6]].forEach(([x, z, w, d]) => {
-    const p = rbox(w, 0.08, d, 0.06, pathMat);
-    p.position.set(x, 0.09, z); field.group.add(p);
+  [[ROAD_OFF, 0, ROAD_W, GRID_N * SLOT], [-ROAD_OFF, 0, ROAD_W, GRID_N * SLOT]].forEach(([x, z, w, d]) => {
+    const p = rbox(w, 0.09, d, 0.06, pathMat);
+    p.position.set(x, roadY, z); field.group.add(p);
   });
 
-  /* 둘레 가로수 · 벤치 */
-  [[-13.6, -13.6, 2.3], [13.6, -13.6, 2.1], [13.6, 13.6, 2.2], [-13.6, 13.6, 2.0], [-13.6, 6.4, 1.8], [13.6, 6.4, 1.8], [-13.6, -6.4, 1.9], [13.6, -6.4, 1.9]]
-    .forEach(([x, z, h], i) => {
-      const t = makeTree(h, 0.95);
-      t.position.set(x, 0.07, z); t.rotation.y = i * 1.1;
-      field.group.add(t);
-    });
-  [[-6.6, 14.3], [6.6, 14.3]].forEach(([x, z]) => {
-    const b = new THREE.Group();
-    const seat = rbox(1.1, 0.08, 0.36, 0.03, PAL.wood); seat.position.y = 0.34; b.add(seat);
-    const bk = rbox(1.1, 0.36, 0.08, 0.03, PAL.wood2); bk.position.set(0, 0.52, -0.17); b.add(bk);
-    [-0.44, 0.44].forEach((dx) => {
-      const l = rbox(0.07, 0.32, 0.32, 0.02, PAL.wood3); l.position.set(dx, 0.17, 0); b.add(l);
-    });
-    shade(b); b.position.set(x, 0.07, z); field.group.add(b);
+  /* 둘레 가로수 (바깥 잔디 여백) */
+  const edgeT = GRID_HALF + 1.8;          // 27.0
+  const treePos = [];
+  [[1, 1], [1, -1], [-1, 1], [-1, -1]].forEach(([sx, sz]) => treePos.push([sx * edgeT, sz * edgeT, 2.5]));
+  [15.5, -15.5].forEach((v) => {
+    treePos.push([v, edgeT, 1.95], [v, -edgeT, 1.95], [edgeT, v, 1.95], [-edgeT, v, 1.95]);
   });
+  treePos.forEach(([x, z, h], i) => {
+    const t = makeTree(h, 0.95);
+    t.position.set(x, GRASS_Y + 0.02, z); t.rotation.y = i * 1.1;
+    field.group.add(t);
+  });
+  /* 벤치 — 앞뒤·양옆 산책로에서 필드 쪽을 바라보게 */
+  [[-7.5, edgeT, Math.PI], [7.5, edgeT, Math.PI], [-7.5, -edgeT, 0], [7.5, -edgeT, 0],
+   [edgeT, -7.5, -Math.PI / 2], [edgeT, 7.5, -Math.PI / 2], [-edgeT, 7.5, Math.PI / 2], [-edgeT, -7.5, Math.PI / 2]]
+    .forEach(([x, z, ry]) => {
+      const b = new THREE.Group();
+      const seat = rbox(1.1, 0.08, 0.36, 0.03, PAL.wood); seat.position.y = 0.34; b.add(seat);
+      const bk = rbox(1.1, 0.36, 0.08, 0.03, PAL.wood2); bk.position.set(0, 0.52, -0.17); b.add(bk);
+      [-0.44, 0.44].forEach((dx) => {
+        const l = rbox(0.07, 0.32, 0.32, 0.02, PAL.wood3); l.position.set(dx, 0.17, 0); b.add(l);
+      });
+      shade(b); b.position.set(x, GRASS_Y + 0.02, z); b.rotation.y = ry; field.group.add(b);
+    });
   /* 가로등 */
-  [[-14.5, 0], [14.5, 0], [0, 14.5], [0, -14.5]].forEach(([x, z]) => {
+  const lampPos = [];
+  [0, -14.4, 14.4].forEach((v) => lampPos.push([v, ROAD_OFF], [v, -ROAD_OFF]));
+  [-14.4, 14.4].forEach((v) => lampPos.push([ROAD_OFF, v], [-ROAD_OFF, v]));
+  lampPos.forEach(([x, z]) => {
     const lp = new THREE.Group();
     const pole = cyl(0.06, 0.075, 2.1, PAL.navy, 12);
     pole.position.y = 1.05; lp.add(pole);
@@ -1344,25 +1517,30 @@ function buildFieldScene() {
     head.position.y = 2.2; lp.add(head);
     const cap = cyl(0.1, 0.2, 0.12, PAL.navy, 12);
     cap.position.y = 2.36; lp.add(cap);
-    shade(lp); lp.position.set(x, 0.07, z); field.group.add(lp);
+    shade(lp); lp.position.set(x, roadY + 0.045, z); field.group.add(lp);
     glowRegistry.push(head.material);
   });
 
-  /* 잠긴 부지 표시 */
+  /* 잠긴 부지 표시 — 잔디 위 0.04 (polygonOffset로 보강) */
   field.plots = [];
   LANDMARKS.forEach((lm) => {
     const p = plane(SLOT - 0.7, SLOT - 0.7, new THREE.MeshStandardMaterial({
       map: plotTexture(), transparent: true, roughness: 1, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
     }));
-    p.rotation.x = -Math.PI / 2; p.position.set(lm.x, 0.075, lm.z);
+    p.rotation.x = -Math.PI / 2; p.position.set(lm.x, GRASS_Y + 0.04, lm.z);
     p.userData.noShadow = true; field.group.add(p);
     field.plots.push(p);
   });
 
-  /* 랜드마크 3종 */
+  /* 랜드마크 3종 — LANDMARKS 좌표(중앙 광장·뒤쪽 두 모서리)에 배치 */
   field.fountain = makeFountain(); field.group.add(field.fountain);
   field.windmill = makeWindmill(); field.group.add(field.windmill);
   field.lighttree = makeLightTree(); field.group.add(field.lighttree);
+  LANDMARKS.forEach((lm) => {
+    const obj = field[lm.id];
+    if (obj) obj.position.set(lm.x, GRASS_Y + 0.02, lm.z);
+  });
 
   /* 구름 */
   field.cloudGroup = [];
@@ -1375,9 +1553,9 @@ function buildFieldScene() {
       b.userData.noShadow = true; c.add(b);
     }
     c.userData.a = i * 1.6;
-    c.userData.r = 21 + i * 2.6;
-    c.userData.y = 19 + i * 2.6;
-    c.userData.sp = 0.025 + i * 0.008;
+    c.userData.r = 38 + i * 4.4;
+    c.userData.y = 27 + i * 3.4;
+    c.userData.sp = 0.018 + i * 0.005;
     field.group.add(c);
     field.cloudGroup.push(c);
   }
@@ -1401,41 +1579,44 @@ function buildFieldScene() {
   const face = plane(2.9, 0.94, new THREE.MeshStandardMaterial({ map: field.signTex, roughness: 0.8 }));
   face.position.set(0, 1.9, 0.07); face.userData.noShadow = true; sg.add(face);
   shade(sg);
-  sg.position.set(-7.6, 0.07, 14.6); field.group.add(sg);
+  sg.position.set(-12.5, GRASS_Y + 0.02, edgeT); field.group.add(sg);
   field.sign = sg;
 
-  /* 선택 박스 */
+  /* 선택 박스 — 잔디 위 0.095 (윗면 0.145) · polygonOffset */
   const selBox = new THREE.Group();
-  const em = new THREE.MeshBasicMaterial({ color: 0xFF8163, transparent: true, opacity: 0.9, depthWrite: false });
+  const em = new THREE.MeshBasicMaterial({ color: 0xFF8163, transparent: true, opacity: 0.9, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
   [[0, -(SLOT / 2 - 0.3)], [0, SLOT / 2 - 0.3]].forEach(([x, z]) => {
     const m = new THREE.Mesh(new THREE.BoxGeometry(SLOT - 0.6, 0.05, 0.1), em);
-    m.position.set(x, 0.12, z); selBox.add(m);
+    m.position.set(x, 0.13, z); selBox.add(m);
   });
   [[-(SLOT / 2 - 0.3), 0], [SLOT / 2 - 0.3, 0]].forEach(([x, z]) => {
     const m = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.05, SLOT - 0.6), em);
-    m.position.set(x, 0.12, z); selBox.add(m);
+    m.position.set(x, 0.13, z); selBox.add(m);
   });
   selBox.visible = false;
   field.group.add(selBox);
   field.selBox = selBox;
 
-  /* 배치 고스트 */
+  /* 배치 고스트 — 박스 바닥 0.10 (잔디 위 0.04) */
   const gh = new THREE.Group();
   const gm = new THREE.MeshStandardMaterial({ color: '#43CB9B', transparent: true, opacity: 0.3, depthWrite: false, roughness: 0.7 });
   const ghBox = new THREE.Mesh(new THREE.BoxGeometry(SLOT - 0.5, 2.4, SLOT - 0.5), gm);
-  ghBox.position.y = 1.2; gh.add(ghBox);
+  ghBox.position.y = 1.3; gh.add(ghBox);
   const ghEdge = new THREE.LineSegments(
     new THREE.EdgesGeometry(new THREE.BoxGeometry(SLOT - 0.5, 0.02, SLOT - 0.5)),
     new THREE.LineBasicMaterial({ color: 0x22A87B }));
-  ghEdge.position.y = 0.14; gh.add(ghEdge);
+  ghEdge.position.y = 0.16; gh.add(ghEdge);
   gh.visible = false;
   field.ghost = gh;
+  field.ghostBox = ghBox;
   field.ghostMat = gm;
   field.group.add(gh);
 
-  /* 저장된 건물 복원 */
+  /* 저장된 건물 · 소품 복원 (v1 저장 데이터에는 props가 없어도 그대로 동작) */
   field.buildings.forEach((b) => { if (b.g) field.group.remove(b.g); });
+  field.props.forEach((p) => { if (p.g) field.group.remove(p.g); });
   field.buildings = [];
+  field.props = [];
   field.seq = 1;
   const saved = LS.get(KEY_FIELD, null);
   if (saved && Array.isArray(saved.buildings) && saved.buildings.length) {
@@ -1448,6 +1629,10 @@ function buildFieldScene() {
     saved.buildings.forEach((row) => {
       if (!BLD[row.t]) return;
       createBuilding(row.t, row.f, row.x, row.z, row.rot, row.id);
+    });
+    (saved.props || []).forEach((row) => {
+      if (!PROPS[row.t]) return;
+      createProp(row.t, row.x, row.z, row.rot, row.id);
     });
   } else {
     createBuilding('house', 1, -SLOT, SLOT, 0);
@@ -1543,6 +1728,111 @@ function makeLightTree() {
   return g;
 }
 
+/* ── 필드 소품 빌더 (1칸 슬롯용 · 원점 = 칸 중심, 바닥면 y=0) ── */
+function makePropCherry() {
+  const g = new THREE.Group();
+  const trunk = cyl(0.16, 0.24, 1.5, '#8A5E3B', 12); trunk.position.y = 0.75; g.add(trunk);
+  const cols = ['#FFC2D4', '#FFB3C8', '#FFD6E2', '#FFE3EC'];
+  for (let i = 0; i < 16; i++) {
+    const b = sph(rnd(0.42, 0.6), cols[i % 4], 14);
+    b.scale.set(1, 0.86, 1);
+    const a = i * 2.399; const r = i === 0 ? 0 : rnd(0.3, 1.05);
+    b.position.set(Math.cos(a) * r, 1.55 + rnd(0, 0.95), Math.sin(a) * r);
+    g.add(b);
+  }
+  for (let i = 0; i < 12; i++) {
+    const p = cyl(0.08, 0.08, 0.015, '#FFD6E2', 8);
+    p.position.set(rnd(-1.5, 1.5), 0.03, rnd(-1.5, 1.5)); p.userData.noShadow = true; g.add(p);
+  }
+  return shade(g);
+}
+
+function makePropRoad() {
+  const g = new THREE.Group();
+  const slab = rbox(SLOT - 0.1, 0.1, SLOT - 0.1, 0.03, '#7C8294');
+  slab.position.y = 0.05; g.add(slab);                       // 윗면 0.10
+  /* 인도 가장자리 (윗면 0.16) */
+  [-1, 1].forEach((s) => {
+    const curb = rbox(SLOT - 0.1, 0.16, 0.5, 0.03, '#EFE6D4');
+    curb.position.set(0, 0.08, s * (SLOT / 2 - 0.3)); g.add(curb);
+  });
+  /* 중앙 점선 — 아스팔트 윗면에서 0.02 위 */
+  for (let i = -2; i <= 2; i++) {
+    const dash = rbox(0.5, 0.03, 0.14, 0.01, '#FFF8EA');
+    dash.position.set(i * 1.05, 0.135, 0); dash.userData.noShadow = true; g.add(dash);
+  }
+  return shade(g);
+}
+
+function makePropCar() {
+  const g = new THREE.Group();
+  const bay = rbox(SLOT - 0.5, 0.07, SLOT - 0.5, 0.03, '#D9DEE6');
+  bay.position.y = 0.035; g.add(bay);                        // 윗면 0.07
+  [-1, 1].forEach((s) => {
+    const line = rbox(0.1, 0.02, SLOT - 1.4, 0.01, '#FFF8EA');
+    line.position.set(s * (SLOT / 2 - 0.95), 0.10, 0); line.userData.noShadow = true; g.add(line);
+  });
+  const car = new THREE.Group();
+  const body = rbox(1.25, 0.42, 2.25, 0.16, '#FF8163');
+  body.position.y = 0.38; car.add(body);
+  const cab = rbox(1.08, 0.4, 1.15, 0.16, '#FFA58C');
+  cab.position.set(0, 0.72, -0.12); car.add(cab);
+  const glass = rbox(1.12, 0.24, 1.02, 0.1, '#BFE3F7', { roughness: 0.25, metalness: 0.1 });
+  glass.position.set(0, 0.74, -0.12); car.add(glass);
+  [[-0.62, 0.72], [0.62, 0.72], [-0.62, -0.72], [0.62, -0.72]].forEach(([x, z]) => {
+    const w = cyl(0.24, 0.24, 0.18, '#3B3B44', 18);
+    w.rotation.z = Math.PI / 2; w.position.set(x, 0.24, z); car.add(w);
+    const hub = cyl(0.1, 0.1, 0.2, '#E9E4DA', 12);
+    hub.rotation.z = Math.PI / 2; hub.position.set(x, 0.24, z); car.add(hub);
+  });
+  [-0.36, 0.36].forEach((x) => {
+    const hl = sph(0.09, glowMat('#FFF0B8', 1.2), 10);
+    hl.position.set(x, 0.4, 1.1); hl.userData.noShadow = true; car.add(hl);
+    glowRegistry.push(hl.material);
+    const tl = sph(0.07, '#E0554A', 10);
+    tl.position.set(x, 0.42, -1.1); tl.userData.noShadow = true; car.add(tl);
+  });
+  shade(car); put(g, car, 0, 0.07, 0.05, 0);
+  return g;
+}
+
+function makePropBench() {
+  const g = new THREE.Group();
+  const seat = rbox(2.2, 0.1, 0.5, 0.04, PAL.wood); seat.position.set(-0.5, 0.42, 0); g.add(seat);
+  const bk = rbox(2.2, 0.42, 0.09, 0.04, PAL.wood2); bk.position.set(-0.5, 0.68, -0.22); g.add(bk);
+  [-1.35, 0.35].forEach((x) => {
+    const leg = rbox(0.1, 0.42, 0.46, 0.03, PAL.wood3); leg.position.set(x, 0.21, 0); g.add(leg);
+  });
+  /* 가로등 */
+  const base = cyl(0.2, 0.24, 0.12, PAL.navy, 16); base.position.set(1.55, 0.06, 0); g.add(base);
+  const pole = cyl(0.055, 0.07, 2.2, PAL.navy, 12); pole.position.set(1.55, 1.2, 0); g.add(pole);
+  const head = sph(0.22, glowMat('#FFE0A0', 1.1), 14); head.position.set(1.55, 2.42, 0); head.userData.noShadow = true; g.add(head);
+  glowRegistry.push(head.material);
+  const cap = cyl(0.12, 0.24, 0.14, PAL.navy, 12); cap.position.set(1.55, 2.6, 0); g.add(cap);
+  /* 작은 화분 */
+  const pot = cyl(0.16, 0.12, 0.22, PAL.terracotta, 14); pot.position.set(0.8, 0.11, 1.6); g.add(pot);
+  const bush = sph(0.2, PAL.moss, 12); bush.scale.set(1, 0.9, 1); bush.position.set(0.8, 0.36, 1.6); g.add(bush);
+  return shade(g);
+}
+
+function makePropGarden() {
+  const g = new THREE.Group();
+  const soil = rbox(SLOT - 1.0, 0.26, SLOT - 1.0, 0.18, '#D9B88F');
+  soil.position.y = 0.13; g.add(soil);
+  const dirt = rbox(SLOT - 1.25, 0.08, SLOT - 1.25, 0.16, '#7A5A44');
+  dirt.position.y = 0.28; g.add(dirt);
+  const cols = ['#FF8A65', '#FFCE5C', '#F3A9B8', '#B49BDC', '#FF8163', '#FFF3DC'];
+  for (let i = 0; i < 14; i++) {
+    const fx = -1.8 + (i % 5) * 0.9 + ((i / 5 | 0) % 2) * 0.3;
+    const fz = -1.15 + Math.floor(i / 5) * 1.15;
+    if (Math.abs(fx) > 2.1 || Math.abs(fz) > 2.1) continue;
+    const st = cyl(0.03, 0.035, 0.42, PAL.moss2, 6); st.position.set(fx, 0.5, fz); g.add(st);
+    const leaf = sph(0.12, PAL.moss, 10); leaf.scale.set(1.4, 0.4, 0.7); leaf.position.set(fx + 0.1, 0.42, fz); g.add(leaf);
+    const fl = sph(0.12, cols[i % 6], 12); fl.scale.set(1, 0.9, 1); fl.position.set(fx, 0.78, fz); fl.userData.noShadow = true; g.add(fl);
+  }
+  return shade(g);
+}
+
 function refreshLandmarks(instant) {
   LANDMARKS.forEach((lm) => {
     const obj = field[lm.id];
@@ -1568,6 +1858,7 @@ function createBuilding(type, floors, x, z, rot, id) {
   const spec = BLD[type];
   if (!spec) return null;
   const b = {
+    kind: 'bld',
     id: id || ('b' + (field.seq++)),
     type,
     floors: clamp(floors || 1, 1, spec.max),
@@ -1588,6 +1879,31 @@ function createBuilding(type, floors, x, z, rot, id) {
   return b;
 }
 
+/* 1칸 소품 배치 (건물과 같은 슬롯 규칙을 따른다) */
+function createProp(type, x, z, rot, id) {
+  const spec = PROPS[type];
+  if (!spec) return null;
+  const p = {
+    kind: 'prop',
+    id: id || ('p' + (field.seq++)),
+    type,
+    x: snapSlot(x), z: snapSlot(z),
+    rot: rot || 0,
+    g: null,
+  };
+  const g = new THREE.Group();
+  g.position.set(p.x, GRASS_Y, p.z);
+  g.rotation.y = p.rot;
+  g.userData.propRef = p;
+  const builder = PROP_BUILD[type];
+  if (builder) g.add(builder());
+  p.g = g;
+  field.group.add(g);
+  field.props.push(p);
+  syncFieldUI();
+  return p;
+}
+
 function rebuildBuildingGroup(b, dropFloorIndex) {
   const spec = BLD[b.type];
   const old = b.g;
@@ -1599,7 +1915,7 @@ function rebuildBuildingGroup(b, dropFloorIndex) {
   const plinth = rbox(SLOT - 0.45, 0.26, SLOT - 0.45, 0.1, spec.plinth);
   plinth.position.y = 0.13; ng.add(plinth);
   const plinthEdge = rbox(SLOT - 0.25, 0.08, SLOT - 0.25, 0.05, '#D9CBB2');
-  plinthEdge.position.y = 0.03; ng.add(plinthEdge);
+  plinthEdge.position.y = 0.06; ng.add(plinthEdge);   // 윗면 0.10 — 잔디(0.06) 위 0.04
 
   const floorsG = new THREE.Group();
   floorsG.position.y = 0.26;
@@ -1637,7 +1953,7 @@ function rebuildBuildingGroup(b, dropFloorIndex) {
 
 function snapSlot(v) {
   const s = Math.round(v / SLOT) * SLOT;
-  return clamp(s, -SLOT * 2, SLOT * 2);
+  return clamp(s, -SLOT * SLOT_MAX, SLOT * SLOT_MAX);
 }
 function slotKey(x, z) {
   return Math.round(x / SLOT) + ',' + Math.round(z / SLOT);
@@ -1648,10 +1964,16 @@ function isReservedSlot(x, z) {
 function buildingAtSlot(x, z, ignore) {
   return field.buildings.find((b) => b !== ignore && Math.abs(b.x - x) < 0.1 && Math.abs(b.z - z) < 0.1);
 }
+function propAtSlot(x, z, ignore) {
+  return field.props.find((p) => p !== ignore && Math.abs(p.x - x) < 0.1 && Math.abs(p.z - z) < 0.1);
+}
+function itemAtSlot(x, z, ignore) {
+  return buildingAtSlot(x, z, ignore) || propAtSlot(x, z, ignore) || null;
+}
 function canPlace(x, z, ignore) {
-  if (Math.abs(x) > SLOT * 2 + 0.01 || Math.abs(z) > SLOT * 2 + 0.01) return false;
+  if (Math.abs(x) > SLOT * SLOT_MAX + 0.01 || Math.abs(z) > SLOT * SLOT_MAX + 0.01) return false;
   if (isReservedSlot(x, z)) return false;
-  return !buildingAtSlot(x, z, ignore);
+  return !itemAtSlot(x, z, ignore);
 }
 
 function selectBuildingServer(b) {
@@ -1664,21 +1986,29 @@ function selectBuildingServer(b) {
   }
   field.selBox.visible = true;
   field.selBox.position.set(b.x, 0, b.z);
-  window.__clayDiag.sel = { type: b.type, floors: b.floors, max: BLD[b.type] ? BLD[b.type].max : null, id: b.id };
-  $('stageChip').textContent = BLD[b.type].emoji + ' ' + BLD[b.type].name + ' · ' + b.floors + '층';
+  if (b.kind === 'prop') {
+    const sp = PROPS[b.type];
+    window.__clayDiag.sel = { kind: 'prop', type: b.type, id: b.id };
+    $('stageChip').textContent = sp.emoji + ' ' + sp.name + ' · 소품';
+  } else {
+    window.__clayDiag.sel = { kind: 'bld', type: b.type, floors: b.floors, max: BLD[b.type] ? BLD[b.type].max : null, id: b.id };
+    $('stageChip').textContent = BLD[b.type].emoji + ' ' + BLD[b.type].name + ' · ' + b.floors + '층';
+  }
   updateFieldSelbar();
 }
 
 function updateFieldSelbar() {
   const bar = $('selbar');
   const b = field.selected;
-  const show = !!(b && !field.pending);
+  const show = !!(b && !field.pending && !field.pendingProp);
   bar.hidden = !show;
   if (!show) return;
-  $('selName').textContent = BLD[b.type].name;
+  const isProp = b.kind === 'prop';
+  $('selName').textContent = isProp ? PROPS[b.type].name : BLD[b.type].name;
   Array.from(bar.querySelectorAll('button[data-act]')).forEach((btn) => {
     const act = btn.dataset.act;
-    btn.hidden = (act === 'dup');
+    btn.hidden = (act === 'dup') || (isProp && (act === 'down' || act === 'up' || act === 'enter'));
+    if (isProp) { btn.disabled = false; return; }
     if (act === 'down') btn.disabled = b.floors <= 1;
     else if (act === 'up') btn.disabled = b.floors >= BLD[b.type].max;
     else btn.disabled = false;
@@ -1686,6 +2016,7 @@ function updateFieldSelbar() {
 }
 
 function changeBuildingFloors(b, dir) {
+  if (!b || b.kind === 'prop') return;
   const spec = BLD[b.type];
   const next = clamp(b.floors + dir, 1, spec.max);
   if (next === b.floors) {
@@ -1716,6 +2047,15 @@ function removeBuilding(b) {
   if (!b) return;
   field.group.remove(b.g);
   disposeObj(b.g);
+  if (b.kind === 'prop') {
+    const i = field.props.indexOf(b);
+    if (i >= 0) field.props.splice(i, 1);
+    if (field.selected === b) selectBuildingServer(null);
+    saveField();
+    syncFieldUI();
+    toast(PROPS[b.type].name + ' 소품을 치웠어요');
+    return;
+  }
   const i = field.buildings.indexOf(b);
   if (i >= 0) field.buildings.splice(i, 1);
   if (field.selected === b) selectBuildingServer(null);
@@ -1763,9 +2103,13 @@ function refreshSign() {
 /* ── 필드 저장 ── */
 function saveField() {
   LS.set(KEY_FIELD, {
+    v: 2,
     badges: field.badges,
     buildings: field.buildings.map((b) => ({
       id: b.id, t: b.type, f: b.floors, x: b.x, z: b.z, rot: +b.rot.toFixed(3),
+    })),
+    props: field.props.map((p) => ({
+      id: p.id, t: p.type, x: p.x, z: p.z, rot: +p.rot.toFixed(3),
     })),
   });
   syncFieldUI();
@@ -1774,7 +2118,7 @@ function saveField() {
 /* ── 필드 UI ── */
 function syncFieldUI() {
   const total = field.buildings.reduce((s, b) => s + b.floors, 0);
-  $('fieldStat').textContent = field.buildings.length + '채 · ' + total + '층';
+  $('fieldStat').textContent = field.buildings.length + '채 · ' + total + '층' + (field.props.length ? ' · 소품 ' + field.props.length : '');
   $('statB').textContent = field.buildings.length;
   $('statF').textContent = total;
   $('statP').textContent = badgePoints();
@@ -1784,7 +2128,7 @@ function syncFieldUI() {
   const pct = Math.round((p / maxP) * 100);
   $('growthBar').style.width = pct + '%';
   $('growthPct').textContent = pct + '%';
-  const nextBld = BLD_ORDER.map((id) => BLD[id]).find((s) => badgePoints() < s.unlock);
+  const nextBld = BLD_UI.map((id) => BLD[id]).find((s) => badgePoints() < s.unlock);
   const nextLm = LANDMARKS.find((l) => !landmarkOn(l));
   $('growthNote').innerHTML = (nextBld || nextLm)
     ? '배지 <b>' + p + '점</b>' +
@@ -1814,7 +2158,7 @@ function syncFieldUI() {
   });
 
   const list = $('unlockList');
-  const items = BLD_ORDER.map((id) => {
+  const items = BLD_UI.map((id) => {
     const s = BLD[id];
     return { emoji: s.emoji, name: s.name, desc: s.desc, need: s.unlock, on: typeUnlocked(id) };
   }).concat(LANDMARKS.map((l) => ({ emoji: l.emoji, name: l.name, desc: '보너스 랜드마크', need: l.unlock, on: landmarkOn(l) })));
@@ -1830,7 +2174,7 @@ function syncFieldUI() {
 
   buildFieldDock();
   window.__clayDiag.state = {
-    mode, buildings: field.buildings.length, floors: total, badges: p,
+    mode, buildings: field.buildings.length, props: field.props.length, floors: total, badges: p,
     items: room.items.length, light: room.light, raw: Object.assign({}, field.badges),
   };
 }
@@ -1841,7 +2185,7 @@ function buildFieldDock() {
   if (box.dataset.kind === 'field') { /* 갱신만 */ } else {
     box.dataset.kind = 'field';
     box.innerHTML = '';
-    BLD_ORDER.forEach((id) => {
+    BLD_UI.forEach((id) => {
       const s = BLD[id];
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -1852,9 +2196,29 @@ function buildFieldDock() {
       btn.addEventListener('click', () => setPendingBld(id));
       box.appendChild(btn);
     });
+    const sep = document.createElement('span');
+    sep.className = 'dock-sep';
+    sep.textContent = '소품';
+    box.appendChild(sep);
+    PROP_ORDER.forEach((id) => {
+      const s = PROPS[id];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cat-btn prop';
+      btn.dataset.prop = id;
+      btn.innerHTML = '<span class="thumb">' + s.emoji + '</span><span class="nm">' + s.name + '</span>' +
+        '<span class="re">무료</span>';
+      btn.addEventListener('click', () => setPendingProp(id));
+      box.appendChild(btn);
+    });
   }
   Array.from(box.children).forEach((btn) => {
+    if (btn.dataset.prop) {
+      btn.classList.toggle('on', field.pendingProp === btn.dataset.prop);
+      return;
+    }
     const id = btn.dataset.type;
+    if (!id || !BLD[id]) return;
     const on = typeUnlocked(id);
     btn.classList.toggle('locked', !on);
     btn.classList.toggle('on', field.pending === id);
@@ -1869,20 +2233,37 @@ function setPendingBld(id) {
     return;
   }
   if (field.pending === id) { cancelPendingField(); return; }
+  field.pendingProp = null;
   field.pending = id;
-  selectBuildingServer(null);
-  const hint = $('placeHint');
-  hint.hidden = false;
-  hint.innerHTML = BLD[id].emoji + ' ' + BLD[id].name + ' — 초록 칸을 눌러 놓으세요 · <b>Esc</b> 취소' +
-    '<button id="cancelPlace" style="margin-left:8px;border:0;background:#FF8163;color:#fff;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:800;cursor:pointer">취소</button>';
-  const cb = $('cancelPlace');
-  if (cb) cb.onclick = (e) => { e.stopPropagation(); cancelPendingField(); };
+  showPlaceHint(BLD[id].emoji, BLD[id].name);
   ensureFieldGhost();
   syncFieldUI();
 }
 
+/* 소품은 해금 없이 항상 배치 가능 */
+function setPendingProp(id) {
+  if (!PROPS[id]) return;
+  if (field.pendingProp === id) { cancelPendingField(); return; }
+  field.pending = null;
+  field.pendingProp = id;
+  showPlaceHint(PROPS[id].emoji, PROPS[id].name);
+  ensureFieldGhost();
+  syncFieldUI();
+}
+
+function showPlaceHint(emoji, name) {
+  selectBuildingServer(null);
+  const hint = $('placeHint');
+  hint.hidden = false;
+  hint.innerHTML = emoji + ' ' + name + ' — 초록 칸을 눌러 놓으세요 · <b>Esc</b> 취소' +
+    '<button id="cancelPlace" style="margin-left:8px;border:0;background:#FF8163;color:#fff;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:800;cursor:pointer">취소</button>';
+  const cb = $('cancelPlace');
+  if (cb) cb.onclick = (e) => { e.stopPropagation(); cancelPendingField(); };
+}
+
 function cancelPendingField() {
   field.pending = null;
+  field.pendingProp = null;
   if (field.ghost) field.ghost.visible = false;
   $('placeHint').hidden = true;
   Array.from($('catalog').children).forEach((b) => b.classList.remove('on'));
@@ -1891,7 +2272,13 @@ function cancelPendingField() {
 
 function ensureFieldGhost() {
   if (!field.ghost) return;
-  field.ghost.visible = !!field.pending;
+  const isProp = !!field.pendingProp;
+  field.ghost.visible = !!(field.pending || field.pendingProp);
+  if (field.ghostBox) {
+    /* 소품은 건물보다 낮은 슬래브로 보여 준다 (윗면 0.14~0.86) */
+    field.ghostBox.scale.y = isProp ? 0.3 : 1;
+    field.ghostBox.position.y = isProp ? 0.5 : 1.3;
+  }
 }
 
 function fieldPointerNDC(ev) {
@@ -1912,16 +2299,16 @@ function fieldSlotFromEvent(ev) {
 function pickBuildingAt(ev) {
   fieldPointerNDC(ev);
   raycaster.setFromCamera(pointer, camera);
-  const objs = field.buildings.map((b) => b.g);
+  const objs = field.buildings.map((b) => b.g).concat(field.props.map((p) => p.g));
   const hits = raycaster.intersectObjects(objs, true);
   if (!hits.length) return null;
   let o = hits[0].object;
-  while (o && !o.userData.buildingRef) o = o.parent;
-  return o ? o.userData.buildingRef : null;
+  while (o && !o.userData.buildingRef && !o.userData.propRef) o = o.parent;
+  return o ? (o.userData.buildingRef || o.userData.propRef) : null;
 }
 
 function moveFieldGhost(ev) {
-  if (!field.pending) return;
+  if (!field.pending && !field.pendingProp) return;
   const slot = fieldSlotFromEvent(ev);
   if (!slot) { field.ghost.visible = false; return; }
   const ok = canPlace(slot.x, slot.z);
@@ -1933,11 +2320,21 @@ function moveFieldGhost(ev) {
 }
 
 function placeBuildingAt(ev) {
-  if (!field.pending) return;
+  if (!field.pending && !field.pendingProp) return;
   const slot = fieldSlotFromEvent(ev);
   if (!slot) { toast('필드 안쪽을 눌러 주세요'); return; }
   if (!canPlace(slot.x, slot.z)) {
-    toast(isReservedSlot(slot.x, slot.z) ? '랜드마크 자리예요' : '이미 건물이 있는 칸이에요');
+    toast(isReservedSlot(slot.x, slot.z) ? '랜드마크 자리예요' : '이미 건물·소품이 있는 칸이에요');
+    return;
+  }
+  if (field.pendingProp) {
+    const ptype = field.pendingProp;
+    const p = createProp(ptype, slot.x, slot.z, 0);
+    burst(slot.x, slot.z, '#FFB7CC');
+    toast(PROPS[ptype].name + ' 소품을 놓았어요 · R 회전 · Del 삭제');
+    cancelPendingField();
+    selectBuildingServer(p);
+    saveField();
     return;
   }
   const type = field.pending;
@@ -1955,7 +2352,7 @@ function bindFieldPointer() {
     if (mode !== 'field' || ev.button > 0) return;
     if (ev.target !== canvas) return;
     field.drag = { x: ev.clientX, y: ev.clientY, moved: false, b: null };
-    if (field.pending) return;
+    if (field.pending || field.pendingProp) return;
     const b = pickBuildingAt(ev);
     if (b) {
       selectBuildingServer(b);
@@ -1966,7 +2363,7 @@ function bindFieldPointer() {
 
   stageEl.addEventListener('pointermove', (ev) => {
     if (mode !== 'field') return;
-    if (field.pending) moveFieldGhost(ev);
+    if (field.pending || field.pendingProp) moveFieldGhost(ev);
     const d = field.drag;
     if (!d) return;
     if (Math.hypot(ev.clientX - d.x, ev.clientY - d.y) > 6) d.moved = true;
@@ -1974,7 +2371,7 @@ function bindFieldPointer() {
       const slot = fieldSlotFromEvent(ev);
       if (slot && canPlace(slot.x, slot.z, d.b)) {
         d.b.x = slot.x; d.b.z = slot.z;
-        d.b.g.position.set(slot.x, 0, slot.z);
+        d.b.g.position.set(slot.x, d.b.g.position.y, slot.z);
         selectBuildingServer(d.b);
       }
     }
@@ -1988,7 +2385,7 @@ function bindFieldPointer() {
     if (!d) return;
     const dist = Math.hypot(ev.clientX - d.x, ev.clientY - d.y);
     if (dist < 7) {
-      if (field.pending) placeBuildingAt(ev);
+      if (field.pending || field.pendingProp) placeBuildingAt(ev);
       else if (!d.b) selectBuildingServer(null);
     } else if (d.b && d.moved) {
       saveField();
@@ -2040,10 +2437,14 @@ function tickField(dt, t) {
 }
 
 function applyFieldCam(instant) {
-  controls.minDistance = 10;
-  controls.maxDistance = 90;
+  controls.minDistance = 14;
+  controls.maxDistance = 340;
   controls.minPolarAngle = 0.2;
   controls.maxPolarAngle = 1.38;
+  controls.enablePan = true;             // 넓어진 부지: 두 손가락/우클릭으로 패닝
+  controls.screenSpacePanning = false;   // 지면과 평행하게 이동
+  controls.panSpeed = 0.9;
+  controls.maxTargetRadius = FIELD_HALF + 8;   // 시선 중심이 부지 밖으로 너무 나가지 않게
   controls.autoRotate = field.autoRotate;
   const home = fieldHome();
   setCamera(home.pos, home.target, home.fov, !!instant);
@@ -2228,6 +2629,8 @@ function buildRoomScene() {
   controls.minPolarAngle = 0.25;
   controls.maxPolarAngle = 1.45;
   controls.autoRotate = false;
+  controls.enablePan = false;
+  controls.maxTargetRadius = Infinity;
   const home = roomHome();
   setCamera(home.pos, home.target, home.fov, true);
 
@@ -2628,7 +3031,7 @@ const PRESETS = [
     ],
   },
 ];
-const DEFAULT_PRESET_BY_TYPE = { house: 'cozy', cafe: 'cafe', studio: 'dev', office: 'dev', tower: 'cafe', free: 'dev' };
+const DEFAULT_PRESET_BY_TYPE = { house: 'cozy', cafe: 'cafe', studio: 'dev', office: 'dev', tower: 'cafe', mart: 'cafe', terrace: 'cozy', gallery: 'dev', free: 'dev' };
 
 function clearRoomItems() {
   room.items.slice().forEach((it) => { room.group.remove(it.g); disposeObj(it.g); });
@@ -2863,6 +3266,10 @@ function packPayload() {
       Math.max(0, BLD_ORDER.indexOf(b.type)), b.floors,
       Math.round(b.x / SLOT), Math.round(b.z / SLOT), q4(b.rot), b.id,
     ]),
+    p: field.props.map((p) => [
+      Math.max(0, PROP_ORDER.indexOf(p.type)),
+      Math.round(p.x / SLOT), Math.round(p.z / SLOT), q4(p.rot), p.id,
+    ]),
     r: rmap,
   });
 }
@@ -2876,22 +3283,33 @@ function applyPayload(d) {
       field.badges[b.id] = isNaN(v) ? 0 : clamp(v, 0, MAX_STEP);
     });
   }
-  /* 건물 */
+  /* 건물 · 소품 초기화 후 재구성 (예전 링크에는 p가 없어도 그대로 동작) */
   field.buildings.slice().forEach((b) => { field.group.remove(b.g); disposeObj(b.g); });
+  field.props.slice().forEach((p) => { field.group.remove(p.g); disposeObj(p.g); });
   field.buildings = [];
+  field.props = [];
   field.seq = 1;
   d.b.forEach((row) => {
     const type = BLD_ORDER[row[0]];
     if (!type) return;
     const floors = clamp(parseInt(row[1], 10) || 1, 1, BLD[type].max);
-    const x = clamp((parseInt(row[2], 10) || 0) * SLOT, -SLOT * 2, SLOT * 2);
-    const z = clamp((parseInt(row[3], 10) || 0) * SLOT, -SLOT * 2, SLOT * 2);
+    const x = clamp((parseInt(row[2], 10) || 0) * SLOT, -SLOT * SLOT_MAX, SLOT * SLOT_MAX);
+    const z = clamp((parseInt(row[3], 10) || 0) * SLOT, -SLOT * SLOT_MAX, SLOT * SLOT_MAX);
     const rot = (parseInt(row[4], 10) || 0) * Math.PI / 2;
     const id = (typeof row[5] === 'string' && row[5].length < 12) ? row[5] : null;
     if (!canPlace(x, z) && !buildingAtSlot(x, z)) { /* 자리 충돌은 그대로 둠 */ }
     createBuilding(type, floors, x, z, rot, id);
   });
-  field.seq = field.buildings.length + 1;
+  (d.p || []).forEach((row) => {
+    const type = PROP_ORDER[row[0]];
+    if (!type) return;
+    const x = clamp((parseInt(row[1], 10) || 0) * SLOT, -SLOT * SLOT_MAX, SLOT * SLOT_MAX);
+    const z = clamp((parseInt(row[2], 10) || 0) * SLOT, -SLOT * SLOT_MAX, SLOT * SLOT_MAX);
+    const rot = (parseInt(row[3], 10) || 0) * Math.PI / 2;
+    const id = (typeof row[4] === 'string' && row[4].length < 12) ? row[4] : null;
+    createProp(type, x, z, rot, id);
+  });
+  field.seq = field.buildings.length + field.props.length + 1;
   /* 실내 배치 */
   const rmap = {};
   Object.keys(d.r || {}).forEach((id) => {
@@ -3034,6 +3452,8 @@ function setMode(m, opts) {
     controls.minPolarAngle = 0.25;
     controls.maxPolarAngle = 1.45;
     controls.autoRotate = false;
+    controls.enablePan = false;
+    controls.maxTargetRadius = Infinity;
     const home = roomHome();
     setCamera(home.pos, home.target, home.fov, true);
     $('stageHint').textContent = '가구 선택 → 클릭 배치 · 끌어서 이동';
@@ -3070,7 +3490,7 @@ function updateRoomTitle() {
 }
 
 function enterInterior(b) {
-  if (!b) return;
+  if (!b || b.kind === 'prop') return;
   saveField();
   room.buildingId = b.id;
   room.buildingType = b.type;
@@ -3157,7 +3577,7 @@ function wireUI() {
     saveField();
     refreshLandmarks();
     if (after > before) {
-      const newly = BLD_ORDER.map((i) => BLD[i]).filter((s) => before < s.unlock && after >= s.unlock);
+      const newly = BLD_UI.map((i) => BLD[i]).filter((s) => before < s.unlock && after >= s.unlock);
       const lm = LANDMARKS.filter((l) => before < l.unlock && after >= l.unlock);
       newly.forEach((s) => toast(s.emoji + ' ' + s.name + ' 해금! 이제 지을 수 있어요'));
       lm.forEach((l) => {
@@ -3175,7 +3595,9 @@ function wireUI() {
   });
   $('btnResetField').addEventListener('click', () => {
     field.buildings.slice().forEach((b) => { field.group.remove(b.g); disposeObj(b.g); });
+    field.props.slice().forEach((p) => { field.group.remove(p.g); disposeObj(p.g); });
     field.buildings = [];
+    field.props = [];
     field.seq = 1;
     field.badges = { kmong: 2, kdp: 2, upaper: 1, webtool: 1, stock: 1 };
     createBuilding('house', 1, -SLOT, SLOT, 0);

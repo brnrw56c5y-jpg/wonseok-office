@@ -119,6 +119,9 @@
   .dock-scroll{display:flex;gap:7px;overflow-x:auto;overflow-y:hidden;padding:2px 2px 4px;scrollbar-width:thin;-webkit-overflow-scrolling:touch}
   .dock-scroll::-webkit-scrollbar{height:5px}
   .dock-scroll::-webkit-scrollbar-thumb{background:rgba(120,110,95,.28);border-radius:9px}
+  .dock-sep{flex:0 0 auto;align-self:stretch;display:grid;place-items:center;padding:0 8px 0 10px;margin-left:2px;
+    font-size:10px;font-weight:800;color:var(--muted);letter-spacing:.06em;border-left:1px dashed var(--line)}
+  .cat-btn.prop .re{color:#22A87B}
   .cat-btn{
     position:relative;flex:0 0 auto;width:66px;padding:5px 3px 4px;border-radius:13px;cursor:pointer;border:1px solid var(--line);
     background:#fff;display:flex;flex-direction:column;align-items:center;gap:2px;box-shadow:0 1px 3px rgba(70,55,35,.07);
@@ -356,7 +359,7 @@
         </div>
 
         <div class="card">
-          <div class="card-h"><h2>해금</h2><span class="muted" id="unlockPct">0 / 8</span></div>
+          <div class="card-h"><h2>해금</h2><span class="muted" id="unlockPct">0 / 11</span></div>
           <div class="unlocks" id="unlockList"></div>
         </div>
 
@@ -364,7 +367,7 @@
           <button class="btn ghost" id="btnAutoRotate" type="button" aria-pressed="false">🔄 자동 회전</button>
           <button class="btn ghost" id="btnResetField" type="button">초기화</button>
         </div>
-        <p class="tip">건물을 누르면 선택, 끌면 이동. <span class="kbd">+</span>/<span class="kbd">−</span> 층, <span class="kbd">R</span> 회전, <span class="kbd">Del</span> 삭제, <span class="kbd">Enter</span> 실내. 모든 상태는 이 브라우저에만 저장됩니다.</p>
+        <p class="tip">건물을 누르면 선택, 끌면 이동. <span class="kbd">+</span>/<span class="kbd">−</span> 층, <span class="kbd">R</span> 회전, <span class="kbd">Del</span> 삭제, <span class="kbd">Enter</span> 실내. 독 아래 <b>소품</b>은 벚나무·도로·미니카·벤치·꽃밭을 1칸씩 자유롭게 놓는 장식입니다. 드래그 회전 · 두 손가락/우클릭 패닝 · 휠/핀치 줌. 모든 상태는 이 브라우저에만 저장됩니다.</p>
       </section>
 
       <!-- ── 방 꾸미기 패널 ── -->
