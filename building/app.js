@@ -1445,6 +1445,16 @@ const OWNER = (function () {
 function typeUnlocked(id) { return !OWNER || badgePoints() >= BLD[id].unlock; }
 function landmarkOn(lm) { return !OWNER || badgePoints() >= lm.unlock; }
 
+/* '← 오피스' 링크는 원석님 전용 모드에서만 보인다. 공개 주소에서는 오피스로 가는 길이 없다. */
+/* 공개 모드에서 만드는 공유 링크는 항상 독립 공개 사이트로 보낸다(오피스 주소가 새지 않게) */
+const PUBLIC_SITE = 'https://brnrw56c5y-jpg.github.io/mini-city/';
+function revealOfficeLink() {
+  const a = document.getElementById('backOffice');
+  if (!a) return;
+  if (OWNER) { a.hidden = false; a.textContent = '← 오피스'; }
+  else { a.hidden = true; a.removeAttribute('href'); }
+}
+
 /* ────────────────────────── 7.2 심시티 모드 (코인 · 인구 · 행복도) ────────────────────────── */
 const CITY_COST = { house: 500, cafe: 700, mart: 900, studio: 1200, terrace: 1100, gallery: 1400, office: 2000, tower: 2600 };
 const CITY_POP = { house: 6, terrace: 5, cafe: 3, mart: 2, studio: 2, gallery: 1, office: 10, tower: 8 };
@@ -3772,8 +3782,9 @@ async function shareNow() {
     saveField();
     const code = await packStr(packPayload());
     const isRoom = (mode === 'room');
-    /* 공유 링크는 항상 공개용 주소로 만든다 (?owner=1 같은 쿼리는 붙이지 않는다) */
-    let url = location.origin + location.pathname + '#s=' + code;
+    /* 공유 링크 주소: 원석님 모드면 이 페이지, 공개 모드면 독립 공개 사이트 */
+    const baseUrl = OWNER ? (location.origin + location.pathname) : PUBLIC_SITE;
+    let url = baseUrl + '#s=' + code;
     if (isRoom) url += '&m=room&b=' + encodeURIComponent(room.buildingId || 'free');
     let ok = false;
     try {
@@ -4140,6 +4151,7 @@ function boot() {
   bindFieldPointer();
   bindRoomPointer();
   buildOwnerPanel();
+  revealOfficeLink();
   setInterval(syncCityHud, 1200);
 
   buildFieldScene();
