@@ -924,7 +924,8 @@ let glowRegistry = [];   // 필드/방에서 깜빡일 발광 재질
 let winRegistry = [];    // 창문 재질
 let tickRegistry = [];   // 프레임마다 실행할 애니메이션
 
-function makeFloorModule(kind, lv, spec) {
+function makeFloorModule(kind, lv, spec, opts) {
+  const simple = !!(opts && opts.simple);
   const g = new THREE.Group();
   const struct = new THREE.Group();
   const inner = new THREE.Group();
@@ -978,7 +979,17 @@ function makeFloorModule(kind, lv, spec) {
   });
 
   /* 내부 */
-  if (kind === 'ajit') {
+  if (simple) {
+    /* 고층 반복층: 구조·창문·바닥은 그대로 두고 가구만 가볍게 */
+    put(inner, bPlant(), 2.05, 0.08, -1.8, 0.3);
+    put(inner, bPlant(), -2.0, 0.08, 1.7, -0.4);
+    stringLights(inner, -2.3, -2.1, 2.3, -2.1, 2.35, 7, glowRegistry);
+    const desk = rbox(1.5, 0.06, 0.62, 0.03, PAL.wood);
+    desk.position.set(0.55, 0.72, -1.35); inner.add(desk);
+    [-0.08, 1.18].forEach((dx) => {
+      const l = rbox(0.06, 0.7, 0.5, 0.02, PAL.wood3); l.position.set(dx, 0.36, -1.35); inner.add(l);
+    });
+  } else if (kind === 'ajit') {
     put(inner, bRug(), 0.2, 0.09, 0.85);
     put(inner, bDesk(), -0.55, 0.08, -1.32, 0);
     put(inner, bChair(), -0.55, 0.08, -2.12, 0);
@@ -1348,20 +1359,35 @@ const FIELD_HALF = GRASS_W / 2;           // 27.6 — 부지 절반
 const ROAD_OFF = GRID_HALF + ROAD_W / 2;  // 25.8 — 테두리 도로 중심선
 const GRASS_Y = 0.06;                     // 잔디 평면 높이 (아래 레이어와 0.04 간격)
 
+/* 모든 건물을 위로 층층이 쌓을 수 있는 최대 층수 (1층부터 15층까지) */
+const MAX_FLOORS = 15;
 const BLD = {
-  house: { id: 'house', name: '아지트', emoji: '🏠', desc: '1~2층 · 내 방', max: 2, unlock: 0, accent: '#EE7B62', plinth: '#F3D9CC', sign: 'MY AJIT', seq: ['ajit', 'pent'] },
-  cafe: { id: 'cafe', name: '카페', emoji: '☕', desc: '1~2층 · 작업실 카페', max: 2, unlock: 3, accent: '#C98A3E', plinth: '#F0E0C6', sign: 'CAFE', seq: ['cafe', 'pent'] },
-  studio: { id: 'studio', name: '스튜디오', emoji: '🎬', desc: '1~3층 · 촬영·작업', max: 3, unlock: 8, accent: '#5B6BD6', plinth: '#DFE2F7', sign: 'STUDIO', seq: ['studio', 'studio', 'pent'] },
-  office: { id: 'office', name: '오피스 빌딩', emoji: '🏢', desc: '1~4층 · 사무실', max: 4, unlock: 14, accent: '#22A87B', plinth: '#D8EEE3', sign: 'OFFICE', seq: ['office', 'office', 'office', 'pent'] },
-  tower: { id: 'tower', name: '루프탑 타워', emoji: '🗼', desc: '1~4층 · 랜드마크', max: 4, unlock: 20, accent: '#7C6BF0', plinth: '#E4DEF9', sign: 'TOWER', seq: ['ajit', 'cafe', 'studio', 'pent'] },
-  mart: { id: 'mart', name: '미니마트', emoji: '🏪', desc: '1~2층 · 편의점', max: 2, unlock: 4, accent: '#F2633F', plinth: '#FBE3D2', sign: 'MART', seq: ['mart', 'mart'] },
-  terrace: { id: 'terrace', name: '테라스 하우스', emoji: '🏡', desc: '1~2층 · 마당 딸린 집', max: 2, unlock: 10, accent: '#2FA897', plinth: '#DDF0EA', sign: 'TERRACE', seq: ['terrace', 'terrace'] },
-  gallery: { id: 'gallery', name: '갤러리', emoji: '🏛️', desc: '1~3층 · 아케이드', max: 3, unlock: 16, accent: '#8E7CC3', plinth: '#EDE6DA', sign: 'GALLERY', seq: ['gallery', 'gallery', 'gallery'] },
+  house: { id: 'house', name: '아지트', emoji: '🏠', desc: '1~15층 · 내 방', max: MAX_FLOORS, body: 'ajit', unlock: 0, accent: '#EE7B62', plinth: '#F3D9CC', sign: 'MY AJIT', seq: ['ajit', 'pent'] },
+  cafe: { id: 'cafe', name: '카페', emoji: '☕', desc: '1~15층 · 작업실 카페', max: MAX_FLOORS, body: 'cafe', unlock: 3, accent: '#C98A3E', plinth: '#F0E0C6', sign: 'CAFE', seq: ['cafe', 'pent'] },
+  studio: { id: 'studio', name: '스튜디오', emoji: '🎬', desc: '1~15층 · 촬영·작업', max: MAX_FLOORS, body: 'studio', unlock: 8, accent: '#5B6BD6', plinth: '#DFE2F7', sign: 'STUDIO', seq: ['studio', 'studio', 'pent'] },
+  office: { id: 'office', name: '오피스 빌딩', emoji: '🏢', desc: '1~15층 · 사무실', max: MAX_FLOORS, body: 'office', unlock: 14, accent: '#22A87B', plinth: '#D8EEE3', sign: 'OFFICE', seq: ['office', 'office', 'office', 'pent'] },
+  tower: { id: 'tower', name: '루프탑 타워', emoji: '🗼', desc: '1~15층 · 랜드마크', max: MAX_FLOORS, body: 'studio', unlock: 20, accent: '#7C6BF0', plinth: '#E4DEF9', sign: 'TOWER', seq: ['ajit', 'cafe', 'studio', 'pent'] },
+  mart: { id: 'mart', name: '미니마트', emoji: '🏪', desc: '1~15층 · 편의점', max: MAX_FLOORS, body: 'mart', unlock: 4, accent: '#F2633F', plinth: '#FBE3D2', sign: 'MART', seq: ['mart', 'mart'] },
+  terrace: { id: 'terrace', name: '테라스 하우스', emoji: '🏡', desc: '1~15층 · 마당 딸린 집', max: MAX_FLOORS, body: 'terrace', unlock: 10, accent: '#2FA897', plinth: '#DDF0EA', sign: 'TERRACE', seq: ['terrace', 'terrace'] },
+  gallery: { id: 'gallery', name: '갤러리', emoji: '🏛️', desc: '1~15층 · 아케이드', max: MAX_FLOORS, body: 'gallery', unlock: 16, accent: '#8E7CC3', plinth: '#EDE6DA', sign: 'GALLERY', seq: ['gallery', 'gallery', 'gallery'] },
 };
 /* 공유 링크(#s=)의 건물 타입 인덱스 — 기존 5종은 절대 순서를 바꾸지 말고 새 타입은 뒤에만 추가 */
 const BLD_ORDER = ['house', 'cafe', 'studio', 'office', 'tower', 'mart', 'terrace', 'gallery'];
 /* 화면(독·해금 목록)에는 해금 점수 순으로 보여 준다 */
 const BLD_UI = BLD_ORDER.slice().sort((a, b) => BLD[a].unlock - BLD[b].unlock);
+
+/* 층별 모듈 종류 — 아래층은 원래 구성(seq) 그대로, 그 위는 body 모듈을 반복하고 꼭대기만 루프탑(pent) */
+function floorKind(spec, i, total) {
+  const seq = spec.seq || [spec.body];
+  const capped = seq[seq.length - 1] === 'pent';
+  if (total > 1 && i === total - 1 && capped) return 'pent';
+  if (i < seq.length - 1) return seq[i];
+  return spec.body || seq[0];
+}
+const KIND_LABEL = { ajit: '아지트', cafe: '카페', studio: '스튜디오', office: '사무실', mart: '마트', terrace: '테라스', gallery: '갤러리', pent: '루프탑' };
+function topKindLabel(spec, total) {
+  return KIND_LABEL[floorKind(spec, Math.max(0, total - 1), total)] || '층';
+}
 
 /* 필드에 놓는 1칸 소품 — 해금 없이 언제나 무료 */
 const PROPS = {
@@ -1409,22 +1435,188 @@ function badgePoints() {
   BADGES.forEach((b) => { s += field.badges[b.id] || 0; });
   return s;
 }
-function typeUnlocked(id) { return badgePoints() >= BLD[id].unlock; }
-function landmarkOn(lm) { return badgePoints() >= lm.unlock; }
+
+/* 공개 모드(기본)에서는 부업 파이프라인 없이 모든 건물·랜드마크가 처음부터 열려 있다.
+   ?owner=1 로 들어오면 배지·해금·파이프라인 패널이 살아나는 원석님 전용 모드. */
+const OWNER = (function () {
+  try { return new URLSearchParams(location.search).get('owner') === '1'; }
+  catch (e) { return /[?&]owner=1(&|$)/.test(location.search); }
+})();
+function typeUnlocked(id) { return !OWNER || badgePoints() >= BLD[id].unlock; }
+function landmarkOn(lm) { return !OWNER || badgePoints() >= lm.unlock; }
+
+/* ────────────────────────── 7.2 심시티 모드 (코인 · 인구 · 행복도) ────────────────────────── */
+const CITY_COST = { house: 500, cafe: 700, mart: 900, studio: 1200, terrace: 1100, gallery: 1400, office: 2000, tower: 2600 };
+const CITY_POP = { house: 6, terrace: 5, cafe: 3, mart: 2, studio: 2, gallery: 1, office: 10, tower: 8 };
+const CITY_INC = { house: 12, terrace: 14, cafe: 30, mart: 34, studio: 24, gallery: 18, office: 46, tower: 40 };
+const PROP_COST = { road: 50, cherry: 80, bench: 60, car: 100, garden: 90 };
+const LANDMARK_HAPPY = { fountain: 8, windmill: 3, lighttree: 5 };
+const CITY_START_COINS = 8000;
+const GAME_HOUR_PER_SEC = 0.1;      // 실제 10초 = 게임 속 1시간
+const COLLECT_CAP_HOURS = 8;        // 한 번에 모아 둘 수 있는 최대 (게임 8시간)
+const city = { mode: 'free', coins: CITY_START_COINS, collectAt: Date.now() };
+
+function fmtN(n) { return Math.round(n).toLocaleString('ko-KR'); }
+
+function cityStats() {
+  let pop = 0, income = 0, happy = 46, green = 0;
+  field.buildings.forEach((b) => {
+    const f = Math.max(1, b.floors || 1);
+    pop += (CITY_POP[b.type] || 0) * f;
+    income += (CITY_INC[b.type] || 0) * f;
+    if (b.type === 'gallery') { happy += 4; green += 1; }
+  });
+  field.props.forEach((p) => {
+    if (p.type === 'cherry') { happy += 3; green += 1; }
+    else if (p.type === 'garden') { happy += 4; green += 1; }
+    else if (p.type === 'bench') { happy += 2; green += 1; }
+  });
+  LANDMARKS.forEach((lm) => {
+    if (!landmarkOn(lm)) return;
+    happy += LANDMARK_HAPPY[lm.id] || 0;
+    if (lm.id === 'fountain') green += 1;
+  });
+  /* 건물만 빼곡하고 녹지가 없으면 행복도가 내려간다 */
+  if (field.buildings.length > green * 2 + 2) {
+    happy -= Math.min(14, (field.buildings.length - (green * 2 + 2)) * 2);
+  }
+  happy = clamp(Math.round(happy), 5, 100);
+  const mult = 0.55 + happy / 220;          // 행복도 100% → 수익 1.0배
+  income = Math.round(income * mult);
+  const level = pop >= 1200 ? 5 : pop >= 700 ? 4 : pop >= 350 ? 3 : pop >= 150 ? 2 : 1;
+  return { pop, income, happy, level, mult };
+}
+
+function pendingIncome() {
+  if (city.mode !== 'sim') return 0;
+  const st = cityStats();
+  if (!st.income) return 0;
+  const hrs = Math.min(COLLECT_CAP_HOURS, Math.max(0, (Date.now() - city.collectAt) / 1000 * GAME_HOUR_PER_SEC));
+  return st.income * hrs;
+}
+
+function syncCityHud() {
+  if (!$('hudCoins')) return;
+  const st = cityStats();
+  const sim = city.mode === 'sim';
+  $('hudCoins').textContent = sim ? fmtN(city.coins) : '∞';
+  $('hudIncome').textContent = '+' + fmtN(st.income) + '/시';
+  $('hudPop').textContent = fmtN(st.pop);
+  $('hudHappy').textContent = st.happy + '%';
+  $('hudLevel').textContent = 'Lv.' + st.level;
+  const btn = $('btnEconomy');
+  btn.textContent = sim ? '🏙️ 심시티 모드' : '🧪 자유 모드';
+  btn.classList.toggle('on', sim);
+  btn.setAttribute('aria-pressed', sim ? 'true' : 'false');
+  const gain = Math.floor(pendingIncome());
+  const cb = $('btnCollect');
+  cb.textContent = sim ? (gain > 0 ? '🪙 수익 받기 +' + fmtN(gain) : '🪙 수익 받기') : '🪙 수익 받기 (무제한)';
+  cb.classList.toggle('ready', sim && gain > 0);
+}
+
+function incomePopup(b, amount) {
+  if (!b || mode !== 'field') return;
+  const layer = $('coinLayer');
+  if (!layer) return;
+  const v = new THREE.Vector3(b.x, 0.26 + (b.floors || 1) * FLOOR_H + 0.5, b.z).project(camera);
+  if (v.z > 1) return;
+  const r = canvas.getBoundingClientRect(), s = stageEl.getBoundingClientRect();
+  const el = document.createElement('div');
+  el.className = 'coin-pop';
+  el.textContent = '🪙 +' + fmtN(amount);
+  el.style.left = ((v.x * 0.5 + 0.5) * r.width + (r.left - s.left)) + 'px';
+  el.style.top = ((-v.y * 0.5 + 0.5) * r.height + (r.top - s.top)) + 'px';
+  layer.appendChild(el);
+  setTimeout(() => el.remove(), 1750);
+}
+
+function collectIncome() {
+  if (city.mode !== 'sim') { toast('🧪 자유 모드예요 — 코인이 무제한이라 받을 게 없어요'); return; }
+  const gain = Math.floor(pendingIncome());
+  if (gain < 1) { toast('아직 모인 수익이 없어요 — 건물을 더 짓거나 잠시 기다려 주세요'); return; }
+  city.coins += gain;
+  city.collectAt = Date.now();
+  syncCityHud();
+  saveField();
+  toast('🪙 +' + fmtN(gain) + ' 수익을 받았어요');
+  field.buildings.slice(0, 3).forEach((b, i) => setTimeout(() => incomePopup(b, Math.max(1, Math.round(gain / 3))), i * 130));
+}
+
+function toggleEconomy() {
+  city.mode = city.mode === 'sim' ? 'free' : 'sim';
+  city.collectAt = Date.now();
+  syncCityHud();
+  syncFieldUI();
+  saveField();
+  toast(city.mode === 'sim'
+    ? '🏙️ 심시티 모드 — 코인을 써서 짓고 🪙 수익 받기로 모아요'
+    : '🧪 자유 모드 — 코인 상관없이 마음껏 짓고 층을 올릴 수 있어요');
+}
+
+function spendCoins(n) {
+  if (city.mode !== 'sim' || !n) return true;
+  if (city.coins < n) {
+    toast('🪙 코인이 부족해요 — 필요 ' + fmtN(n) + ' · 보유 ' + fmtN(city.coins) + ' (🧪 자유 모드로 바꾸면 무료)');
+    return false;
+  }
+  city.coins -= n;
+  syncCityHud();
+  return true;
+}
 
 function fieldHome() {
-  let reach = FIELD_HALF, tall = 6;
+  let reach = FIELD_HALF, tall = 6, extent = 0;
   field.buildings.forEach((b) => {
     reach = Math.max(reach, Math.abs(b.x) + 2.9, Math.abs(b.z) + 2.9);
     tall = Math.max(tall, 0.26 + b.floors * FLOOR_H);
+    extent = Math.max(extent, Math.abs(b.x) + 3, Math.abs(b.z) + 3);
   });
-  const d = clamp(reach * 3.2 + 30 + Math.max(0, tall - 8) * 1.4, 60, 340);
-  /* 시선을 살짝 아래로 내려 부지가 화면 아래 독에 가리지 않고 위아래 가운데에 오게 한다 */
-  const ty = clamp(tall * 0.42, 1.5, 5.4) - d * 0.086;
+  /* 고층이면 건물이 모인 구역을 기준으로 잡아 탑이 더 크게 보이게 (바깥 잔디는 자연스럽게 잘림) */
+  const fitReach = tall > 12 ? clamp(extent + 6, 20, FIELD_HALF) : FIELD_HALF;
+  const fov = 34;
+  const aspect = (camera && camera.aspect) || 1.4;
+  const k = aspect < 1.15 ? clamp(1.15 / aspect, 1, 2.05) : 1;   // setCamera가 좁은 화면에서 거리를 늘리는 만큼
+  const dir = new THREE.Vector3(0.545, tall > 12 ? 0.9 : 0.62, 0.68).normalize();
+  /* 부지 네 모서리(바닥·꼭대기)를 기준으로 카메라 거리와 시선 높이를 함께 맞춘다 */
+  const pts = [];
+  [-1, 1].forEach((sx) => [-1, 1].forEach((sz) => {
+    pts.push([sx * fitReach, 0, sz * fitReach], [sx * fitReach, tall, sz * fitReach]);
+  }));
+  const probe = new THREE.PerspectiveCamera(fov, aspect, 0.5, 2000);
+  const scan = (tyv, dist) => {
+    const t = new THREE.Vector3(0, tyv, 0);
+    probe.position.copy(t.clone().add(dir.clone().multiplyScalar(dist)));
+    probe.lookAt(t);
+    probe.updateMatrixWorld();
+    probe.updateProjectionMatrix();
+    let worst = 0, minY = 9, maxY = -9;
+    const bot = tall > 12 ? 0.78 : 0.6;      // 고층일 땐 부지 앞자리가 독 뒤로 살짝 가려도 더 당긴다
+    pts.forEach((pp) => {
+      const v = new THREE.Vector3(pp[0], pp[1], pp[2]).project(probe);
+      minY = Math.min(minY, v.y); maxY = Math.max(maxY, v.y);
+      worst = Math.max(worst, Math.abs(v.x) / 0.92, v.y > 0 ? v.y / 0.9 : -v.y / bot);
+    });
+    return { worst, mid: (minY + maxY) / 2 };
+  };
+  const fit = (tyv) => {
+    let dist = Math.max(reach * 3.0 + 26, 70);
+    for (let i = 0; i < 6; i++) {
+      const w = scan(tyv, dist).worst;
+      if (Math.abs(w - 1) < 0.02) break;
+      dist = clamp(dist * Math.pow(w, 0.92), 60, 540);
+    }
+    return dist;
+  };
+  /* 시선 높이 — 낮은 영지는 살짝 내려다보고, 고층이면 더 위에서 부지까지 함께 당는다 */
+  let ty = tall > 12 ? tall * 0.34 : clamp(tall * 0.42, 1.2, 5.4) - 8;
+  let d = fit(ty) * 1.01;
+  d = clamp(d, 60, 540);
+  const target = new THREE.Vector3(0, ty, 0);
+  const dd = d / k;                             // setCamera가 k배 늘리므로 되돌려 둔다
   return {
-    pos: new THREE.Vector3(d * 0.545, d * 0.5, d * 0.68),
-    target: new THREE.Vector3(0, ty, 0),
-    fov: 34,
+    pos: new THREE.Vector3(target.x + dir.x * dd, target.y + dir.y * dd, target.z + dir.z * dd),
+    target,
+    fov,
   };
 }
 
@@ -1437,20 +1629,21 @@ function buildFieldScene() {
   winRegistry = [];
   tickRegistry = [];
 
-  const hemi = new THREE.HemisphereLight(0xFFF8EC, 0xB9CBA6, 1.1);
+  const hemi = new THREE.HemisphereLight(0xFFF8EC, 0xB9CBA6, 0.92);
   sc.add(hemi);
   const dir = new THREE.DirectionalLight(0xFFF6E6, 2.3);
-  dir.position.set(26, 36, 22);
+  dir.position.set(26, 38, 22);
   dir.castShadow = true;
-  dir.shadow.mapSize.set(1536, 1536);
-  dir.shadow.bias = -0.0005;
-  dir.shadow.normalBias = 0.06;
+  dir.shadow.mapSize.set(2048, 2048);
+  dir.shadow.bias = -0.0006;
+  dir.shadow.normalBias = 0.07;
   const cam = dir.shadow.camera;
-  cam.left = -34; cam.right = 34; cam.top = 34; cam.bottom = -34; cam.near = 1; cam.far = 130;
+  /* 고층 타워(15층 ≈ 44m)까지 그림자가 잘리지 않도록 그림자 시야를 위로 넓힌다 */
+  cam.left = -50; cam.right = 50; cam.top = 64; cam.bottom = -56; cam.near = 0.5; cam.far = 250;
   cam.updateProjectionMatrix();
-  dir.target.position.set(0, 3, 0);
+  dir.target.position.set(0, 12, 0);
   sc.add(dir); sc.add(dir.target);
-  const fill = new THREE.DirectionalLight(0xCFE2FF, 0.55);
+  const fill = new THREE.DirectionalLight(0xCFE2FF, 0.42);
   fill.position.set(-26, 16, -20); sc.add(fill);
   field.lights = { hemi, dir, fill };
 
@@ -1634,12 +1827,18 @@ function buildFieldScene() {
       if (!PROPS[row.t]) return;
       createProp(row.t, row.x, row.z, row.rot, row.id);
     });
+    if (saved.city) {
+      city.mode = saved.city.mode === 'sim' ? 'sim' : 'free';
+      city.coins = typeof saved.city.coins === 'number' ? saved.city.coins : CITY_START_COINS;
+      city.collectAt = typeof saved.city.collectAt === 'number' ? saved.city.collectAt : Date.now();
+    }
   } else {
     createBuilding('house', 1, -SLOT, SLOT, 0);
     createBuilding('house', 2, -SLOT, 0, 0);
     if (typeUnlocked('cafe')) createBuilding('cafe', 1, SLOT, SLOT, 0);
   }
 
+  refreshRoads();
   refreshLandmarks(true);
   applyFieldCam(true);
   syncFieldUI();
@@ -1747,22 +1946,160 @@ function makePropCherry() {
   return shade(g);
 }
 
-function makePropRoad() {
+/* ── 도로 — 이웃 도로에 따라 직선·코너·T자·사거리로 이어진다 ── */
+const ROAD_DIRS = { n: [0, -1], e: [1, 0], s: [0, 1], w: [-1, 0] };
+
+function roadHasAt(x, z) {
+  return field.props.some((p) => p.type === 'road' && Math.abs(p.x - x) < 0.1 && Math.abs(p.z - z) < 0.1);
+}
+function roadNb(x, z) {
+  const at = (dx, dz) => roadHasAt(x + dx * SLOT, z + dz * SLOT);
+  return { n: at(0, -1), e: at(1, 0), s: at(0, 1), w: at(-1, 0) };
+}
+
+function makePropRoad(nb) {
+  const links = nb || { n: false, e: false, s: false, w: false };
   const g = new THREE.Group();
-  const slab = rbox(SLOT - 0.1, 0.1, SLOT - 0.1, 0.03, '#7C8294');
-  slab.position.y = 0.05; g.add(slab);                       // 윗면 0.10
-  /* 인도 가장자리 (윗면 0.16) */
-  [-1, 1].forEach((s) => {
-    const curb = rbox(SLOT - 0.1, 0.16, 0.5, 0.03, '#EFE6D4');
-    curb.position.set(0, 0.08, s * (SLOT / 2 - 0.3)); g.add(curb);
-  });
-  /* 중앙 점선 — 아스팔트 윗면에서 0.02 위 */
-  for (let i = -2; i <= 2; i++) {
-    const dash = rbox(0.5, 0.03, 0.14, 0.01, '#FFF8EA');
-    dash.position.set(i * 1.05, 0.135, 0); dash.userData.noShadow = true; g.add(dash);
+  const RW = 2.0;                       // 도로 폭 — 타일보다 좀게 잡아 도로처럼 보이게
+  const L = SLOT / 2 + 0.02;            // 중심에서 이웃 타일 경계까지
+  const top = 0.05;                     // 아스팔트 윗면 0.10
+  const addStrip = (w, d, x, z, color) => {
+    const m = rbox(w, 0.08, d, 0.02, color);
+    m.position.set(x, top, z); g.add(m);
+    return m;
+  };
+  const count = Object.keys(ROAD_DIRS).filter((k) => links[k]).length;
+  if (!count) {
+    /* 혼자 놓인 도로: 작은 도로 파편 */
+    addStrip(RW, RW, 0, 0, '#717789');
+    return shade(g);
   }
+  /* 중심 조인트 + 연결된 방향으로만 도로 조각 */
+  addStrip(RW, RW, 0, 0, '#717789');
+  Object.keys(ROAD_DIRS).forEach((k) => {
+    const [dx, dz] = ROAD_DIRS[k];
+    if (!links[k]) return;
+    addStrip(dx ? L : RW, dz ? L : RW, dx * (L / 2), dz * (L / 2), '#717789');
+    /* 중앙선 점선 */
+    for (let i = 0; i < 2; i++) {
+      const t = 0.75 + i * 1.25;
+      const dash = dx
+        ? rbox(0.5, 0.02, 0.09, 0.01, '#FFF8EA')
+        : rbox(0.09, 0.02, 0.5, 0.01, '#FFF8EA');
+      dash.position.set(dx * t, 0.101, dz * t);
+      dash.userData.noShadow = true; g.add(dash);
+    }
+    /* T자·사거리: 횡단보도 즐무니 */
+    if (count >= 3) {
+      for (let i = -1; i <= 1; i++) {
+        const cw = dx
+          ? rbox(0.2, 0.02, 0.3, 0.01, '#F2F4F8')
+          : rbox(0.3, 0.02, 0.2, 0.01, '#F2F4F8');
+        cw.position.set(
+          dx * (L - 0.55) + (dx ? 0 : i * 0.6),
+          0.102,
+          dz * (L - 0.55) + (dx ? i * 0.6 : 0));
+        cw.userData.noShadow = true; g.add(cw);
+      }
+    }
+  });
   return shade(g);
 }
+
+/* ── 미니카 주행 (연결된 도로 위를 실제로 달린다) ── */
+const traffic = { cars: [] };
+
+function makeTrafficCar(color) {
+  const car = new THREE.Group();
+  const body = rbox(0.5, 0.2, 0.94, 0.09, color); body.position.y = 0.17; car.add(body);
+  const cab = rbox(0.42, 0.15, 0.44, 0.07, '#EAF4FB', { roughness: 0.22, metalness: 0.1 });
+  cab.position.set(0, 0.3, -0.05); car.add(cab);
+  [[-0.26, 0.29], [0.26, 0.29], [-0.26, -0.29], [0.26, -0.29]].forEach(([x, z]) => {
+    const w = cyl(0.09, 0.09, 0.07, '#33323B', 12);
+    w.rotation.z = Math.PI / 2; w.position.set(x, 0.08, z); car.add(w);
+  });
+  [-0.15, 0.15].forEach((x) => {
+    const hl = sph(0.045, glowMat('#FFF0B8', 1.1), 8);
+    hl.position.set(x, 0.18, 0.47); hl.userData.noShadow = true; car.add(hl);
+    glowRegistry.push(hl.material);
+  });
+  shade(car);
+  return car;
+}
+
+function pickNextTile(car) {
+  const to = car.to, from = car.from;
+  const nb = roadNb(to.x, to.z);
+  const opts = [];
+  Object.keys(ROAD_DIRS).forEach((k) => {
+    if (!nb[k]) return;
+    const [dx, dz] = ROAD_DIRS[k];
+    const nx = to.x + dx * SLOT, nz = to.z + dz * SLOT;
+    if (Math.abs(nx - from.x) < 0.1 && Math.abs(nz - from.z) < 0.1) return;  // 바로 되돌아가기 제외
+    opts.push({ x: nx, z: nz, dx, dz, straight: (dx === car.dx && dz === car.dz) });
+  });
+  let pick;
+  if (opts.length) {
+    const straight = opts.filter((o) => o.straight);
+    pick = (straight.length && Math.random() < 0.7) ? straight[0] : opts[Math.floor(Math.random() * opts.length)];
+  } else {
+    pick = { x: from.x, z: from.z, dx: -car.dx, dz: -car.dz };   // 막다른 길: 되돌아간다
+  }
+  car.from = { x: to.x, z: to.z };
+  car.to = { x: pick.x, z: pick.z };
+  car.dx = pick.dx; car.dz = pick.dz;
+}
+
+function buildTraffic() {
+  traffic.cars.forEach((c) => { field.group.remove(c.g); disposeObj(c.g); });
+  traffic.cars = [];
+  const tiles = field.props.filter((p) => p.type === 'road');
+  if (!tiles.length) return;
+  const colors = ['#FF8163', '#6FB6F5', '#FFCE5C'];
+  const n = Math.min(3, tiles.length);
+  for (let i = 0; i < n; i++) {
+    const t = tiles[Math.floor(i * tiles.length / n)];
+    const g = makeTrafficCar(colors[i % colors.length]);
+    const car = { g, from: { x: t.x, z: t.z }, to: { x: t.x, z: t.z }, u: 0, dx: 0, dz: 1, speed: 2.5 + i * 0.4 };
+    pickNextTile(car);
+    car.u = 0;
+    g.position.set(t.x, GRASS_Y + 0.11, t.z);
+    field.group.add(g);
+    traffic.cars.push(car);
+  }
+}
+
+function tickTraffic(dt) {
+  traffic.cars.forEach((c) => {
+    const len = Math.hypot(c.to.x - c.from.x, c.to.z - c.from.z) || SLOT;
+    c.u += (c.speed * dt) / len;
+    let guard = 0;
+    while (c.u >= 1 && guard++ < 4) { c.u -= 1; pickNextTile(c); }
+    const x = lerp(c.from.x, c.to.x, c.u), z = lerp(c.from.z, c.to.z, c.u);
+    const dirx = (c.to.x - c.from.x) / len, dirz = (c.to.z - c.from.z) / len;
+    /* 오른쪽 차선으로 살짝 비켜서 주행 */
+    c.g.position.set(x + dirz * 0.38, GRASS_Y + 0.11, z - dirx * 0.38);
+    const want = Math.atan2(dirx, dirz);
+    let diff = want - c.g.rotation.y;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    c.g.rotation.y += diff * Math.min(1, dt * 9);
+  });
+}
+
+/* 도로 배치가 바뀌면 모든 도로 타일·차량을 다시 만든다 */
+function refreshRoads() {
+  field.props.forEach((p) => {
+    if (p.type !== 'road') return;
+    while (p.g.children.length) {
+      const c = p.g.children.pop();
+      disposeObj(c);
+    }
+    p.g.add(makePropRoad(roadNb(p.x, p.z)));
+  });
+  buildTraffic();
+}
+
 
 function makePropCar() {
   const g = new THREE.Group();
@@ -1896,10 +2233,21 @@ function createProp(type, x, z, rot, id) {
   g.rotation.y = p.rot;
   g.userData.propRef = p;
   const builder = PROP_BUILD[type];
+  if (type === 'road') {
+    /* 도로는 이웃과의 연결을 보고 타일을 다시 그린다 */
+    p.g = g;
+    field.group.add(g);
+    field.props.push(p);
+    refreshRoads();
+    syncCityHud();
+    syncFieldUI();
+    return p;
+  }
   if (builder) g.add(builder());
   p.g = g;
   field.group.add(g);
   field.props.push(p);
+  syncCityHud();
   syncFieldUI();
   return p;
 }
@@ -1920,8 +2268,10 @@ function rebuildBuildingGroup(b, dropFloorIndex) {
   const floorsG = new THREE.Group();
   floorsG.position.y = 0.26;
   for (let i = 0; i < b.floors; i++) {
-    const kind = spec.seq[Math.min(i, spec.seq.length - 1)];
-    const mod = makeFloorModule(kind, i + 1, spec);
+    const kind = floorKind(spec, i, b.floors);
+    /* 6층 이상으로 높아지면 4층부터는 가구를 덜어 무게를 줄인다 (구조·창문은 그대로) */
+    const simple = b.floors > 5 && i >= 3 && kind !== 'pent';
+    const mod = makeFloorModule(kind, i + 1, spec, simple ? { simple: true } : null);
     mod.position.y = i * FLOOR_H;
     if (dropFloorIndex === i) mod.position.y = i * FLOOR_H + 9;
     floorsG.add(mod);
@@ -2023,18 +2373,35 @@ function changeBuildingFloors(b, dir) {
     toast(next >= spec.max ? (spec.name + '는 최대 ' + spec.max + '층이에요') : '더 줄일 수 없어요');
     return;
   }
+  if (dir > 0 && !spendCoins(Math.round((CITY_COST[b.type] || 600) * 0.15))) return;
   b.floors = next;
   rebuildBuildingGroup(b, dir > 0 ? next - 1 : null);
   selectBuildingServer(b);
   saveField();
   refreshSign();
   if (dir > 0) {
-    const kindLabel = { ajit: '아지트', cafe: '카페', studio: '스튜디오', office: '사무실', pent: '루프탑' }[spec.seq[Math.min(next - 1, spec.seq.length - 1)]];
-    toast(spec.name + ' ' + next + '층 ' + kindLabel + ' 완성!');
+    toast(spec.name + ' ' + next + '층 ' + topKindLabel(spec, next) + ' 완성!' + (next >= spec.max ? ' 🏙️ 최고층!' : ''));
     burst(b.x, b.z, spec.accent);
+    field.popAt = Date.now() + 1200;
   } else {
     toast(spec.name + ' ' + next + '층으로 줄였어요');
   }
+  refitIfNeeded();
+}
+
+/* 새 층이 화면 밖으로 나갈 만큼 높아졌을 때만 시점을 다시 잡는다 */
+function refitIfNeeded() {
+  if (mode !== 'field' || !camera) return;
+  let topB = null, topY = 0;
+  field.buildings.forEach((b) => {
+    const y = 0.26 + b.floors * FLOOR_H;
+    if (y > topY) { topY = y; topB = b; }
+  });
+  if (!topB) return;
+  const v = new THREE.Vector3(topB.x, topY, topB.z).project(camera);
+  if (!(Math.abs(v.x) > 0.9 || v.y > 0.82 || v.y < -1.1 || v.z > 1)) return;
+  const h = fieldHome();
+  setCamera(h.pos, h.target, h.fov, false);
 }
 
 function rotateBuilding(b, dir) {
@@ -2051,6 +2418,7 @@ function removeBuilding(b) {
     const i = field.props.indexOf(b);
     if (i >= 0) field.props.splice(i, 1);
     if (field.selected === b) selectBuildingServer(null);
+    if (b.type === 'road') refreshRoads();
     saveField();
     syncFieldUI();
     toast(PROPS[b.type].name + ' 소품을 치웠어요');
@@ -2111,6 +2479,7 @@ function saveField() {
     props: field.props.map((p) => ({
       id: p.id, t: p.type, x: p.x, z: p.z, rot: +p.rot.toFixed(3),
     })),
+    city: { mode: city.mode, coins: Math.round(city.coins), collectAt: city.collectAt },
   });
   syncFieldUI();
 }
@@ -2121,62 +2490,99 @@ function syncFieldUI() {
   $('fieldStat').textContent = field.buildings.length + '채 · ' + total + '층' + (field.props.length ? ' · 소품 ' + field.props.length : '');
   $('statB').textContent = field.buildings.length;
   $('statF').textContent = total;
-  $('statP').textContent = badgePoints();
+  if ($('statP')) $('statP').textContent = badgePoints();
 
-  const p = badgePoints();
-  const maxP = BADGES.length * MAX_STEP;
-  const pct = Math.round((p / maxP) * 100);
-  $('growthBar').style.width = pct + '%';
-  $('growthPct').textContent = pct + '%';
-  const nextBld = BLD_UI.map((id) => BLD[id]).find((s) => badgePoints() < s.unlock);
-  const nextLm = LANDMARKS.find((l) => !landmarkOn(l));
-  $('growthNote').innerHTML = (nextBld || nextLm)
-    ? '배지 <b>' + p + '점</b>' +
-      (nextBld ? ' · <b>' + nextBld.name + '</b>까지 ' + (nextBld.unlock - p) + '점' : '') +
-      (nextLm ? ' · <b>' + nextLm.name + '</b>까지 ' + (nextLm.unlock - p) + '점' : '')
-    : '배지 <b>' + p + '점</b> — 모든 해금을 완료했어요!';
+  if (OWNER) {
+    const p = badgePoints();
+    const maxP = BADGES.length * MAX_STEP;
+    const pct = Math.round((p / maxP) * 100);
+    $('growthBar').style.width = pct + '%';
+    $('growthPct').textContent = pct + '%';
+    const nextBld = BLD_UI.map((id) => BLD[id]).find((s) => badgePoints() < s.unlock);
+    const nextLm = LANDMARKS.find((l) => !landmarkOn(l));
+    $('growthNote').innerHTML = (nextBld || nextLm)
+      ? '배지 <b>' + p + '점</b>' +
+        (nextBld ? ' · <b>' + nextBld.name + '</b>까지 ' + (nextBld.unlock - p) + '점' : '') +
+        (nextLm ? ' · <b>' + nextLm.name + '</b>까지 ' + (nextLm.unlock - p) + '점' : '')
+      : '배지 <b>' + p + '점</b> — 모든 해금을 완료했어요!';
 
-  if (!field.badgeBuilt) {
-    const box = $('badges');
-    BADGES.forEach((bd) => {
-      const row = document.createElement('div');
-      row.className = 'bdg';
-      row.dataset.id = bd.id;
-      row.innerHTML = '<span class="em">' + bd.emoji + '</span><span class="nm">' + bd.name + '</span>' +
-        '<span class="pips"></span><span class="stp"><button type="button" data-b="-1" aria-label="줄이기">−</button>' +
-        '<button type="button" data-b="1" aria-label="늘리기">+</button></span>';
-      for (let i = 0; i < MAX_STEP; i++) row.querySelector('.pips').appendChild(document.createElement('i'));
-      box.appendChild(row);
+    if (!field.badgeBuilt) {
+      const box = $('badges');
+      BADGES.forEach((bd) => {
+        const row = document.createElement('div');
+        row.className = 'bdg';
+        row.dataset.id = bd.id;
+        row.innerHTML = '<span class="em">' + bd.emoji + '</span><span class="nm">' + bd.name + '</span>' +
+          '<span class="pips"></span><span class="stp"><button type="button" data-b="-1" aria-label="줄이기">−</button>' +
+          '<button type="button" data-b="1" aria-label="늘리기">+</button></span>';
+        for (let i = 0; i < MAX_STEP; i++) row.querySelector('.pips').appendChild(document.createElement('i'));
+        box.appendChild(row);
+      });
+      field.badgeBuilt = true;
+    }
+    Array.from($('badges').children).forEach((row) => {
+      const v = field.badges[row.dataset.id] || 0;
+      Array.from(row.querySelectorAll('.pips i')).forEach((pip, i) => pip.classList.toggle('f', i < v));
+      row.querySelector('[data-b="-1"]').disabled = v <= 0;
+      row.querySelector('[data-b="1"]').disabled = v >= MAX_STEP;
     });
-    field.badgeBuilt = true;
-  }
-  Array.from($('badges').children).forEach((row) => {
-    const v = field.badges[row.dataset.id] || 0;
-    Array.from(row.querySelectorAll('.pips i')).forEach((pip, i) => pip.classList.toggle('f', i < v));
-    row.querySelector('[data-b="-1"]').disabled = v <= 0;
-    row.querySelector('[data-b="1"]').disabled = v >= MAX_STEP;
-  });
 
-  const list = $('unlockList');
-  const items = BLD_UI.map((id) => {
-    const s = BLD[id];
-    return { emoji: s.emoji, name: s.name, desc: s.desc, need: s.unlock, on: typeUnlocked(id) };
-  }).concat(LANDMARKS.map((l) => ({ emoji: l.emoji, name: l.name, desc: '보너스 랜드마크', need: l.unlock, on: landmarkOn(l) })));
-  list.innerHTML = items.map((it) =>
-    '<div class="unlock' + (it.on ? '' : ' locked') + '">' +
-    '<span class="ue">' + it.emoji + '</span>' +
-    '<span><b>' + it.name + '</b><span>' + it.desc + '</span></span>' +
-    '<span class="st">' + (it.on ? '해금' : it.need + '점') + '</span></div>').join('');
-  const onCount = items.filter((i) => i.on).length;
-  $('unlockPct').textContent = onCount + ' / ' + items.length;
+    const list = $('unlockList');
+    const items = BLD_UI.map((id) => {
+      const s = BLD[id];
+      return { emoji: s.emoji, name: s.name, desc: s.desc, need: s.unlock, on: typeUnlocked(id) };
+    }).concat(LANDMARKS.map((l) => ({ emoji: l.emoji, name: l.name, desc: '보너스 랜드마크', need: l.unlock, on: landmarkOn(l) })));
+    list.innerHTML = items.map((it) =>
+      '<div class="unlock' + (it.on ? '' : ' locked') + '">' +
+      '<span class="ue">' + it.emoji + '</span>' +
+      '<span><b>' + it.name + '</b><span>' + it.desc + '</span></span>' +
+      '<span class="st">' + (it.on ? '해금' : it.need + '점') + '</span></div>').join('');
+    const onCount = items.filter((i) => i.on).length;
+    $('unlockPct').textContent = onCount + ' / ' + items.length;
+  }
+
   $('btnAutoRotate').setAttribute('aria-pressed', field.autoRotate ? 'true' : 'false');
   $('btnAutoRotate').textContent = field.autoRotate ? '⏸ 자동 회전' : '🔄 자동 회전';
 
   buildFieldDock();
+  syncCityHud();
   window.__clayDiag.state = {
-    mode, buildings: field.buildings.length, props: field.props.length, floors: total, badges: p,
+    mode, buildings: field.buildings.length, props: field.props.length, floors: total, badges: badgePoints(),
+    owner: OWNER, city: cityStats(), coins: city.mode === 'sim' ? Math.round(city.coins) : null, economy: city.mode,
+    cars: traffic.cars.length,
     items: room.items.length, light: room.light, raw: Object.assign({}, field.badges),
   };
+}
+
+function buildOwnerPanel() {
+  if (!OWNER) return;
+  const anchor = $('ownerCards');
+  if (!anchor) return;
+  const wrap = document.createElement('div');
+  wrap.style.display = 'flex';
+  wrap.style.flexDirection = 'column';
+  wrap.style.gap = '10px';
+  wrap.innerHTML =
+    '<div class="card">' +
+      '<div class="card-h"><h2>부업 파이프라인</h2><span class="muted" id="growthPct">0%</span></div>' +
+      '<div class="bar"><i id="growthBar"></i></div>' +
+      '<p class="note" id="growthNote">배지를 올리면 새 건물과 랜드마크가 열려요.</p>' +
+      '<div class="badges" id="badges"></div>' +
+    '</div>' +
+    '<div class="card">' +
+      '<div class="card-h"><h2>해금</h2><span class="muted" id="unlockPct">0 / 11</span></div>' +
+      '<div class="unlocks" id="unlockList"></div>' +
+    '</div>';
+  anchor.parentNode.insertBefore(wrap, anchor);
+  anchor.remove();
+  /* '내 도시' 카드에 배지 점수 통계를 되살린다 */
+  const grid = $('statGrid');
+  if (grid) {
+    grid.style.gridTemplateColumns = 'repeat(3,1fr)';
+    const d = document.createElement('div');
+    d.innerHTML = '<b id="statP">0</b><span>배지 점수</span>';
+    grid.appendChild(d);
+  }
 }
 
 function buildFieldDock() {
@@ -2215,15 +2621,20 @@ function buildFieldDock() {
   Array.from(box.children).forEach((btn) => {
     if (btn.dataset.prop) {
       btn.classList.toggle('on', field.pendingProp === btn.dataset.prop);
+      const rr = btn.querySelector('.re');
+      if (rr) rr.textContent = city.mode === 'sim' ? fmtN(PROP_COST[btn.dataset.prop] || 0) + '🪙' : '무료';
       return;
     }
     const id = btn.dataset.type;
     if (!id || !BLD[id]) return;
     const on = typeUnlocked(id);
-    btn.classList.toggle('locked', !on);
+    btn.classList.toggle('locked', OWNER && !on);
     btn.classList.toggle('on', field.pending === id);
     const re = btn.querySelector('[data-re]');
-    if (re) re.textContent = on ? '해금' : BLD[id].unlock + '점';
+    if (re) {
+      if (OWNER) re.textContent = on ? '해금' : BLD[id].unlock + '점';
+      else re.textContent = city.mode === 'sim' ? fmtN(CITY_COST[id]) + '🪙' : '무료';
+    }
   });
 }
 
@@ -2329,6 +2740,7 @@ function placeBuildingAt(ev) {
   }
   if (field.pendingProp) {
     const ptype = field.pendingProp;
+    if (!spendCoins(PROP_COST[ptype] || 0)) return;
     const p = createProp(ptype, slot.x, slot.z, 0);
     burst(slot.x, slot.z, '#FFB7CC');
     toast(PROPS[ptype].name + ' 소품을 놓았어요 · R 회전 · Del 삭제');
@@ -2338,12 +2750,14 @@ function placeBuildingAt(ev) {
     return;
   }
   const type = field.pending;
+  if (!spendCoins(CITY_COST[type] || 0)) return;
   const b = createBuilding(type, 1, slot.x, slot.z, 0);
   burst(slot.x, slot.z, BLD[type].accent);
   toast(BLD[type].name + '을(를) 세웠어요 · + 로 층을 올려 보세요');
   cancelPendingField();
   selectBuildingServer(b);
   saveField();
+  syncCityHud();
 }
 
 /* 필드 포인터 */
@@ -2388,6 +2802,7 @@ function bindFieldPointer() {
       if (field.pending || field.pendingProp) placeBuildingAt(ev);
       else if (!d.b) selectBuildingServer(null);
     } else if (d.b && d.moved) {
+      if (d.b.kind === 'prop' && d.b.type === 'road') refreshRoads();
       saveField();
       refreshSign();
     }
@@ -2410,6 +2825,21 @@ function bindFieldPointer() {
 function tickField(dt, t) {
   if (!field.group) return;
   tickRegistry.forEach((tk, i) => { try { tk.fn(t + (tk.ph || 0)); } catch (e) { /* */ } });
+  tickTraffic(dt);
+  /* 심시티 모드: 5초마다 건물 위 동전 팝업 (프레임률과 무관하게 실제 시간 기준) */
+  if (city.mode === 'sim' && field.buildings.length && mode === 'field') {
+    const nowMs = Date.now();
+    if (!field.popAt) field.popAt = nowMs + 5000;
+    if (nowMs >= field.popAt) {
+      field.popAt = nowMs + 5000;
+      const cand = field.buildings.filter((b) => (CITY_INC[b.type] || 0) > 0);
+      if (cand.length) {
+        const b = cand[Math.floor(Math.random() * cand.length)];
+        const per = (CITY_INC[b.type] || 0) * b.floors * cityStats().mult * 0.05;
+        incomePopup(b, Math.max(1, Math.round(per)));
+      }
+    }
+  }
   winRegistry.forEach((m, i) => { m.emissiveIntensity = 0.72 + Math.sin(t * 0.9 + i * 1.7) * 0.1; });
   glowRegistry.forEach((m, i) => {
     if (m.emissiveIntensity !== undefined) m.emissiveIntensity = 1.2 + Math.sin(t * 1.5 + i) * 0.18;
@@ -2438,8 +2868,8 @@ function tickField(dt, t) {
 
 function applyFieldCam(instant) {
   controls.minDistance = 14;
-  controls.maxDistance = 340;
-  controls.minPolarAngle = 0.2;
+  controls.maxDistance = 560;            // 고층 타워까지 담으려면 더 멀리서도 볼 수 있어야 한다
+  controls.minPolarAngle = 0.16;         // 거의 위에서 내려다보는 수직 시점 허용 (고층 꼭대기 확인용)
   controls.maxPolarAngle = 1.38;
   controls.enablePan = true;             // 넓어진 부지: 두 손가락/우클릭으로 패닝
   controls.screenSpacePanning = false;   // 지면과 평행하게 이동
@@ -3261,7 +3691,8 @@ function packPayload() {
   });
   return JSON.stringify({
     v: SHARE_V,
-    g: BADGES.map((b) => field.badges[b.id] || 0),
+    /* 배지(부업 파이프라인)는 원석님 모드에서만 공유 코드에 실린다 */
+    g: OWNER ? BADGES.map((b) => field.badges[b.id] || 0) : undefined,
     b: field.buildings.map((b) => [
       Math.max(0, BLD_ORDER.indexOf(b.type)), b.floors,
       Math.round(b.x / SLOT), Math.round(b.z / SLOT), q4(b.rot), b.id,
@@ -3341,6 +3772,7 @@ async function shareNow() {
     saveField();
     const code = await packStr(packPayload());
     const isRoom = (mode === 'room');
+    /* 공유 링크는 항상 공개용 주소로 만든다 (?owner=1 같은 쿼리는 붙이지 않는다) */
     let url = location.origin + location.pathname + '#s=' + code;
     if (isRoom) url += '&m=room&b=' + encodeURIComponent(room.buildingId || 'free');
     let ok = false;
@@ -3362,7 +3794,10 @@ async function shareNow() {
       ta.remove();
     }
     if (!ok) {
-      try { history.replaceState(null, '', location.pathname + '#s=' + code + (isRoom ? '&m=room&b=' + encodeURIComponent(room.buildingId || 'free') : '')); } catch (e) { /* */ }
+      try {
+        const base = location.pathname + (OWNER ? '?owner=1' : '');
+        history.replaceState(null, '', base + '#s=' + code + (isRoom ? '&m=room&b=' + encodeURIComponent(room.buildingId || 'free') : ''));
+      } catch (e) { /* */ }
     }
     window.__clayDiag.lastShare = { len: url.length, copied: ok, url: url };
     toast(ok ? ('공유 링크를 복사했어요 · ' + url.length + '자') : '주소창에 링크를 넣었어요 — 복사해서 보내세요');
@@ -3426,6 +3861,8 @@ function setMode(m, opts) {
   $('modeRoom').setAttribute('aria-selected', m === 'room' ? 'true' : 'false');
   $('pField').style.display = m === 'field' ? 'flex' : 'none';
   $('pRoom').style.display = m === 'room' ? 'flex' : 'none';
+  $('cityHud').hidden = m !== 'field';
+  $('coinLayer').hidden = m !== 'field';
   camTween = null;
   tweens.length = 0;
 
@@ -3564,8 +4001,10 @@ function wireUI() {
     }
   });
   $('selbar').addEventListener('click', selActHandler);
+  $('btnCollect').addEventListener('click', collectIncome);
+  $('btnEconomy').addEventListener('click', toggleEconomy);
 
-  $('badges').addEventListener('click', (e) => {
+  if ($('badges')) $('badges').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-b]');
     if (!btn) return;
     const id = btn.closest('.bdg').dataset.id;
@@ -3600,9 +4039,12 @@ function wireUI() {
     field.props = [];
     field.seq = 1;
     field.badges = { kmong: 2, kdp: 2, upaper: 1, webtool: 1, stock: 1 };
+    city.coins = CITY_START_COINS;
+    city.collectAt = Date.now();
     createBuilding('house', 1, -SLOT, SLOT, 0);
     createBuilding('house', 2, -SLOT, 0, 0);
     if (typeUnlocked('cafe')) createBuilding('cafe', 1, SLOT, SLOT, 0);
+    refreshRoads();
     refreshLandmarks(true);
     selectBuildingServer(null);
     saveField();
@@ -3697,6 +4139,8 @@ function boot() {
   wireUI();
   bindFieldPointer();
   bindRoomPointer();
+  buildOwnerPanel();
+  setInterval(syncCityHud, 1200);
 
   buildFieldScene();
   buildRoomScene();
@@ -3726,6 +4170,31 @@ function boot() {
 
   window.__clayCamSet = (px, py, pz, tx, ty, tz, fov) => setCamera({ x: px, y: py, z: pz }, { x: tx, y: ty, z: tz }, fov || 34, true);
   window.__clayCam = () => ({ p: camera.position.toArray().map((v) => +v.toFixed(2)), t: controls.target.toArray().map((v) => +v.toFixed(2)), fov: camera.fov, aspect: +camera.aspect.toFixed(2) });
+  /* 자동 검증·스크린샷용 콘솔 API (칸 번지수는 -4~4 슬롯 단위) */
+  window.__clayBuild = (type, gx, gz, floors) => {
+    const b = createBuilding(type, floors || 1, (gx || 0) * SLOT, (gz || 0) * SLOT, 0);
+    saveField(); refreshSign(); syncCityHud(); return b ? b.id : null;
+  };
+  window.__clayProp = (type, gx, gz) => {
+    const p = createProp(type, (gx || 0) * SLOT, (gz || 0) * SLOT, 0);
+    saveField(); syncCityHud(); return p ? p.id : null;
+  };
+  window.__clayClearField = () => {
+    field.buildings.slice().forEach((b) => { field.group.remove(b.g); disposeObj(b.g); });
+    field.props.slice().forEach((p) => { field.group.remove(p.g); disposeObj(p.g); });
+    field.buildings = []; field.props = []; field.seq = 1;
+    refreshRoads(); selectBuildingServer(null); saveField(); refreshSign();
+  };
+  window.__clayScreen = (x, y, z) => {
+    const v = new THREE.Vector3(x, y || 0, z || 0).project(camera);
+    const r = canvas.getBoundingClientRect();
+    return { x: r.left + (v.x * 0.5 + 0.5) * r.width, y: r.top + (-v.y * 0.5 + 0.5) * r.height, behind: v.z > 1 };
+  };
+  window.__claySlot = (gx, gz) => window.__clayScreen((gx || 0) * SLOT, 0, (gz || 0) * SLOT);
+  window.__clayDbg = () => ({
+    popAt: field.popAt, mode, sim: city.mode, buildings: field.buildings.length,
+    layer: !!$('coinLayer'), pops: document.querySelectorAll('.coin-pop').length,
+  });
   window.__clayDiag.ready = true;
   requestAnimationFrame(loop);
 }

@@ -101,6 +101,37 @@
   .stage[data-light="neon"] .pill.ghost{background:rgba(30,25,50,.35)}
 
   .stage-actions{position:absolute;right:10px;top:10px;display:flex;gap:6px;z-index:4}
+
+  /* ── 심시티 HUD ─────────────────────── */
+  .city-hud{position:absolute;left:10px;top:46px;right:52px;display:flex;gap:5px;flex-wrap:wrap;align-items:center;z-index:3}
+  .hud-chip{
+    display:inline-flex;align-items:center;gap:4px;background:rgba(255,255,255,.86);backdrop-filter:blur(8px);
+    border:1px solid rgba(255,255,255,.7);border-radius:999px;padding:5px 9px;font-size:11px;font-weight:800;
+    box-shadow:0 2px 8px rgba(60,45,30,.10);white-space:nowrap;
+  }
+  .hud-chip b{font-size:11.5px;letter-spacing:-.01em}
+  .hud-chip .sub{font-size:9.5px;color:#1F7A5A;font-weight:800}
+  .hud-btn{
+    border:1px solid rgba(255,255,255,.75);background:rgba(255,255,255,.92);border-radius:999px;padding:6px 11px;
+    font-size:11px;font-weight:800;cursor:pointer;box-shadow:0 2px 8px rgba(60,45,30,.10);transition:.15s ease;white-space:nowrap;
+  }
+  .hud-btn:hover{transform:translateY(-1px)}
+  .hud-btn.collect{background:linear-gradient(160deg,#FFE1A0,#FFC14D);border-color:#F0B33A;color:#5B4116}
+  .hud-btn.collect.ready{animation:coinPulse 1.4s ease-in-out infinite}
+  .hud-btn.on{background:linear-gradient(160deg,#3A3448,#221E2C);color:#FFF6EC}
+  .stage[data-light="neon"] .hud-chip,.stage[data-light="neon"] .hud-btn{background:rgba(30,25,50,.62);border-color:rgba(140,120,220,.35);color:#F3EEFF}
+  @keyframes coinPulse{0%,100%{box-shadow:0 2px 8px rgba(240,179,58,.25)}50%{box-shadow:0 0 0 3px rgba(255,193,77,.35),0 2px 10px rgba(240,179,58,.3)}}
+  .coin-layer{position:absolute;inset:0;pointer-events:none;z-index:7;overflow:hidden}
+  .coin-pop{
+    position:absolute;transform:translate(-50%,-50%);font-size:11.5px;font-weight:900;color:#6B4C00;
+    background:rgba(255,238,178,.95);border:1px solid #FFC14D;border-radius:999px;padding:3px 8px;
+    box-shadow:0 4px 12px rgba(120,90,20,.22);animation:coinUp 1.7s ease-out forwards;
+  }
+  @keyframes coinUp{
+    0%{opacity:0;transform:translate(-50%,-50%) scale(.6)}
+    18%{opacity:1;transform:translate(-50%,-72%) scale(1)}
+    100%{opacity:0;transform:translate(-50%,-200%) scale(1)}
+  }
   .icon-btn{
     width:36px;height:36px;display:grid;place-items:center;border-radius:11px;cursor:pointer;
     background:rgba(255,255,255,.86);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.7);
@@ -300,6 +331,17 @@
           <span class="pill ghost" id="stageHint">드래그 회전 · 휠/핀치 확대</span>
         </div>
 
+        <div class="city-hud" id="cityHud">
+          <span class="hud-chip" title="코인">🪙 <b id="hudCoins">∞</b><span class="sub" id="hudIncome">+0/시</span></span>
+          <span class="hud-chip" title="인구">👥 <b id="hudPop">0</b></span>
+          <span class="hud-chip" title="행복도">😊 <b id="hudHappy">50%</b></span>
+          <span class="hud-chip" title="도시 레벨">🏙️ <b id="hudLevel">Lv.1</b></span>
+          <button class="hud-btn collect" id="btnCollect" type="button">🪙 수익 받기</button>
+          <button class="hud-btn" id="btnEconomy" type="button" aria-pressed="false">🧪 자유 모드</button>
+        </div>
+
+        <div class="coin-layer" id="coinLayer" aria-hidden="true"></div>
+
         <div class="stage-actions">
           <button class="icon-btn" id="btnHome" type="button" title="시점 초기화" aria-label="시점 초기화">⟳</button>
         </div>
@@ -341,33 +383,22 @@
       <!-- ── 필드맵 패널 ── -->
       <section id="pField" style="display:flex;flex-direction:column;gap:10px">
         <div class="card">
-          <div class="card-h"><h2>내 영지</h2><span class="badge" id="fieldStat">1채 · 1층</span></div>
-          <div class="stat">
+          <div class="card-h"><h2>내 도시</h2><span class="badge" id="fieldStat">1채 · 1층</span></div>
+          <div class="stat" id="statGrid">
             <div><b id="statB">0</b><span>건물</span></div>
             <div><b id="statF">0</b><span>총 층수</span></div>
-            <div><b id="statP">0</b><span>배지 점수</span></div>
           </div>
           <p class="note" style="margin-top:8px" id="fieldNote">아래 독에서 건물을 골라 필드에 놓아 보세요.</p>
           <button class="btn primary wide" id="btnShareField" type="button" style="margin-top:9px">🔗 공유 링크 복사</button>
         </div>
 
-        <div class="card">
-          <div class="card-h"><h2>부업 파이프라인</h2><span class="muted" id="growthPct">0%</span></div>
-          <div class="bar"><i id="growthBar"></i></div>
-          <p class="note" id="growthNote">배지를 올리면 새 건물과 랜드마크가 열려요.</p>
-          <div class="badges" id="badges"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-h"><h2>해금</h2><span class="muted" id="unlockPct">0 / 11</span></div>
-          <div class="unlocks" id="unlockList"></div>
-        </div>
+        <div class="card card-slim" id="ownerCards" hidden></div>
 
         <div class="card row">
           <button class="btn ghost" id="btnAutoRotate" type="button" aria-pressed="false">🔄 자동 회전</button>
           <button class="btn ghost" id="btnResetField" type="button">초기화</button>
         </div>
-        <p class="tip">건물을 누르면 선택, 끌면 이동. <span class="kbd">+</span>/<span class="kbd">−</span> 층, <span class="kbd">R</span> 회전, <span class="kbd">Del</span> 삭제, <span class="kbd">Enter</span> 실내. 독 아래 <b>소품</b>은 벚나무·도로·미니카·벤치·꽃밭을 1칸씩 자유롭게 놓는 장식입니다. 드래그 회전 · 두 손가락/우클릭 패닝 · 휠/핀치 줌. 모든 상태는 이 브라우저에만 저장됩니다.</p>
+        <p class="tip">건물을 누르면 선택, 끌면 이동. <span class="kbd">+</span>/<span class="kbd">−</span> 층(최대 15층), <span class="kbd">R</span> 회전, <span class="kbd">Del</span> 삭제, <span class="kbd">Enter</span> 실내. 녹지(벚나무·꽃밭·벤치)와 갤러리·분수가 많을수록 😊 행복도가 올라가고 아이콘 옆 🪙 수익이 커져요. <b>도로</b>를 나란히 놓으면 직선·코너·T자·사거리로 이어지고 미니카가 달립니다. <b>🧪 자유 모드</b>는 코인 없이 무제한, <b>🏙️ 심시티 모드</b>는 코인을 써서 짓고 <b>🪙 수익 받기</b>로 모아요. 드래그 회전 · 두 손가락/우클릭 패닝 · 휠/핀치 줌. 모든 상태는 이 브라우저에만 저장됩니다.</p>
       </section>
 
       <!-- ── 방 꾸미기 패널 ── -->
@@ -429,7 +460,7 @@
 </div>
 
 <script>
-  window.__clayDiag = { errors: [], ready: false, state: null };
+  window.__clayDiag = { errors: [], ready: false, state: null, build: 'sim-2026-12-17' };
   window.addEventListener('error', function (e) {
     window.__clayDiag.errors.push((e && e.message) ? e.message : String(e));
   });
