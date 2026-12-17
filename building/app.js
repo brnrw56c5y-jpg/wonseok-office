@@ -1370,14 +1370,14 @@ function buildFieldScene() {
     const c = new THREE.Group();
     const m = mat('#FFFFFF', { roughness: 1, transparent: true, opacity: 0.86 });
     for (let j = 0; j < 4; j++) {
-      const b = sph(rnd(0.6, 0.95), m, 14);
-      b.position.set(j * 0.75 - 1, rnd(-0.15, 0.2), rnd(-0.3, 0.3));
+      const b = sph(rnd(0.4, 0.62), m, 14);
+      b.position.set(j * 0.5 - 0.7, rnd(-0.1, 0.14), rnd(-0.2, 0.2));
       b.userData.noShadow = true; c.add(b);
     }
     c.userData.a = i * 1.6;
-    c.userData.r = 15 + i * 2.5;
-    c.userData.y = 14 + i * 2.4;
-    c.userData.sp = 0.03 + i * 0.01;
+    c.userData.r = 21 + i * 2.6;
+    c.userData.y = 19 + i * 2.6;
+    c.userData.sp = 0.025 + i * 0.008;
     field.group.add(c);
     field.cloudGroup.push(c);
   }
@@ -2602,7 +2602,7 @@ const PRESETS = [
       ['desk', 0.4, -2.55, 0], ['chair', 0.4, -1.75, Math.PI], ['monitor', 0.4, -2.85, 0, 0.81],
       ['laptop', 1.05, -2.4, 0.25, 0.81], ['shelf', -3.1, -2.9, 0], ['plant', 3.05, -2.9, 0.4],
       ['rug', 0.1, 0.2, 0.1], ['lamp', -3.05, -0.9, 0], ['cat', 1.9, -1.5, -0.7],
-      ['art', -1.5, 2.05, 'back'], ['speaker', 3.05, -2.0, 0], ['toy', -1.9, -1.9, 0.4],
+      ['art', -2.55, 2.05, 'back'], ['speaker', 3.05, -2.0, 0], ['toy', -1.9, -1.9, 0.4],
     ],
   },
   {
