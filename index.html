@@ -923,11 +923,11 @@
 
         <article class="card item">
           <div class="item-top">
-            <h3>자동매매 <span id="bsMeetN">45</span>종 (실전 <span id="bsMeetLive">4</span> · 모의 <span id="bsMeetDry">41</span>)</h3>
+            <h3>자동매매 <span id="bsMeetN">31</span>종 (실전 <span id="bsMeetLive">4</span> · 모의 <span id="bsMeetDry">27</span>)</h3>
             <span class="badge badge--green">가동 중</span>
           </div>
-          <p>1호기에서 <b>NH 아침픽·업비트 4h 스윙·NH 스윙·ETF 단타 40만 4종이 실전</b>, 나머지 <b>10종은 모의</b>(모의 랩 3 + 하락장 방어·4h D20 포함)로 돌아요. 업비트 4h 실전은 12-14에 <b>메이저 5종(BTC·ETH·XRP·SOL·ETC)·4칸</b>으로 줄였습니다(실매수는 ETH·XRP·ETC). 2호기 dry-lab에는 <b>국장 20 · 코인 12 · 미장 7 = 39종 모의</b>(멀티팩터 스코어·ETF Donchian·미장 20일 돌파·코인 4h 메이저5 + 자율 튜닝 3종·Keltner4h·NR 돌파·저변동×모멘텀, 12-14 저녁 <b>하락장 공격형 4종</b>(인버스 2·선물 숏·패닉 반등)과 <b>기관급 퀀트 파이프라인 2종</b>(기관급 국장ETF·코인 달러바) 포함)가 있습니다. 손절·익절과 지수 급락 방어는 봇이 스스로 처리하고, 투입 규모 확대는 대표님 확인 후에만 해요.</p>
-          <div class="ask"><b>결정할 것</b> · 모의 <span id="bsMeetAsk">49</span>종은 표본이 쌓인 뒤 성적을 보고 실전 전환을 판단</div>
+          <p>1호기에서 <b>원조타점·NH 스윙·ETF 역추세·바이낸스 선물 롱숏 4종이 실전</b>(나무 계좌·수수료 0.01% · NH_FEE_MODEL=namuh)이고 <b>아침픽 모의 1종</b>은 실주문 OFF로 관측해요. ETF 단타·업비트 4h 추세는 중지·아카이브입니다. 2호기 dry-lab에는 <b>국장 17 · 코인 4 · 미장 5 = 26종 모의</b>(타이머 25 + 상시 1)가 돌아요. 손절·익절과 지수 급락 방어는 봇이 스스로 처리하고, 투입 규모 확대는 대표님 확인 후에만 해요.</p>
+          <div class="ask"><b>결정할 것</b> · 모의 <span id="bsMeetAsk">27</span>종은 표본이 쌓인 뒤 성적을 보고 실전 전환을 판단</div>
         </article>
 
         <article class="card item">
@@ -1116,16 +1116,16 @@
         <article class="card kpi">
           <div class="kpi-head">
             <div class="kpi-ico">📈</div>
-            <div><h3>자동매매 <span id="bsKpiN">45</span>종</h3><span id="bsKpiSub">1호기 14 · 2호기 31 · 실전 4 / 모의 41</span></div>
+            <div><h3>자동매매 <span id="bsKpiN">31</span>종</h3><span id="bsKpiSub">1호기 5 · 2호기 26 · 실전 4 / 모의 27</span></div>
           </div>
-          <div class="kpi-big"><b id="bsKpiBig">34</b><i>봇 · 실전 <span id="bsKpiLive">4</span> / 모의 <span id="bsKpiDry">30</span></i></div>
+          <div class="kpi-big"><b id="bsKpiBig">31</b><i>봇 · 실전 <span id="bsKpiLive">4</span> / 모의 <span id="bsKpiDry">27</span></i></div>
           <div class="bar"><i id="bsKpiBar" style="width:10%"></i></div>
           <ul>
-            <li><span>실전</span><b id="bsKpiLiveList">NH 아침픽 · 업비트 4h · NH 스윙 · ETF 단타 40만</b></li>
-            <li><span>1호기 모의</span><b id="bsKpiVm1">10종 · 방어 스위칭·4h D20 포함</b></li>
-            <li><span>2호기 국장</span><b id="bsKpiKr">9종</b></li>
-            <li><span>2호기 코인</span><b id="bsKpiCoin">7종</b></li>
-            <li><span>2호기 미장</span><b id="bsKpiUs">4종</b></li>
+            <li><span>실전</span><b id="bsKpiLiveList">원조타점 · NH 스윙 · ETF 역추세 · 바이낸스 선물 롱숏</b></li>
+            <li><span>1호기 모의</span><b id="bsKpiVm1">1종 · 아침픽 모의(실주문 OFF)</b></li>
+            <li><span>2호기 국장</span><b id="bsKpiKr">17종</b></li>
+            <li><span>2호기 코인</span><b id="bsKpiCoin">4종</b></li>
+            <li><span>2호기 미장</span><b id="bsKpiUs">5종</b></li>
           </ul>
         </article>
 
@@ -1573,7 +1573,7 @@
       stats: [[String(live), "실전 LIVE"], [String(dry), "모의 DRY"], [String(total), "봇 전체"]],
       now: [
         "실전 " + live + " — " + (liveNames.join(" · ") || "확인 중"),
-        "1호기 모의 " + v1dry + " — 아침픽·ETF·리드-래그·미장 RSI2·안전자산·BTC 게이트 + 모의 랩 3종 + 하락장 방어·4h D20",
+        "1호기 모의 " + v1dry + " — 아침픽 모의(실주문 OFF)",
         "2호기 모의 " + vm2 + " — 국장 " + v2kr + " · 코인 " + v2coin + " · 미장 " + v2us + " (dry-lab, 자율 튜닝 3종 포함)",
         "2호기 실시간 시장 판독기 — 국장·미장·코인 4국면 5분 갱신, 자율 튜닝 3종이 진입 판단에 참고",
         "실시간 손익·보유 수익률은 오피스 위 ‘📡 실시간 봇 관제’에서 확인"
@@ -2093,7 +2093,7 @@
     bwSetText("bsKpiSub", "1호기 " + vm1 + " · 2호기 " + vm2 + " · 실전 " + live + " / 모의 " + dry);
     bwSetText("bsKpiLive", live);
     bwSetText("bsKpiDry", dry);
-    bwSetText("bsKpiVm1", v1dry + "종 · 방어 스위칭·4h D20 포함");
+    bwSetText("bsKpiVm1", v1dry + "종 · 아침픽 모의(실주문 OFF)");
     bwSetText("bsKpiKr", v2kr + "종");
     bwSetText("bsKpiCoin", v2coin + "종");
     bwSetText("bsKpiUs", v2us + "종");
