@@ -691,7 +691,7 @@
       <div class="logo" aria-hidden="true">W</div>
       <div>
         <h1>Wonseok Office</h1>
-        <p>피클 &amp; AI 비서실 · 팀 5 + 휴게실 · 자율 캐릭터 13명 · 24h 관제</p>
+        <p>피클 &amp; AI 비서실 · 팀 5 + 휴게실 · 자율 캐릭터 13명 · 24h 관제 · 카디널시스템 <span id="sysVer">96979a7</span></p>
       </div>
     </div>
     <div class="live"><i aria-hidden="true"></i>LIVE</div>
@@ -788,13 +788,17 @@
           <div class="bw-ico" aria-hidden="true">📡</div>
           <div class="bw-title">
             <h2 id="bwTitle"><span class="bw-dot" aria-hidden="true"></span>실시간 봇 관제</h2>
-            <p id="bwMeta">오라클 VM · 관제 데이터 불러오는 중…</p>
+            <p id="bwMeta">카디널시스템 · 오라클 VM · 관제 데이터 불러오는 중…</p>
           </div>
           <button class="bw-toggle" id="bwToggle" type="button" aria-expanded="true" aria-controls="bwBody">접기</button>
         </div>
         <div class="bw-body" id="bwBody">
           <div class="bw-strip" id="bwStrip"></div>
           <div class="bw-grid" id="bwGrid"></div>
+          <div class="bw-sec">
+            <h3>무료 RAW 수집기 <span id="bwColN"></span></h3>
+            <ul class="bw-list" id="bwCollectors"></ul>
+          </div>
           <div class="bw-sec">
             <h3>보유 종목 · 수익률</h3>
             <ul class="bw-list" id="bwHold"></ul>
@@ -926,7 +930,7 @@
             <h3>자동매매 <span id="bsMeetN">31</span>종 (실전 <span id="bsMeetLive">4</span> · 모의 <span id="bsMeetDry">27</span>)</h3>
             <span class="badge badge--green">가동 중</span>
           </div>
-          <p>1호기에서 <b>원조타점·NH 스윙·ETF 역추세·바이낸스 선물 롱숏 4종이 실전</b>(나무 계좌·수수료 0.01% · NH_FEE_MODEL=namuh)이고 <b>아침픽 모의 1종</b>은 실주문 OFF로 관측해요. ETF 단타·업비트 4h 추세는 중지·아카이브입니다. 2호기 dry-lab에는 <b>국장 17 · 코인 4 · 미장 5 = 26종 모의</b>(타이머 25 + 상시 1)가 돌아요. 손절·익절과 지수 급락 방어는 봇이 스스로 처리하고, 투입 규모 확대는 대표님 확인 후에만 해요.</p>
+          <p><b>카디널시스템</b>(HEAD 96979a7 · VM1 57eebd8 · VM2 96979a7 · 별도 브랜치 feat/bot3-and-rules 30e587a 미병합): 1호기에서 <b>원조타점·NH 스윙·ETF 역추세·바이낸스 Hybrid A 4종이 실전</b>(나무 계좌·수수료 0.01% · NH_FEE_MODEL=namuh)이고 <b>아침픽 모의 1종</b>은 실주문 OFF로 관측해요. ETF 단타·업비트 4h 추세는 중지·아카이브입니다. 2호기 dry-lab에는 <b>국장 17 · 코인 4 · 미장 5 = 26종 모의</b>(타이머 25 + 상시 1)와 <b>무료 raw 수집기 2종</b>(바이낸스 L2·멀티마켓 — 바이낸스·업비트·국장·미장 4대 시장 수집 중)이 돌아요. 손절·익절과 지수 급락 방어는 봇이 스스로 처리하고, 투입 규모 확대는 대표님 확인 후에만 해요.</p>
           <div class="ask"><b>결정할 것</b> · 모의 <span id="bsMeetAsk">27</span>종은 표본이 쌓인 뒤 성적을 보고 실전 전환을 판단</div>
         </article>
 
@@ -1116,16 +1120,17 @@
         <article class="card kpi">
           <div class="kpi-head">
             <div class="kpi-ico">📈</div>
-            <div><h3>자동매매 <span id="bsKpiN">31</span>종</h3><span id="bsKpiSub">1호기 5 · 2호기 26 · 실전 4 / 모의 27</span></div>
+            <div><h3>자동매매 <span id="bsKpiN">31</span>종</h3><span id="bsKpiSub">1호기 5 · 2호기 26 · 실전 4 / 모의 27 · 수집기 2</span></div>
           </div>
           <div class="kpi-big"><b id="bsKpiBig">31</b><i>봇 · 실전 <span id="bsKpiLive">4</span> / 모의 <span id="bsKpiDry">27</span></i></div>
           <div class="bar"><i id="bsKpiBar" style="width:10%"></i></div>
           <ul>
-            <li><span>실전</span><b id="bsKpiLiveList">원조타점 · NH 스윙 · ETF 역추세 · 바이낸스 선물 롱숏</b></li>
+            <li><span>실전</span><b id="bsKpiLiveList">원조타점 · NH 스윙 · ETF 역추세 · 바이낸스 Hybrid A</b></li>
             <li><span>1호기 모의</span><b id="bsKpiVm1">1종 · 아침픽 모의(실주문 OFF)</b></li>
             <li><span>2호기 국장</span><b id="bsKpiKr">17종</b></li>
             <li><span>2호기 코인</span><b id="bsKpiCoin">4종</b></li>
             <li><span>2호기 미장</span><b id="bsKpiUs">5종</b></li>
+            <li><span>무료 raw 수집기</span><b id="bsKpiCollectors">2종 · 4대 시장 수집 중</b></li>
           </ul>
         </article>
 
@@ -1209,8 +1214,8 @@
   </main>
 
   <footer>
-    <b>Wonseok Office</b> · 피클 &amp; AI 비서실 · 팀원 10명 · 구역 6곳<br>
-    부업 숫자는 2026.12.12 확인 기준 · 봇 수치는 관제판이 실시간 동기화
+    <b>Wonseok Office</b> · 피클 &amp; AI 비서실 · 팀원 10명 · 구역 6곳 · 카디널시스템 HEAD 96979a7 (VM1 57eebd8 · VM2 96979a7)<br>
+    부업 숫자는 2026.12.12 확인 기준 · 봇 수치는 관제판이 실시간 동기화 · feat/bot3-and-rules 30e587a 미병합
   </footer>
 </div>
 
@@ -1433,20 +1438,21 @@
     },
     trading: {
       name: "트레이딩 룸",
-      role: "자동매매 44종 · 1호기 15 + 2호기 29 관제",
+      role: "카디널시스템 96979a7 · 자동매매 31종 · 1호기 5 + 2호기 26 관제",
       icon: "📈",
-      badge: ["실전 4 · 모의 39", "green"],
-      stats: [["4", "실전 LIVE"], ["39", "모의 DRY"], ["43", "봇 전체"]],
+      badge: ["실전 4 · 모의 27", "green"],
+      stats: [["4", "실전 LIVE"], ["27", "모의 DRY"], ["31", "봇 전체"]],
       now: [
-        "실전 4 — NH 아침픽·업비트 4h 스윙·NH 스윙·ETF 단타 40만 (NH 스윙은 6칸·ATR 역가중·코스피 120일선 적용)",
-        "1호기 모의 11 — 아침픽 모의·ETF 모의·리드-래그·미장 RSI2·안전자산·BTC 게이트 + 모의 랩 3종 + 하락장 방어·4h D20",
-        "2호기 모의 39종(가동 35) — 국장 20 · 코인 12 · 미장 7 (dry-lab · 폐기 4종은 정지 상태로 표시)",
+        "카디널시스템 — HEAD 96979a7 · VM1 57eebd8 · VM2 96979a7 · 2호기 무료 raw 수집기 2종(바이낸스 L2·멀티마켓, 4대 시장 수집 중)",
+        "실전 4 — 원조타점 75만·NH 스윙 90만·ETF 역추세 50만·바이낸스 Hybrid A 848 USDT (아카이브: ETF 단타·업비트 4h 추세 중지)",
+        "1호기 모의 1 — 아침픽 모의(실주문 OFF)",
+        "2호기 모의 26 — 국장 17 · 코인 4 · 미장 5 (타이머 25 + 상시 1 · dry-lab)",
         "2호기 실시간 시장 판독기 — 국장·미장·코인 4국면 5분 갱신, 자율 튜닝 3종이 진입 판단에 참고",
         "실시간 손익·보유 수익률은 오피스 위 ‘📡 실시간 봇 관제’에서 확인"
       ],
       next: [
         "실전 4종의 일일 손익·승률을 주간으로 정리",
-        "모의 45종은 표본이 쌓이기 전 실주문 금지(폐기 4종 제외)",
+        "모의 27종은 표본이 쌓이기 전 실주문 금지",
         "지수 급락·BTC 급락 방어 가드, 킬스위치 관찰 모드 유지"
       ]
     },
@@ -1565,16 +1571,19 @@
     var v2coin = n(function(b){ return b.vm === 2 && b.group === "coin"; });
     var v2us = n(function(b){ return b.vm === 2 && b.group === "us"; });
     var liveNames = bots.filter(function(b){ return b.mode === "LIVE"; }).map(function(b){ return b.label; });
+    var sys = (d && d.system) || {};
+    var cols = (d && d.collectors) || [];
     return {
       name: base.name,
-      role: "자동매매 " + total + "종 · 1호기 " + vm1 + " + 2호기 " + vm2 + " 관제",
+      role: (sys.name ? sys.name + " " + (sys.head_commit || "") + " · " : "") + "자동매매 " + total + "종 · 1호기 " + vm1 + " + 2호기 " + vm2 + " 관제",
       icon: base.icon,
       badge: ["실전 " + live + " · 모의 " + dry, "green"],
       stats: [[String(live), "실전 LIVE"], [String(dry), "모의 DRY"], [String(total), "봇 전체"]],
       now: [
+        (sys.name ? sys.name + " " + (sys.head_commit || "") + " — VM1 " + (sys.vm1_commit || "") + " · VM2 " + (sys.vm2_commit || "") : "카디널시스템") + (cols.length ? " · 무료 raw 수집기 " + cols.length + "종(4대 시장 수집 중)" : ""),
         "실전 " + live + " — " + (liveNames.join(" · ") || "확인 중"),
         "1호기 모의 " + v1dry + " — 아침픽 모의(실주문 OFF)",
-        "2호기 모의 " + vm2 + " — 국장 " + v2kr + " · 코인 " + v2coin + " · 미장 " + v2us + " (dry-lab, 자율 튜닝 3종 포함)",
+        "2호기 모의 " + vm2 + " — 국장 " + v2kr + " · 코인 " + v2coin + " · 미장 " + v2us + " (dry-lab, 타이머 25 + 상시 1)",
         "2호기 실시간 시장 판독기 — 국장·미장·코인 4국면 5분 갱신, 자율 튜닝 3종이 진입 판단에 참고",
         "실시간 손익·보유 수익률은 오피스 위 ‘📡 실시간 봇 관제’에서 확인"
       ],
@@ -2090,7 +2099,9 @@
     var v2us = n(function(b){ return b.vm === 2 && b.group === "us"; });
     bwSetText("bsKpiN", total);
     bwSetText("bsKpiBig", total);
-    bwSetText("bsKpiSub", "1호기 " + vm1 + " · 2호기 " + vm2 + " · 실전 " + live + " / 모의 " + dry);
+    var colN = (d.collectors || []).length;
+    bwSetText("bsKpiSub", "1호기 " + vm1 + " · 2호기 " + vm2 + " · 실전 " + live + " / 모의 " + dry + (colN ? " · 수집기 " + colN : ""));
+    bwSetText("bsKpiCollectors", colN ? (colN + "종 · 4대 시장 수집 중") : "확인 중");
     bwSetText("bsKpiLive", live);
     bwSetText("bsKpiDry", dry);
     bwSetText("bsKpiVm1", v1dry + "종 · 아침픽 모의(실주문 OFF)");
@@ -2118,8 +2129,14 @@
     bwLoaded = true;
     if (bwFailBox && bwFailBox.parentNode){ bwFailBox.parentNode.removeChild(bwFailBox); bwFailBox = null; }
 
-    var meta = (d.source || "오라클 VM") + " · " + (d.generated_label || "-") +
-      " · 봇 " + (s.total || 0) + "개";
+    var sys = d.system || {};
+    if (sys.head_commit){
+      bwSetText("sysVer", sys.head_commit);
+      var sv = document.getElementById("sysVer");
+      if (sv) sv.title = sys.name + " · VM1 " + (sys.vm1_commit || "") + " · VM2 " + (sys.vm2_commit || "");
+    }
+    var meta = (d.source || "오라클 VM") + (sys.name ? " · " + sys.name + " " + (sys.head_commit || "") : "") + " · " + (d.generated_label || "-") +
+      " · 봇 " + (s.total || 0) + "개" + ((d.collectors || []).length ? " + 수집기 " + d.collectors.length : "");
     var when = new Date(d.generated_at || "");
     if (!isNaN(when.getTime())){
       var mins = Math.max(0, Math.round((Date.now() - when.getTime()) / 60000));
@@ -2138,6 +2155,26 @@
 
     bwGrid.innerHTML = "";
     (d.bots || []).forEach(function(b){ bwGrid.appendChild(bwTile(b)); });
+
+    var cols = d.collectors || [];
+    var colList = document.getElementById("bwCollectors");
+    if (colList){
+      bwSetText("bwColN", cols.length ? "· " + cols.length + "종" : "");
+      colList.innerHTML = "";
+      if (!cols.length){
+        colList.appendChild(bwEl("li", "bw-item bw-item--empty", "수집기 정보가 없어요"));
+      } else {
+        cols.forEach(function(c){
+          var li = bwEl("li", "bw-item bw-item--row");
+          var left = bwEl("span", "bw-item-body");
+          left.appendChild(bwEl("b", "", c.label || c.id));
+          left.appendChild(bwEl("span", "", (c.scope ? " — " + c.scope : "") + (c.note ? " · " + c.note : "")));
+          li.appendChild(left);
+          li.appendChild(bwEl("span", "bw-ret " + (c.running ? "bw-up" : "bw-down"), c.running ? "가동 중" : "중지"));
+          colList.appendChild(li);
+        });
+      }
+    }
 
     bwHold.innerHTML = "";
     var pos = d.positions || [];
@@ -2174,7 +2211,8 @@
       });
     }
 
-    bwFoot.textContent = (d.note || "") + " · 1분마다 자동 갱신";
+    bwFoot.textContent = (d.note || "") + (sys.name ? " · " + sys.name + " HEAD " + (sys.head_commit || "") + " · VM1 " + (sys.vm1_commit || "") + " · VM2 " + (sys.vm2_commit || "") : "") +
+      (sys.note ? " · " + sys.note : "") + " · 1분마다 자동 갱신";
   }
 
   function bwFail(){
