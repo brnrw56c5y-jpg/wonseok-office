@@ -1,9 +1,39 @@
 {
  "schema": 1,
- "generated_at": "2026-12-20T18:35:36+09:00",
- "generated_label": "12.20 18:35",
+ "generated_at": "2026-12-21T09:22:39+09:00",
+ "generated_label": "12.21 09:22",
  "stale_after_min": 30,
  "source": "oracle VM 1호기·2호기 · 봇 상태 파일",
+ "system": {
+  "name": "카디널시스템",
+  "head_commit": "96979a7",
+  "vm1_commit": "57eebd8",
+  "vm2_commit": "96979a7",
+  "branch": "feat/bot3-and-rules",
+  "branch_commit": "30e587a",
+  "branch_merged": false,
+  "note": "별도 브랜치 feat/bot3-and-rules 30e587a 미병합"
+ },
+ "collectors": [
+  {
+   "id": "binance_l2_collector",
+   "label": "바이낸스 L2 수집기",
+   "unit": "drylab-binance-l2-collector.service",
+   "scope": "바이낸스 선물 공개 L2 30호가 · BTC·ETH·SOL · 30초 주기",
+   "running": true,
+   "timer_enabled": "",
+   "note": "무료 공개 API · 주문 없음 · raw 레이크 적재만"
+  },
+  {
+   "id": "multi_raw_collector",
+   "label": "멀티마켓 raw 수집기",
+   "unit": "drylab-multi-raw-collector.service",
+   "scope": "업비트 호가+티커 · 국장·미장 스냅샷 (장중 70초/60초 · 장외 900초)",
+   "running": true,
+   "timer_enabled": "",
+   "note": "무료 공개 API · 주문 없음 · raw 레이크 적재만"
+  }
+ ],
  "summary": {
   "total": 31,
   "running": 31,
@@ -29,7 +59,8 @@
    "kr": 21,
    "coin": 5,
    "us": 5
-  }
+  },
+  "collectors_count": 2
  },
  "kill_switch": {
   "level": "observe",
@@ -60,8 +91,8 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": null,
-   "state_ok": false
+   "updated_at": "2026-12-21T09:22:18+09:00",
+   "state_ok": true
   },
   {
    "id": "swing",
@@ -82,8 +113,8 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": null,
-   "state_ok": false
+   "updated_at": "2026-12-21T09:22:34+09:00",
+   "state_ok": true
   },
   {
    "id": "etf_short",
@@ -104,14 +135,14 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": null,
-   "state_ok": false
+   "updated_at": "2026-12-21T09:22:21+09:00",
+   "state_ok": true
   },
   {
    "id": "binance_ls",
-   "label": "바이낸스 선물 롱숏",
+   "label": "바이낸스 Hybrid A",
    "mode": "LIVE",
-   "desc": "BTC·ETH·SOL·BNB·XRP 5코인 · 4h EMA20/60 국면 롱/숏 · 1x 격리 · 최대 4칸 · USDT 848",
+   "desc": "Hybrid A · BTC·ETH·SOL·BNB·XRP 5코인 · 4h EMA20/60 국면 롱/숏 · 1h/4h ADX(14)≥30 · 1x 격리 · 최대 4칸 · USDT 848",
    "vm": 1,
    "group": "coin",
    "running": true,
@@ -126,7 +157,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-20T18:35:19+09:00",
+   "updated_at": "2026-12-21T09:22:24+09:00",
    "state_ok": true
   },
   {
@@ -148,7 +179,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:35:54+09:00",
+   "updated_at": "2026-12-21T09:22:25+09:00",
    "state_ok": true
   },
   {
@@ -160,7 +191,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:03",
+   "timer_next": "12-21 15:25",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -170,7 +201,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:25:06+09:00",
+   "updated_at": "2026-12-21T09:03:05+09:00",
    "state_ok": true
   },
   {
@@ -182,7 +213,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:05",
+   "timer_next": "12-21 15:20",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -192,7 +223,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:20:03+09:00",
+   "updated_at": "2026-12-21T09:05:14+09:00",
    "state_ok": true
   },
   {
@@ -204,7 +235,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:00",
+   "timer_next": "12-21 09:24",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -214,7 +245,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:30:05+09:00",
+   "updated_at": "2026-12-21T09:22:03+09:00",
    "state_ok": true
   },
   {
@@ -226,7 +257,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:01",
+   "timer_next": "12-21 09:23",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -236,7 +267,29 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:26:08+09:00",
+   "updated_at": "2026-12-21T09:21:04+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "kr_foreign_leader_b_dry",
+   "label": "국장 외인수급 대장주 단타 모의 (B형: 매물대·시가회복)",
+   "mode": "DRY",
+   "desc": "09:05~11:00 거래대금 상위 10·시총 3천억~10조 대장주 중 T-1 외인+기관 순매수 유입 종목의 돌파/눌림 반등 진입",
+   "vm": 2,
+   "group": "kr",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-21 09:23",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-21T09:21:09+09:00",
    "state_ok": true
   },
   {
@@ -248,7 +301,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:10",
+   "timer_next": "12-21 09:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -258,7 +311,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:30:05+09:00",
+   "updated_at": "2026-12-21T09:20:16+09:00",
    "state_ok": true
   },
   {
@@ -270,7 +323,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 08:00",
+   "timer_next": "12-21 09:25",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -280,7 +333,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T19:50:03+09:00",
+   "updated_at": "2026-12-21T09:20:19+09:00",
    "state_ok": true
   },
   {
@@ -292,7 +345,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:03",
+   "timer_next": "12-21 15:25",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -302,7 +355,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:25:18+09:00",
+   "updated_at": "2026-12-21T09:03:08+09:00",
    "state_ok": true
   },
   {
@@ -314,7 +367,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:00",
+   "timer_next": "12-21 09:23",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -324,7 +377,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:20:01+09:00",
+   "updated_at": "2026-12-21T09:22:03+09:00",
    "state_ok": true
   },
   {
@@ -336,7 +389,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:05",
+   "timer_next": "12-21 09:25",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -346,41 +399,19 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:20:15+09:00",
+   "updated_at": "2026-12-21T09:20:10+09:00",
    "state_ok": true
   },
   {
-   "id": "kr_etf_overnight_b1_dry",
-   "label": "국내 ETF 1배 눌림 진입 → 익일 시가 청산 B1 모의 (kr_etf_overnight_b",
-   "mode": "DRY",
-   "desc": "2호기 dry-lab 모의",
-   "vm": 2,
-   "group": "kr",
-   "running": true,
-   "service": "dead",
-   "timer_next": "12-21 09:02",
-   "restarts": null,
-   "halted": false,
-   "halt_reason": "",
-   "pnl": 0,
-   "pnl_ccy": "KRW",
-   "pnl_scope": "today",
-   "positions": [],
-   "last_trade": "",
-   "trades": [],
-   "updated_at": "",
-   "state_ok": false
-  },
-  {
    "id": "kr_etf_gap_mr_namuh_dry",
-   "label": "국내 ETF 시가 갭하락 평균회귀 당일단타 + KOFR 파킹 모의 (kr_etf_gap_mr_",
+   "label": "국내 ETF 시가 갭하락 평균회귀 당일단타 + KOFR 모의 (나무 PLUG)",
    "mode": "DRY",
-   "desc": "2호기 dry-lab 모의",
+   "desc": "나무 PLUG(ETF 왕복 0.08%)·150만 원",
    "vm": 2,
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:05",
+   "timer_next": "12-21 09:25",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -390,52 +421,8 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "",
-   "state_ok": false
-  },
-  {
-   "id": "kr_stock_overnight_top3_dry",
-   "label": "국내 개별주 오버나잇 k=∞ 거래대금 상위 3 모의 (kr_stock_overnight_top",
-   "mode": "DRY",
-   "desc": "2호기 dry-lab 모의",
-   "vm": 2,
-   "group": "kr",
-   "running": true,
-   "service": "dead",
-   "timer_next": "12-21 09:02",
-   "restarts": null,
-   "halted": false,
-   "halt_reason": "",
-   "pnl": 0,
-   "pnl_ccy": "KRW",
-   "pnl_scope": "today",
-   "positions": [],
-   "last_trade": "",
-   "trades": [],
-   "updated_at": "",
-   "state_ok": false
-  },
-  {
-   "id": "kr_etf_pair_div_dry",
-   "label": "국내 동일지수 ETF 페어 괴리 관찰기",
-   "mode": "DRY",
-   "desc": "2호기 dry-lab 모의",
-   "vm": 2,
-   "group": "kr",
-   "running": true,
-   "service": "dead",
-   "timer_next": "12-21 09:05",
-   "restarts": null,
-   "halted": false,
-   "halt_reason": "",
-   "pnl": 0,
-   "pnl_ccy": "KRW",
-   "pnl_scope": "today",
-   "positions": [],
-   "last_trade": "",
-   "trades": [],
-   "updated_at": "",
-   "state_ok": false
+   "updated_at": "2026-12-21T09:20:09+09:00",
+   "state_ok": true
   },
   {
    "id": "kr_etf_overnight_dry",
@@ -446,7 +433,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:02",
+   "timer_next": "12-21 15:32",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -456,7 +443,29 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "",
+   "updated_at": "2026-12-21T09:02:08+09:00",
+   "state_ok": true
+  },
+  {
+   "id": "kr_etf_overnight_b1_dry",
+   "label": "국장 ETF 1배 눌림 진입 → 익일 시가 청산 모의",
+   "mode": "DRY",
+   "desc": "1배 ETF 3종(200·반도체·코스닥150) 5분봉 VWAP 눌림 진입, TP +3%·SL −1.2×ATR, 미도달 시 익일 09:00 시가 ",
+   "vm": 2,
+   "group": "kr",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-21 09:32",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-21T09:02:05+09:00",
    "state_ok": true
   },
   {
@@ -482,6 +491,28 @@
    "state_ok": true
   },
   {
+   "id": "kr_stock_overnight_top3_dry",
+   "label": "국장 개별주 오버나잇 k=∞ 거래대금 상위 3 모의 관찰",
+   "mode": "DRY",
+   "desc": "갭상승 양봉(과열 필터 없음 k=∞) 종목 중 당일 거래대금 상위 3종목을 종가(15:25)에 사서 익일 시가(09:02)에 파는 오버나잇 페이",
+   "vm": 2,
+   "group": "kr",
+   "running": true,
+   "service": "dead",
+   "timer_next": "12-21 15:25",
+   "restarts": null,
+   "halted": false,
+   "halt_reason": "",
+   "pnl": 0,
+   "pnl_ccy": "KRW",
+   "pnl_scope": "today",
+   "positions": [],
+   "last_trade": "",
+   "trades": [],
+   "updated_at": "2026-12-21T09:02:14+09:00",
+   "state_ok": true
+  },
+  {
    "id": "kr_theme_surge_nogate_dry",
    "label": "국장 당일 주도 테마·급등주 초동 단타 모의 (무게이트 미러)",
    "mode": "DRY",
@@ -490,7 +521,7 @@
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:00",
+   "timer_next": "12-21 09:24",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -500,19 +531,19 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:30:04+09:00",
+   "updated_at": "2026-12-21T09:22:03+09:00",
    "state_ok": true
   },
   {
-   "id": "kr_foreign_leader_b_dry",
-   "label": "국장 외인수급 대장주 단타 모의 (B형: 매물대·시가회복)",
+   "id": "kr_etf_pair_div_dry",
+   "label": "국장 동일지수 ETF 페어 괴리 관찰 (매매 없음)",
    "mode": "DRY",
-   "desc": "09:05~11:00 거래대금 상위 10·시총 3천억~10조 대장주 중 T-1 외인+기관 순매수 유입 종목의 돌파/눌림 반등 진입",
+   "desc": "KODEX 200 vs TIGER 200, KODEX 코스닥150 vs TIGER 코스닥150",
    "vm": 2,
    "group": "kr",
    "running": true,
    "service": "dead",
-   "timer_next": "12-21 09:03",
+   "timer_next": "12-21 09:25",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -522,7 +553,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-18T15:28:03+09:00",
+   "updated_at": "2026-12-21T09:20:01+09:00",
    "state_ok": true
   },
   {
@@ -534,7 +565,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-20 19:07",
+   "timer_next": "12-21 10:07",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -544,7 +575,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-20T18:07:01+09:00",
+   "updated_at": "2026-12-21T09:07:13+09:00",
    "state_ok": true
   },
   {
@@ -566,7 +597,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-20T18:34:22+09:00",
+   "updated_at": "2026-12-21T09:22:47+09:00",
    "state_ok": true
   },
   {
@@ -578,7 +609,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-20 21:12",
+   "timer_next": "12-21 13:12",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -588,7 +619,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-20T17:12:32+09:00",
+   "updated_at": "2026-12-21T09:12:11+09:00",
    "state_ok": true
   },
   {
@@ -600,7 +631,7 @@
    "group": "coin",
    "running": true,
    "service": "dead",
-   "timer_next": "12-20 18:45",
+   "timer_next": "12-21 09:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
@@ -610,7 +641,7 @@
    "positions": [],
    "last_trade": "",
    "trades": [],
-   "updated_at": "2026-12-20T18:30:09+09:00",
+   "updated_at": "2026-12-21T09:15:16+09:00",
    "state_ok": true
   },
   {
@@ -688,7 +719,7 @@
    "group": "us",
    "running": true,
    "service": "dead",
-   "timer_next": "12-20 18:40",
+   "timer_next": "12-21 09:30",
    "restarts": null,
    "halted": false,
    "halt_reason": "",
