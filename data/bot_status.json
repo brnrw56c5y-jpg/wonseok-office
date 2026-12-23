@@ -165,7 +165,7 @@
    "id": "binance_tsmom",
    "label": "바이낸스 TSMOM 카나리",
    "mode": "LIVE",
-   "desc": "TSMOM 카나리 · 서브계정 tsmomcanary · 400 USDT · ETH·SOL·BNB·XRP 숏 4코인 · 주간 앵커(일 13:05 KST) · 1x 격리 · 종목 손절 20% · 벨트 −2.5%/−7%/−10%",
+   "desc": "TSMOM 카나리 · 400 USDT · ETH·SOL·BNB·XRP 숏 4코인 · 주간 앵커(일 13:05 KST) · 1x 격리 · 종목 손절 20% · 벨트 −2.5%/−7%/−10%",
    "vm": 1,
    "group": "coin",
    "running": true,
